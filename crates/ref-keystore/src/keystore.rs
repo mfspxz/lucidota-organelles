@@ -61,6 +61,7 @@ impl KeyRole {
 /// One encrypted secret key on disk. `pubkey` is cleartext (public by definition);
 /// only `ciphertext` (the 32-byte Ed25519 seed) is encrypted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EncryptedKey {
     pub role: KeyRole,
     pub pubkey: String,     // hex, cleartext
@@ -78,6 +79,7 @@ pub struct EncryptedKey {
 /// file, and the file carried nothing a future reader could derive with.
 /// Files now record the parameters they were written under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KdfParams {
     /// Argon2 memory cost, KiB.
     pub m_cost_kib: u32,
@@ -98,6 +100,16 @@ impl KdfParams {
     }
 
     fn to_params(self) -> Result<Params, KeystoreError> {
+        // Wave123: recorded params are attacker-controlled at load
+        // — weak params downgrade brute-force cost, huge params
+        // are a memory/CPU DoS at first sign. Bound both ends
+        // (floor matches the estate's light test params).
+        if !(4096..=1_048_576).contains(&self.m_cost_kib)
+            || !(1..=100).contains(&self.t_cost)
+            || !(1..=64).contains(&self.p_cost)
+        {
+            return Err(KeystoreError::Kdf);
+        }
         Params::new(self.m_cost_kib, self.t_cost, self.p_cost, Some(32))
             .map_err(|_| KeystoreError::Kdf)
     }
@@ -105,6 +117,7 @@ impl KdfParams {
 
 /// The on-disk keystore file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeystoreFile {
     pub version: u32,
     pub kdf: String,    // "argon2id"
@@ -340,7 +353,7 @@ impl Keystore {
         // NIM-296 row 5: the decrypted seed must be the key this slot
         // advertises. Without this, a transplanted legacy (unbound-AAD)
         // entry signs under a different key than pubkey(role) claims.
-        if hex::encode(sk.verifying_key().to_bytes()) != ek.pubkey.to_lowercase() {
+        if hex::encode(sk.verifying_key().to_bytes()) != ek.pubkey {
             return Err(KeystoreError::BadKey(
                 "decrypted seed does not match advertised pubkey for role".into(),
             ));
@@ -356,8 +369,23 @@ impl Keystore {
     /// Load an encrypted keystore from JSON with the passphrase. Does NOT decrypt any
     /// secret yet (lazy — secrets decrypt only at sign time).
     pub fn from_json(json: &str, passphrase: &str) -> Result<Self, KeystoreError> {
-        let file: KeystoreFile =
-            serde_json::from_str(json).map_err(|e| KeystoreError::Serde(e.to_string()))?;
+        if json.len() > 1_000_000 {
+            return Err(KeystoreError::BadKey(
+                "keystore json exceeds 1000000 bytes".into(),
+            ));
+        }
+        let file: KeystoreFile = serde_json::from_str(json).map_err(|e| {
+            let msg = e.to_string();
+            let mut out: String = msg
+                .chars()
+                .take(192)
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect();
+            if msg.chars().count() > 192 {
+                out.push_str("...");
+            }
+            KeystoreError::Serde(out)
+        })?;
         // NIM-296 row 5: structural validation at load. Unknown version /
         // algorithm labels and duplicate role slots (first-wins shadowing
         // in pubkey/sign) fail closed instead of being silently honoured.
@@ -368,15 +396,51 @@ impl Keystore {
             )));
         }
         for role in [KeyRole::Master, KeyRole::Personal, KeyRole::Void] {
-            if file.keys.iter().filter(|k| k.role == role).count() > 1 {
+            if file.keys.iter().filter(|k| k.role == role).count() != 1 {
                 return Err(KeystoreError::BadKey(format!(
-                    "duplicate key slot for role {role:?}"
+                    "keystore must carry exactly one key slot for role {role:?}"
                 )));
             }
+        }
+        // Wave123: canonical key-material shapes at load — uppercase
+        // / wrong-length hex and duplicate pubkeys across roles
+        // previously loaded and failed (or aliased) later.
+        fn canonical_hex(s: &str, hex_len: usize) -> bool {
+            s.len() == hex_len
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+        let mut seen_pubkeys = std::collections::HashSet::new();
+        for k in &file.keys {
+            if !canonical_hex(&k.pubkey, 64)
+                || !canonical_hex(&k.salt, 32)
+                || !canonical_hex(&k.nonce, 48)
+                || !canonical_hex(&k.ciphertext, 96)
+                || !seen_pubkeys.insert(k.pubkey.as_str())
+            {
+                return Err(KeystoreError::BadKey(format!(
+                    "non-canonical key material for role {:?}",
+                    k.role
+                )));
+            }
+            let pk: [u8; 32] = hex::decode(&k.pubkey)
+                .map_err(|e| KeystoreError::BadKey(e.to_string()))?
+                .as_slice()
+                .try_into()
+                .map_err(|_| KeystoreError::BadKey("pubkey len".into()))?;
+            let vk =
+                VerifyingKey::from_bytes(&pk).map_err(|e| KeystoreError::BadKey(e.to_string()))?;
+            if vk.is_weak() {
+                return Err(KeystoreError::BadKey("weak pubkey".into()));
+            }
+        }
+        if passphrase.is_empty() {
+            return Err(KeystoreError::BadKey("empty passphrase".into()));
         }
         // Pre-fix files carry no recorded parameters; they were written
         // under the compiled-in defaults, so those are what reads them.
         let kdf = file.kdf_params.unwrap_or_else(KdfParams::current_default);
+        kdf.to_params()?; // Wave123: bound recorded params at load
         Ok(Keystore {
             file,
             passphrase: passphrase.as_bytes().to_vec(),
@@ -581,9 +645,10 @@ mod tests {
         let ks = Keystore::create_with_params("pw", light).unwrap();
         let mut v: serde_json::Value = serde_json::from_str(&ks.to_json().unwrap()).unwrap();
         v["keys"][0]["nonce"] = serde_json::json!("aabb");
-        let bad = Keystore::from_json(&serde_json::to_string(&v).unwrap(), "pw").unwrap();
+        // Wave123: canonical shapes are refused at load, earlier
+        // than the sign-time BadKey this test originally pinned.
         assert!(matches!(
-            bad.sign(KeyRole::Master, b"x"),
+            Keystore::from_json(&serde_json::to_string(&v).unwrap(), "pw"),
             Err(KeystoreError::BadKey(_))
         ));
     }

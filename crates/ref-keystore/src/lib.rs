@@ -51,6 +51,7 @@ mod organelle_impl {
                 input_schema: serde_json::json!({
                     "type": "object",
                     "required": [],
+                    "additionalProperties": false,
                     "properties": {}
                 }),
                 mutation_class: None,
@@ -91,13 +92,50 @@ mod organelle_impl {
             _ctx: &CallContext,
             _host: &dyn HostRef,
             op: &str,
-            _input: Value,
+            input: Value,
         ) -> Result<Value, OrganelleError> {
+            // Wave123: roles input was ignored whole; unknown ops
+            // echoed unbounded with controls/bidi.
+            fn bounded_echo(s: &str) -> String {
+                let mut out: String = s
+                    .chars()
+                    .take(64)
+                    .map(|c| {
+                        if c.is_control()
+                            || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+                        {
+                            '?'
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                if s.chars().count() > 64 {
+                    out.push_str("...");
+                }
+                out
+            }
             match op {
                 // The stateless half of the keystore: signing and
                 // unlocking need a live passphrase-held Keystore and
                 // stay on the pure API.
                 "roles" => {
+                    match input.as_object() {
+                        Some(obj) if obj.is_empty() => {}
+                        Some(obj) => {
+                            let k = obj.keys().next().unwrap();
+                            return Err(OrganelleError::new(
+                                "rejected",
+                                format!("unknown field \"{}\" for op roles", bounded_echo(k)),
+                            ));
+                        }
+                        None => {
+                            return Err(OrganelleError::new(
+                                "rejected",
+                                "roles input must be an empty object",
+                            ))
+                        }
+                    }
                     let roles: Vec<Value> = [KeyRole::Master, KeyRole::Personal, KeyRole::Void]
                         .iter()
                         .map(|r| {
@@ -109,7 +147,10 @@ mod organelle_impl {
                         .collect();
                     Ok(serde_json::json!({ "roles": roles }))
                 }
-                _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+                _ => Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    bounded_echo(op)
+                ))),
             }
         }
     }

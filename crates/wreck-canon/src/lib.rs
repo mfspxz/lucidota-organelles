@@ -42,6 +42,9 @@ pub struct CanonRule {
 #[derive(Debug, Default)]
 pub struct CanonStore {
     rules: HashMap<String, CanonRule>,
+    /// predecessor id -> successor id (wave123: branching/date
+    /// checks were O(n) scans per insert, O(n^2) at the store cap)
+    successors: HashMap<String, String>,
 }
 
 impl CanonStore {
@@ -57,16 +60,25 @@ impl CanonStore {
         // Wave57: identities are canonical — padded/control-char ids
         // would bypass the duplicate-id append-only rule (" R" != "R"),
         // padded supersedes/forbids would silently never match.
+        fn invisible(c: char) -> bool {
+            // Wave123: full canonical invisible/bidi set (wave122
+            // identity set) — bidi overrides/isolates mint lookalike
+            // ids and inject direction into policy reasons.
+            c.is_control()
+                || matches!(c,
+                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}' | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{206f}'
+                    | '\u{feff}')
+        }
         fn canonical(s: &str) -> bool {
-            // Wave89: invisible padding (BOM/ZWSP/word-joiner/soft
-            // hyphen) is not trim/control, yet makes a distinct id
-            // that bypasses the duplicate-id append-only rule.
-            !s.is_empty()
-                && s.len() <= 256
-                && s.trim() == s
-                && !s.chars().any(|c| {
-                    c.is_control() || matches!(c, '\u{feff}' | '\u{200b}' | '\u{2060}' | '\u{00ad}')
-                })
+            // Wave89/123: invisible padding is not trim/control, yet
+            // makes a distinct id that bypasses append-only rules.
+            // Caps are chars, as the error text states.
+            !s.is_empty() && s.chars().count() <= 256 && s.trim() == s && !s.chars().any(invisible)
         }
         fn real_date(s: &str) -> bool {
             // Wave89: `created` is a date, not any canonical string.
@@ -119,20 +131,25 @@ impl CanonStore {
         // Wave89: control chars in statement/authority flow into the
         // policy reason (log/terminal injection); ordinary newlines
         // in a statement stay valid.
-        if rule.statement.trim().is_empty()
-            || rule.statement.len() > 100_000
-            || rule
-                .statement
-                .chars()
-                .any(|c| c.is_control() && c != '\n' && c != '\t')
+        if rule
+            .statement
+            .chars()
+            .all(|c| c.is_whitespace() || invisible(c))
+            || rule.statement.chars().count() > 100_000
+            || rule.statement.chars().any(|c| {
+                (c.is_control() && c != '\n' && c != '\t') || (invisible(c) && !c.is_control())
+            })
         {
             return Err(
                 "wreck-canon: rule statement must be non-blank, <=100000 chars, no controls".into(),
             );
         }
-        if rule.authority.trim().is_empty()
-            || rule.authority.len() > 100_000
-            || rule.authority.chars().any(|c| c.is_control())
+        if rule
+            .authority
+            .chars()
+            .all(|c| c.is_whitespace() || invisible(c))
+            || rule.authority.chars().count() > 100_000
+            || rule.authority.chars().any(invisible)
         {
             return Err(
                 "wreck-canon: rule authority must be non-blank, <=100000 chars, no controls".into(),
@@ -147,34 +164,63 @@ impl CanonStore {
             return Err("wreck-canon: contract_file_patterns require forbids_contract".into());
         }
         let mut seen_patterns = std::collections::HashSet::new();
+        // Wave123: the matcher supports exact paths and one trailing
+        // '*' prefix only, over normalized relative paths. '*'
+        // alone matches everything; interior '*', backslash, and
+        // ./ ../ // spellings silently never match as written.
+        fn pattern_shape(p: &str) -> bool {
+            let body = p.strip_suffix('*').unwrap_or(p);
+            !body.is_empty()
+                && !body.contains('*')
+                && !body.contains('\\')
+                && !body.starts_with('/')
+                && !body
+                    .split('/')
+                    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        }
         if rule.contract_file_patterns.len() > 1000
             || rule.contract_file_patterns.iter().any(|p| {
                 p.is_empty()
-                    || p.len() > 4096
+                    || p.chars().count() > 4096
                     || p.trim() != p
-                    || p.chars().any(|c| {
-                        c.is_control()
-                            || matches!(c, '\u{feff}' | '\u{200b}' | '\u{2060}' | '\u{00ad}')
-                    })
+                    || p.chars().any(invisible)
+                    || !pattern_shape(p)
                     || !seen_patterns.insert(p.as_str())
             })
         {
-            return Err("wreck-canon: contract_file_patterns must be <=1000 non-empty patterns <=4096 chars".into());
+            return Err("wreck-canon: contract_file_patterns must be <=1000 relative exact/trailing-* patterns <=4096 chars".into());
+        }
+        // Wave123: store cap mirrors from_json; direct inserts were
+        // unbounded.
+        if self.rules.len() >= 100_000 && !self.rules.contains_key(&rule.id) {
+            return Err("wreck-canon: more than 100000 rules".into());
+        }
+        // Wave123: a successor cannot predate its predecessor, in
+        // either insertion order (forward references included).
+        if let Some(sup) = &rule.supersedes {
+            if let Some(pred) = self.rules.get(sup) {
+                if rule.created < pred.created {
+                    return Err("wreck-canon: successor created before predecessor".into());
+                }
+            }
+        }
+        if let Some(succ_id) = self.successors.get(&rule.id) {
+            if let Some(succ) = self.rules.get(succ_id) {
+                if succ.created < rule.created {
+                    return Err("wreck-canon: predecessor created after successor".into());
+                }
+            }
         }
         // Wave89: branching supersession (two successors of one rule)
         // leaves two simultaneously active versions — ambiguous
         // authority. History is a chain, not a fork.
         if let Some(sup) = &rule.supersedes {
-            if self
-                .rules
-                .values()
-                .any(|r| r.supersedes.as_deref() == Some(sup.as_str()))
-            {
-                return Err(format!("wreck-canon: rule {sup:?} already has a successor"));
+            if self.successors.contains_key(sup) {
+                return Err("wreck-canon: superseded rule already has a successor".into());
             }
         }
         if self.rules.contains_key(&rule.id) {
-            return Err(format!("wreck-canon: duplicate rule id {:?}", rule.id));
+            return Err("wreck-canon: duplicate rule id".into());
         }
         // Walk the supersession chain from the new rule; reaching its own
         // id means self-supersession or a cycle (both would silently
@@ -183,13 +229,16 @@ impl CanonStore {
         let mut hops = 0usize;
         while let Some(id) = cur {
             if id == rule.id {
-                return Err(format!("wreck-canon: supersession cycle at {:?}", rule.id));
+                return Err("wreck-canon: supersession cycle".into());
             }
             hops += 1;
             if hops > self.rules.len() + 1 {
                 return Err("wreck-canon: supersession chain too long".into());
             }
             cur = self.rules.get(id).and_then(|r| r.supersedes.as_deref());
+        }
+        if let Some(sup) = &rule.supersedes {
+            self.successors.insert(sup.clone(), rule.id.clone());
         }
         self.rules.insert(rule.id.clone(), rule);
         Ok(())
@@ -205,8 +254,97 @@ impl CanonStore {
         if json.len() > 10_000_000 {
             return Err("wreck-canon: json exceeds 10000000 bytes".into());
         }
-        let rules: Vec<CanonRule> =
-            serde_json::from_str(json).map_err(|e| format!("wreck-canon: {}", e))?;
+        // Wave123: duplicate object keys were serde last-wins, so
+        // a second "id" silently replaced the first.
+        fn duplicate_keys(json: &str) -> bool {
+            // Minimal JSON scanner: track object key sets per depth.
+            let b = json.as_bytes();
+            let mut i = 0usize;
+            let mut stack: Vec<Option<std::collections::HashSet<String>>> = Vec::new();
+            let mut expect_key = false;
+            while i < b.len() {
+                match b[i] {
+                    b'"' => {
+                        let start = i;
+                        i += 1;
+                        while i < b.len() {
+                            match b[i] {
+                                b'\\' => i += 2,
+                                b'"' => break,
+                                _ => i += 1,
+                            }
+                        }
+                        if expect_key {
+                            if let Some(Some(keys)) = stack.last_mut() {
+                                let raw = &json[start..=(i.min(b.len() - 1))];
+                                let key: String =
+                                    serde_json::from_str(raw).unwrap_or_else(|_| raw.to_string());
+                                if !keys.insert(key) {
+                                    return true;
+                                }
+                            }
+                            expect_key = false;
+                        }
+                        i += 1;
+                    }
+                    b'{' => {
+                        stack.push(Some(std::collections::HashSet::new()));
+                        expect_key = true;
+                        i += 1;
+                    }
+                    b'[' => {
+                        stack.push(None);
+                        expect_key = false;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        stack.pop();
+                        expect_key = false;
+                        i += 1;
+                    }
+                    b',' => {
+                        expect_key = matches!(stack.last(), Some(Some(_)));
+                        i += 1;
+                    }
+                    b':' => {
+                        expect_key = false;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            false
+        }
+        if duplicate_keys(json) {
+            return Err("wreck-canon: duplicate object key in json".into());
+        }
+        let rules: Vec<CanonRule> = serde_json::from_str(json).map_err(|e| {
+            // Wave123: serde unknown-field errors echoed the field
+            // name whole (controls/bidi included).
+            let msg = e.to_string();
+            let mut out: String = msg
+                .chars()
+                .take(192)
+                .map(|c| {
+                    if c.is_control()
+                        || matches!(c,
+                            '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                            | '\u{200b}'..='\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'..='\u{206f}'
+                            | '\u{feff}')
+                    {
+                        '?'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            if msg.chars().count() > 192 {
+                out.push_str("...");
+            }
+            format!("wreck-canon: {out}")
+        })?;
         if rules.len() > 100_000 {
             return Err("wreck-canon: more than 100000 rules".into());
         }

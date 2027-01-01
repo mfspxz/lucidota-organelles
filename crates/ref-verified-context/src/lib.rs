@@ -74,19 +74,19 @@ mod organelle_impl {
                                 "binding": {
                                     "type": "object", "additionalProperties": false,
                                     "properties": {
-                                        "purpose": {"type": "string", "maxLength": 256},
+                                        "purpose": {"type": "string", "minLength": 1, "maxLength": 256},
                                         "epoch": {"type": "integer", "minimum": 0},
                                         "issued_at": {"type": "integer", "minimum": 0},
                                         "expires_at": {"type": "integer", "minimum": 0},
-                                        "caller": {"type": "string", "maxLength": 256},
-                                        "operation": {"type": "string", "maxLength": 256},
-                                        "state_digest": {"type": "string", "maxLength": 64}
+                                        "caller": {"type": "string", "minLength": 1, "maxLength": 256},
+                                        "operation": {"type": "string", "minLength": 1, "maxLength": 256},
+                                        "state_digest": {"type": "string", "minLength": 64, "maxLength": 64}
                                     }
                                 },
-                                "verdict_json": {"type": "string", "maxLength": 1000000},
+                                "verdict_json": {"type": "string", "minLength": 1, "maxLength": 1000000},
                                 "signer_role": {"enum": ["Master", "Personal", "Void"]},
-                                "signer_pubkey": {"type": "string", "maxLength": 64},
-                                "signature": {"type": "string", "maxLength": 128}
+                                "signer_pubkey": {"type": "string", "minLength": 64, "maxLength": 64},
+                                "signature": {"type": "string", "minLength": 128, "maxLength": 128}
                             }
                         }
                     }
@@ -107,6 +107,26 @@ mod organelle_impl {
                 chain: true,
             },
         }
+    }
+
+    fn bounded_echo(s: &str) -> String {
+        let mut out: String = s
+            .chars()
+            .take(64)
+            .map(|c| {
+                if c.is_control()
+                    || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+                {
+                    '?'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        if s.chars().count() > 64 {
+            out.push_str("...");
+        }
+        out
     }
 
     pub struct VerifiedContext {
@@ -175,13 +195,7 @@ mod organelle_impl {
                             if k != "signed_verdict" {
                                 return Err(OrganelleError::new(
                                     "rejected",
-                                    format!(
-                                        "unknown field {:?}",
-                                        k.chars()
-                                            .take(64)
-                                            .map(|c| if c.is_control() { '?' } else { c })
-                                            .collect::<String>()
-                                    ),
+                                    format!("unknown field {:?}", bounded_echo(k)),
                                 ));
                             }
                         }
@@ -214,7 +228,8 @@ mod organelle_impl {
                         while let Some((cur, depth)) = stack.pop() {
                             nodes += 1;
                             if nodes > 10_000 || depth > 32 {
-                                return Err(OrganelleError::failed(
+                                return Err(OrganelleError::new(
+                                    "rejected",
                                     "signed_verdict exceeds budget (10000 nodes / depth 32)",
                                 ));
                             }
@@ -230,7 +245,8 @@ mod organelle_impl {
                                 _ => {}
                             }
                             if string_bytes > 1_100_000 {
-                                return Err(OrganelleError::failed(
+                                return Err(OrganelleError::new(
+                                    "rejected",
                                     "signed_verdict exceeds budget (1100000 string bytes)",
                                 ));
                             }
@@ -238,13 +254,7 @@ mod organelle_impl {
                     }
                     let sv: super::SignedVerdictBound =
                         serde_json::from_value(input["signed_verdict"].clone()).map_err(|e| {
-                            OrganelleError::failed(
-                                e.to_string()
-                                    .chars()
-                                    .take(256)
-                                    .map(|c| if c.is_control() { '?' } else { c })
-                                    .collect::<String>(),
-                            )
+                            OrganelleError::new("rejected", bounded_echo(&e.to_string()))
                         })?;
                     match trust.verify(&sv) {
                         Ok(verdict) => Ok(serde_json::json!({
@@ -254,16 +264,13 @@ mod organelle_impl {
                         })),
                         Err(e) => Ok(serde_json::json!({
                             "valid": false,
-                            "error": e.to_string()
+                            "error": bounded_echo(&e.to_string())
                         })),
                     }
                 }
                 _ => Err(OrganelleError::not_found(format!(
                     "unknown op {}",
-                    op.chars()
-                        .take(64)
-                        .map(|c| if c.is_control() { '?' } else { c })
-                        .collect::<String>()
+                    bounded_echo(op)
                 ))),
             }
         }

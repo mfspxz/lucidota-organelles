@@ -3,8 +3,9 @@
 //! The anti-overclaim evidence gate, harvested BY COPY from
 //! pt-forged (`~/workspace/full-send/projects/pt-crypto-infra/
 //! app/pt-forged/src/`): `lib.rs` (9 lines, kept byte-identical as
-//! `forged.rs`) and `evidence_gate.rs` (215 lines, kept
-//! byte-identical under `forged/evidence_gate.rs`). The project
+//! `forged.rs`) and `evidence_gate.rs` (originally byte-identical
+//! under `forged/evidence_gate.rs`; wave123 hardened its claim
+//! classifier against evasion spellings). The project
 //! tree keeps its own code; this crate is the composable organelle
 //! form. This file adds only re-exports and organelle glue.
 //!
@@ -41,11 +42,22 @@ pub fn gate_bound(
     let mut v = gate(&claim_capped, status, schema_recognized);
     for b in &mut v.blockers {
         if let Some(rest) = b.strip_prefix("unrecognized_status:") {
-            let echo: String = rest
+            let mut echo: String = rest
                 .chars()
                 .take(64)
-                .map(|c| if c.is_control() { '?' } else { c })
+                .map(|c| {
+                    if c.is_control()
+                        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+                    {
+                        '?'
+                    } else {
+                        c
+                    }
+                })
                 .collect();
+            if rest.chars().count() > 64 {
+                echo.push_str("...");
+            }
             *b = format!("unrecognized_status:{echo}");
         }
     }
@@ -55,6 +67,32 @@ pub fn gate_bound(
     if status.len() > 256 {
         v.blockers.push("status_too_large".into());
     }
+    // Wave123: bound admission is stricter than the forged lint —
+    // empty/neutral claims name no checkable surface, and
+    // Partial/Upgrade statuses are not a pass. Padded status is
+    // non-canonical (classify_status trims for the lint only).
+    if claim_text
+        .chars()
+        .all(|c| c.is_whitespace() || c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+    {
+        v.blockers.push("empty_claim".into());
+    } else if v.claim_class == ClaimClass::Neutral {
+        v.blockers.push("unscoped_claim".into());
+    }
+    if claim_text.chars().any(|c| {
+        (c.is_control() && c != '\n' && c != '\t')
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{061c}')
+    }) {
+        v.blockers.push("claim_contains_bidi_or_control".into());
+    }
+    if status.trim() != status {
+        v.blockers.push("noncanonical_status".into());
+    }
+    match v.status_class {
+        StatusClass::Partial => v.blockers.push("status_partial".into()),
+        StatusClass::Upgrade => v.blockers.push("status_not_terminal_pass".into()),
+        _ => {}
+    }
     for (name, value) in [
         ("claim_id", claim_id),
         ("scope", scope),
@@ -63,10 +101,18 @@ pub fn gate_bound(
         if value.trim().is_empty() {
             v.blockers.push(format!("missing_{name}"));
         } else if value.trim() != value
-            || value.len() > 4096
-            || value
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{feff}' | '\u{200b}' | '\u{2060}'))
+            || value.chars().count() > 4096
+            || value.chars().any(|c| {
+                c.is_control()
+                    || matches!(c,
+                        '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}' | '\u{2029}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{206f}'
+                        | '\u{feff}')
+            })
         {
             // Wave89: padded/control/invisible/oversized binding
             // identities would never match the enrolled binding.
@@ -220,9 +266,9 @@ mod organelle_impl {
                     // Wave89: unknown/mistyped/missing fields were
                     // silently defaulted to ""/false (direct handle
                     // bypasses the host schema gate).
-                    let obj = input
-                        .as_object()
-                        .ok_or_else(|| OrganelleError::failed("gate input must be an object"))?;
+                    let obj = input.as_object().ok_or_else(|| {
+                        OrganelleError::new("rejected", "gate input must be an object")
+                    })?;
                     for k in obj.keys() {
                         if !matches!(
                             k.as_str(),
@@ -233,25 +279,37 @@ mod organelle_impl {
                                 | "schema_revision"
                                 | "schema_recognized"
                         ) {
-                            let echo: String = k
+                            let mut echo: String = k
                                 .chars()
                                 .take(64)
-                                .map(|c| if c.is_control() { '?' } else { c })
+                                .map(|c| {
+                                    if c.is_control()
+                                        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+                                    {
+                                        '?'
+                                    } else {
+                                        c
+                                    }
+                                })
                                 .collect();
-                            return Err(OrganelleError::failed(format!(
-                                "unknown field \"{echo}\" for op gate"
-                            )));
+                            if k.chars().count() > 64 {
+                                echo.push_str("...");
+                            }
+                            return Err(OrganelleError::new(
+                                "rejected",
+                                format!("unknown field \"{echo}\" for op gate"),
+                            ));
                         }
                     }
                     let s = |k: &str| -> Result<String, OrganelleError> {
                         input[k].as_str().map(|v| v.to_string()).ok_or_else(|| {
-                            OrganelleError::failed(format!("missing string field \"{k}\""))
+                            OrganelleError::new("rejected", format!("missing string field \"{k}\""))
                         })
                     };
                     let schema_recognized = match input.get("schema_recognized") {
                         None => false,
                         Some(v) => v.as_bool().ok_or_else(|| {
-                            OrganelleError::failed("schema_recognized must be a boolean")
+                            OrganelleError::new("rejected", "schema_recognized must be a boolean")
                         })?,
                     };
                     // Fail closed: absent schema_recognized is NOT
@@ -267,13 +325,25 @@ mod organelle_impl {
                     Ok(serde_json::to_value(&verdict)
                         .map_err(|e| OrganelleError::failed(e.to_string()))?)
                 }
-                _ => Err(OrganelleError::not_found(format!(
-                    "unknown op {}",
-                    op.chars()
-                        .take(64)
-                        .map(|c| if c.is_control() { '?' } else { c })
-                        .collect::<String>()
-                ))),
+                _ => Err(OrganelleError::not_found(format!("unknown op {}", {
+                    let mut echo: String = op
+                            .chars()
+                            .take(64)
+                            .map(|c| {
+                                if c.is_control()
+                                    || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+                                {
+                                    '?'
+                                } else {
+                                    c
+                                }
+                            })
+                            .collect();
+                    if op.chars().count() > 64 {
+                        echo.push_str("...");
+                    }
+                    echo
+                }))),
             }
         }
     }

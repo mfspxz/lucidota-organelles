@@ -30,9 +30,11 @@ fn str_in(v: &Value, key: &str) -> Result<String, OrganelleError> {
     let s = v
         .get(key)
         .and_then(|x| x.as_str())
-        .ok_or_else(|| OrganelleError::failed(format!("missing string field {key:?}")))?;
+        .ok_or_else(|| rejected(format!("missing string field {key:?}")))?;
     if s.len() > 100_000 {
-        return Err(failed(format!("string field {key:?} exceeds 100000 chars")));
+        return Err(rejected(format!(
+            "string field {key:?} exceeds 100000 chars"
+        )));
     }
     Ok(s.to_string())
 }
@@ -45,24 +47,24 @@ fn opt_merged(input: &Value) -> Result<HashSet<String>, OrganelleError> {
         Some(v) => {
             let arr = v
                 .as_array()
-                .ok_or_else(|| failed("merged must be an array of strings".to_string()))?;
+                .ok_or_else(|| rejected("merged must be an array of strings".to_string()))?;
             if arr.len() > 100_000 {
-                return Err(failed("merged exceeds 100000 entries".to_string()));
+                return Err(rejected("merged exceeds 100000 entries".to_string()));
             }
             let mut out = HashSet::new();
             for e in arr {
                 let s = e
                     .as_str()
-                    .ok_or_else(|| failed("merged must be an array of strings".to_string()))?;
+                    .ok_or_else(|| rejected("merged must be an array of strings".to_string()))?;
                 // Wave57: padded/blank/duplicate entries would silently
                 // never match a change_id (or dedupe away) — refuse.
                 if !canonical_id(s) {
-                    return Err(failed(
+                    return Err(rejected(
                         "merged entries must be canonical change ids".to_string(),
                     ));
                 }
                 if !out.insert(s.to_string()) {
-                    return Err(failed("merged entries must not duplicate".to_string()));
+                    return Err(rejected("merged entries must not duplicate".to_string()));
                 }
             }
             Ok(out)
@@ -76,16 +78,16 @@ fn opt_in_flight(input: &Value) -> Result<Vec<ChangeView>, OrganelleError> {
         Some(v) => {
             let arr = v
                 .as_array()
-                .ok_or_else(|| failed("in_flight must be an array".to_string()))?;
+                .ok_or_else(|| rejected("in_flight must be an array".to_string()))?;
             if arr.len() > 10_000 {
-                return Err(failed("in_flight exceeds 10000 entries".to_string()));
+                return Err(rejected("in_flight exceeds 10000 entries".to_string()));
             }
             check_budget(v, "in_flight")?;
             for v in arr {
                 check_fields(v, VIEW_FIELDS, "in_flight view")?;
             }
             serde_json::from_value(v.clone()).map_err(|e| {
-                failed(format!(
+                rejected(format!(
                     "in_flight deserialize: {}",
                     bounded(&e.to_string())
                 ))
@@ -171,14 +173,14 @@ fn opt_ts(input: &Value) -> Result<String, OrganelleError> {
         Some(v) => {
             let s = v
                 .as_str()
-                .ok_or_else(|| failed("ts must be a string".to_string()))?;
+                .ok_or_else(|| rejected("ts must be a string".to_string()))?;
             if s.len() > 128
                 || s.trim() != s
                 || s.trim().is_empty()
                 || s.chars().any(|c| c.is_control())
                 || !real_timestamp(s)
             {
-                return Err(failed(
+                return Err(rejected(
                     "ts must be a real RFC3339 timestamp, <=128 chars".to_string(),
                 ));
             }
@@ -191,12 +193,34 @@ fn failed(s: String) -> OrganelleError {
     OrganelleError::failed(s)
 }
 
+/// Wave123: bad caller input is `rejected`, not organelle failure.
+fn rejected(s: String) -> OrganelleError {
+    OrganelleError::new("rejected", s)
+}
+
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}')
+}
+
 /// Wave89: bounded/masked error echo.
 fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+        .map(|c| if invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Wave89: nested inputs are budgeted (nodes/string-bytes/depth,
@@ -210,7 +234,7 @@ fn check_budget(v: &Value, what: &str) -> Result<(), OrganelleError> {
     while let Some((cur, depth)) = stack.pop() {
         nodes += 1;
         if nodes > 100_000 || depth > 128 {
-            return Err(failed(format!(
+            return Err(rejected(format!(
                 "{what} exceeds budget (100000 nodes / depth 128)"
             )));
         }
@@ -226,7 +250,7 @@ fn check_budget(v: &Value, what: &str) -> Result<(), OrganelleError> {
             _ => {}
         }
         if string_bytes > 1_000_000 {
-            return Err(failed(format!(
+            return Err(rejected(format!(
                 "{what} exceeds budget (1000000 string bytes)"
             )));
         }
@@ -272,10 +296,10 @@ fn obj_schema(props: Value, required: &[&str]) -> Value {
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| failed(format!("{what} input must be an object")))?;
+        .ok_or_else(|| rejected(format!("{what} input must be an object")))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(failed(format!(
+            return Err(rejected(format!(
                 "unknown field {:?} in {what} input",
                 bounded(k)
             )));
@@ -311,12 +335,7 @@ const CLAIM_FIELDS: &[&str] = &[
 fn canonical_id(s: &str) -> bool {
     // Wave89: invisible padding (BOM/ZWSP/word-joiner) bypassed the
     // trim/control checks and made distinct identities.
-    !s.is_empty()
-        && s.len() <= 256
-        && s.trim() == s
-        && !s.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{feff}' | '\u{200b}' | '\u{2060}' | '\u{00ad}')
-        })
+    !s.is_empty() && s.chars().count() <= 256 && s.trim() == s && !s.chars().any(invisible)
 }
 
 fn to_json<T: serde::Serialize>(t: &T) -> Result<Value, OrganelleError> {
@@ -326,7 +345,7 @@ fn to_json<T: serde::Serialize>(t: &T) -> Result<Value, OrganelleError> {
 fn from_json<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, OrganelleError> {
     check_budget(v, "nested input")?;
     serde_json::from_value(v.clone())
-        .map_err(|e| failed(format!("deserialize: {}", bounded(&e.to_string()))))
+        .map_err(|e| rejected(format!("deserialize: {}", bounded(&e.to_string()))))
 }
 
 fn manifest_base(
@@ -370,14 +389,14 @@ fn manifest_base(
 fn view_schema() -> Value {
     obj_schema(
         serde_json::json!({
-            "change_id": {"type": "string"},
-            "files": {"type": "array", "items": {"type": "object"}},
-            "symbols": {"type": "array", "items": {"type": "string"}},
-            "invariants": {"type": "array", "items": {"type": "string"}},
-            "contracts": {"type": "array", "items": {"type": "string"}},
-            "dependencies": {"type": "array", "items": {"type": "string"}},
-            "skipped": {"type": "array", "items": {"type": "object"}},
-            "blob_provenance": {"type": "array", "items": {"type": "object"}}
+            "change_id": {"type": "string", "maxLength": 256},
+            "files": {"type": "array", "maxItems": 100000, "items": {"type": "object"}},
+            "symbols": {"type": "array", "maxItems": 100000, "items": {"type": "string", "maxLength": 4096}},
+            "invariants": {"type": "array", "maxItems": 100000, "items": {"type": "string", "maxLength": 4096}},
+            "contracts": {"type": "array", "maxItems": 100000, "items": {"type": "string", "maxLength": 256}},
+            "dependencies": {"type": "array", "maxItems": 100000, "items": {"type": "string", "maxLength": 256}},
+            "skipped": {"type": "array", "maxItems": 100000, "items": {"type": "object"}},
+            "blob_provenance": {"type": "array", "maxItems": 100000, "items": {"type": "object"}}
         }),
         &[
             "change_id",
@@ -392,14 +411,14 @@ fn view_schema() -> Value {
 fn claim_schema() -> Value {
     obj_schema(
         serde_json::json!({
-            "change_id": {"type": "string"}, "agent_id": {"type": "string"},
-            "task_id": {"type": "string"}, "base": {"type": "string"},
-            "head": {"type": "string"}, "intent": {"type": "string"},
-            "scope": {"type": "array", "items": {"type": "object"}},
-            "claims": {"type": "array", "items": {"type": "object"}},
-            "evidence": {"type": "array", "items": {"type": "object"}},
-            "dependencies": {"type": "array", "items": {"type": "string"}},
-            "status": {"type": "string"}
+            "change_id": {"type": "string", "maxLength": 256}, "agent_id": {"type": "string", "maxLength": 256},
+            "task_id": {"type": "string", "maxLength": 256}, "base": {"type": "string", "maxLength": 256},
+            "head": {"type": "string", "maxLength": 256}, "intent": {"type": "string", "maxLength": 100000},
+            "scope": {"type": "array", "maxItems": 100000, "items": {"type": "object"}},
+            "claims": {"type": "array", "maxItems": 100000, "items": {"type": "object"}},
+            "evidence": {"type": "array", "maxItems": 100000, "items": {"type": "object"}},
+            "dependencies": {"type": "array", "maxItems": 100000, "items": {"type": "string", "maxLength": 256}},
+            "status": {"type": "string", "maxLength": 256}
         }),
         &[
             "change_id",
@@ -418,11 +437,11 @@ fn claim_schema() -> Value {
 }
 fn policy_schema() -> Value {
     obj_schema(
-        serde_json::json!({"rules": {"type": "array", "items": obj_schema(
+        serde_json::json!({"rules": {"type": "array", "maxItems": 1000, "items": obj_schema(
             serde_json::json!({
-                "id": {"type": "string"}, "forbidden_contract": {"type": "string"},
-                "reason": {"type": "string"},
-                "file_patterns": {"type": "array", "items": {"type": "string"}}
+                "id": {"type": "string", "maxLength": 256}, "forbidden_contract": {"type": "string", "maxLength": 256},
+                "reason": {"type": "string", "maxLength": 100000},
+                "file_patterns": {"type": "array", "maxItems": 1000, "items": {"type": "string", "maxLength": 4096}}
             }),
             &["id", "forbidden_contract", "reason"],
         )}}),
@@ -450,18 +469,18 @@ fn wg_manifest() -> OrganelleManifest {
         "deterministic merge authority: change claims, policy classification, sealed verdicts, canon rules",
         vec![
             contract("propose", "propose a change claim (PROPOSED)",
-                obj_schema(serde_json::json!({"change_id": {"type": "string"}, "agent_id": {"type": "string"}, "task_id": {"type": "string"}, "base": {"type": "string"}, "head": {"type": "string"}, "intent": {"type": "string"}}), &["change_id", "agent_id", "task_id", "base", "head", "intent"])),
+                obj_schema(serde_json::json!({"change_id": {"type": "string", "maxLength": 256}, "agent_id": {"type": "string", "maxLength": 256}, "task_id": {"type": "string", "maxLength": 256}, "base": {"type": "string", "maxLength": 256}, "head": {"type": "string", "maxLength": 256}, "intent": {"type": "string", "maxLength": 100000}}), &["change_id", "agent_id", "task_id", "base", "head", "intent"])),
             contract("validate_change_id", "validate a change_id at the boundary",
-                obj_schema(serde_json::json!({"id": {"type": "string"}}), &["id"])),
+                obj_schema(serde_json::json!({"id": {"type": "string", "maxLength": 256}}), &["id"])),
             contract("classify", "classify conflicts between two change views under a policy",
-                obj_schema(serde_json::json!({"a": view_schema(), "b": view_schema(), "merged": {"type": "array", "items": {"type": "string"}}, "policy": policy_schema()}), &["a", "b", "policy"])),
+                obj_schema(serde_json::json!({"a": view_schema(), "b": view_schema(), "merged": {"type": "array", "maxItems": 100000, "items": {"type": "string", "maxLength": 256}}, "policy": policy_schema()}), &["a", "b", "policy"])),
             contract("decide", "run the deterministic governor: claim + view -> sealed verdict (accept_pending carries verdict_token, required by wp.workspace_merge)",
-                obj_schema(serde_json::json!({"claim": claim_schema(), "view": view_schema(), "in_flight": {"type": "array", "items": view_schema()}, "merged": {"type": "array", "items": {"type": "string"}}, "ts": {"type": "string", "maxLength": 128}}), &["claim", "view"])),
+                obj_schema(serde_json::json!({"claim": claim_schema(), "view": view_schema(), "in_flight": {"type": "array", "maxItems": 10000, "items": view_schema()}, "merged": {"type": "array", "maxItems": 100000, "items": {"type": "string", "maxLength": 256}}, "ts": {"type": "string", "maxLength": 128}}), &["claim", "view"])),
             contract_gated("canon_insert", "insert a canon rule (append-only; supersession via supersedes)",
                 obj_schema(serde_json::json!({"rule": rule_schema()}), &["rule"]),
                 MutationClass::Write, "wg.canon.write"),
             contract("canon_get", "resolve a canon rule by id",
-                obj_schema(serde_json::json!({"id": {"type": "string"}}), &["id"])),
+                obj_schema(serde_json::json!({"id": {"type": "string", "maxLength": 256}}), &["id"])),
             contract("canon_active", "all active (non-superseded) canon rules",
                 obj_schema(serde_json::json!({}), &[])),
             contract("canon_to_policy", "compile the canon store to a governor Policy",
@@ -534,12 +553,15 @@ impl Organelle for GovernOrganelle {
                 if !canonical_id(&str_in(&input, "agent_id")?)
                     || !canonical_id(&str_in(&input, "task_id")?)
                 {
-                    return Err(failed(
+                    return Err(rejected(
                         "agent_id and task_id must be canonical ids".to_string(),
                     ));
                 }
-                if str_in(&input, "intent")?.trim().is_empty() {
-                    return Err(failed("intent must be non-blank".to_string()));
+                let intent = str_in(&input, "intent")?;
+                if intent.trim().is_empty() || intent.chars().any(invisible) {
+                    return Err(rejected(
+                        "intent must be non-blank, no controls/bidi".to_string(),
+                    ));
                 }
                 let claim = ChangeClaim::propose(
                     &str_in(&input, "change_id")?,
@@ -576,6 +598,64 @@ impl Organelle for GovernOrganelle {
                         }
                     }
                 }
+                // Wave123: policy rules validated — blank/bidi ids,
+                // control reasons, matcher-impossible patterns, and
+                // duplicate rule ids were silently classified under.
+                if let Some(rules) = input
+                    .get("policy")
+                    .and_then(|p| p.get("rules"))
+                    .and_then(|r| r.as_array())
+                {
+                    if rules.len() > 1000 {
+                        return Err(rejected("policy rules exceed 1000".to_string()));
+                    }
+                    let mut seen_ids = HashSet::new();
+                    for r in rules {
+                        let id = r.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let forbids = r
+                            .get("forbidden_contract")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let reason = r.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                        if !canonical_id(id)
+                            || !canonical_id(forbids)
+                            || reason.trim().is_empty()
+                            || reason.chars().count() > 100_000
+                            || reason.chars().any(invisible)
+                            || !seen_ids.insert(id.to_string())
+                        {
+                            return Err(rejected(
+                                "policy rules need canonical id/forbidden_contract, clean reason, unique ids"
+                                    .to_string(),
+                            ));
+                        }
+                        if let Some(pats) = r.get("file_patterns") {
+                            let arr = pats.as_array().ok_or_else(|| {
+                                rejected("file_patterns must be an array".to_string())
+                            })?;
+                            if arr.len() > 1000
+                                || arr.iter().any(|p| {
+                                    let Some(p) = p.as_str() else { return true };
+                                    let body = p.strip_suffix('*').unwrap_or(p);
+                                    p.chars().count() > 4096
+                                        || body.is_empty()
+                                        || body.contains('*')
+                                        || body.contains('\\')
+                                        || body.starts_with('/')
+                                        || body
+                                            .split('/')
+                                            .any(|s| s.is_empty() || s == "." || s == "..")
+                                        || p.chars().any(invisible)
+                                })
+                            {
+                                return Err(rejected(
+                                    "file_patterns must be <=1000 relative exact/trailing-* patterns"
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
                 // Wave89: scalar optionals validated before nested
                 // deserialization, so mistyped merged is not masked
                 // by a malformed view/policy.
@@ -583,17 +663,17 @@ impl Organelle for GovernOrganelle {
                 let a: ChangeView = from_json(
                     input
                         .get("a")
-                        .ok_or_else(|| failed("missing a".to_string()))?,
+                        .ok_or_else(|| rejected("missing a".to_string()))?,
                 )?;
                 let b: ChangeView = from_json(
                     input
                         .get("b")
-                        .ok_or_else(|| failed("missing b".to_string()))?,
+                        .ok_or_else(|| rejected("missing b".to_string()))?,
                 )?;
                 let policy: Policy = from_json(
                     input
                         .get("policy")
-                        .ok_or_else(|| failed("missing policy".to_string()))?,
+                        .ok_or_else(|| rejected("missing policy".to_string()))?,
                 )?;
                 let conflicts = wreck_graph::classify(&a, &b, &merged, &policy);
                 to_json(&conflicts)
@@ -617,13 +697,20 @@ impl Organelle for GovernOrganelle {
                 let mut claim: ChangeClaim = from_json(
                     input
                         .get("claim")
-                        .ok_or_else(|| failed("missing claim".to_string()))?,
+                        .ok_or_else(|| rejected("missing claim".to_string()))?,
                 )?;
                 let view: ChangeView = from_json(
                     input
                         .get("view")
-                        .ok_or_else(|| failed("missing view".to_string()))?,
+                        .ok_or_else(|| rejected("missing view".to_string()))?,
                 )?;
+                // Wave123: an all-zero seal key is public knowledge;
+                // tokens sealed under it are forgeable by anyone.
+                if self.seal_key.iter().all(|b| *b == 0) {
+                    return Err(failed(
+                        "seal key must not be all zero (controlled custody)".to_string(),
+                    ));
+                }
                 let policy = self
                     .canon
                     .lock()
@@ -635,6 +722,14 @@ impl Organelle for GovernOrganelle {
                     .map_err(failed)?
                 {
                     DecideOutcome::AcceptPending { draft } => {
+                        // Wave123: a sealed accept token needs a real
+                        // timestamp; empty ts sealed timeless tokens.
+                        if ts.is_empty() {
+                            return Err(rejected(
+                                "ts is required when decide accepts (sealed verdict token)"
+                                    .to_string(),
+                            ));
+                        }
                         // Q3: the accept draft is UNSEALED (sealing
                         // normally happens post-merge in
                         // complete_merge), so wp had nothing
@@ -666,14 +761,14 @@ impl Organelle for GovernOrganelle {
                 let rule: CanonRule = from_json(
                     input
                         .get("rule")
-                        .ok_or_else(|| failed("missing rule".to_string()))?,
+                        .ok_or_else(|| rejected("missing rule".to_string()))?,
                 )?;
                 let id = rule.id.clone();
                 self.canon
                     .lock()
                     .map_err(|_| failed("canon lock poisoned".to_string()))?
                     .try_insert(rule)
-                    .map_err(failed)?;
+                    .map_err(rejected)?;
                 Ok(serde_json::json!({"inserted": id}))
             }
             "canon_get" => {
@@ -681,7 +776,7 @@ impl Organelle for GovernOrganelle {
                 // Wave57: a padded id silently resolving to found:false
                 // hides a caller bug; refuse non-canonical ids.
                 if !canonical_id(&str_in(&input, "id")?) {
-                    return Err(failed("id must be a canonical rule id".to_string()));
+                    return Err(rejected("id must be a canonical rule id".to_string()));
                 }
                 let g = self
                     .canon

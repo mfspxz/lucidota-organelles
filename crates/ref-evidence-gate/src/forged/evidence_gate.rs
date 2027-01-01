@@ -24,7 +24,9 @@ use std::sync::OnceLock;
 fn broad_myth_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(whole|entire|all\s+of|complete|completed|finished|100%|production\s+ready|system\s+complete|crowned\s+whole)\b").unwrap()
+        // Wave123: \b after % never matches before a space, so
+        // "100% ready" evaded; hyphen/space variants likewise.
+        Regex::new(r"(?i)(\b(whole|entire|all\s+of|complete|completed|finished|production[\s-]+ready|system[\s-]+complete|crowned\s+whole)\b|\b100\s*%)").unwrap()
     })
 }
 
@@ -32,7 +34,7 @@ fn broad_myth_re() -> &'static Regex {
 fn scoped_ok_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(golden path|single[- ]instruction|no[- ]materialization|regression gate|same[- ]lineage|canonical graph scanner|spine authority|proof kernel|status ledger|graph write fence)\b").unwrap()
+        Regex::new(r"(?i)\b(golden[\s-]+path|single[- ]instruction|no[- ]materialization|regression[\s-]+gate|same[- ]lineage|canonical\s+graph\s+scanner|spine\s+authority|proof\s+kernel|status\s+ledger|graph\s+write\s+fence)\b").unwrap()
     })
 }
 
@@ -51,8 +53,23 @@ pub enum ClaimClass {
 
 /// Classify a free-text status claim on the overclaim axis.
 pub fn classify_claim(text: &str) -> ClaimClass {
-    let broad = broad_myth_re().is_match(text);
-    let scoped = scoped_ok_re().is_match(text);
+    // Wave123: invisible/bidi insertions ("wh\u{200b}ole") and
+    // NBSP/whitespace runs evaded the word patterns.
+    let normalized: String = text
+        .chars()
+        .filter(|c| {
+            !matches!(c,
+                '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{feff}')
+        })
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    let broad = broad_myth_re().is_match(&normalized);
+    let scoped = scoped_ok_re().is_match(&normalized);
     match (broad, scoped) {
         (true, true) => ClaimClass::BroadButScoped,
         (true, false) => ClaimClass::BroadMyth,

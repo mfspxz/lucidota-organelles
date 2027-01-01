@@ -26,9 +26,9 @@
 //!    verification of the kernel signature against a keystore-held pubkey.
 //!    The VM then executes exactly as designed — but the bool is earned.
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use pt_contracts::ExecutionContext;
-use pt_forged::GateVerdict;
+use pt_forged::{ClaimClass, GateVerdict, StatusClass};
 use pt_keystore::{KeyRole, Keystore};
 use serde::{Deserialize, Serialize};
 
@@ -123,9 +123,9 @@ pub fn verify_signed_verdict(sv: &SignedVerdict) -> Result<GateVerdict, ComposeE
         .as_slice()
         .try_into()
         .map_err(|_| ComposeError::BadKeyMaterial)?;
-    let vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| ComposeError::BadKeyMaterial)?;
+    let vk = check_strong_key(&pk_bytes)?;
     let sig = Signature::from_bytes(&sig_bytes);
-    vk.verify(sv.verdict_json.as_bytes(), &sig)
+    vk.verify_strict(sv.verdict_json.as_bytes(), &sig)
         .map_err(|_| ComposeError::SignatureInvalid)?;
     parse_verdict_strict(&sv.verdict_json)
 }
@@ -147,7 +147,7 @@ pub fn verified_context(
 ) -> Result<ExecutionContext, ComposeError> {
     let vk = ks.pubkey(role)?;
     let sig = Signature::from_bytes(kernel_sig);
-    let valid = vk.verify(kernel_msg, &sig).is_ok();
+    let valid = !vk.is_weak() && vk.verify_strict(kernel_msg, &sig).is_ok();
     Ok(ExecutionContext {
         block_height,
         block_timestamp,
@@ -188,6 +188,16 @@ fn canonical_hex(s: &str, hex_len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Wave123: weak/small-order verifying keys never authenticate;
+/// enrolling or accepting one as a trust root is a silent dead pin.
+fn check_strong_key(pk: &[u8; 32]) -> Result<VerifyingKey, ComposeError> {
+    let vk = VerifyingKey::from_bytes(pk).map_err(|_| ComposeError::BadKeyMaterial)?;
+    if vk.is_weak() {
+        return Err(ComposeError::BadKeyMaterial);
+    }
+    Ok(vk)
+}
+
 fn check_packet(
     sv_pubkey: &str,
     sv_signature: &str,
@@ -213,9 +223,36 @@ fn validate_verdict(v: &GateVerdict) -> Result<(), ComposeError> {
             "verdict admitted contradicts blockers".into(),
         ));
     }
-    if v.blockers.len() > 100 || v.blockers.iter().any(|b| b.len() > 4096) {
+    // Wave123: admitted must be semantically admissible — a signed
+    // BroadMyth/Neutral or Partial/Upgrade "admitted" verdict is
+    // not a gate record, however genuine the signature.
+    if v.admitted
+        && (matches!(v.claim_class, ClaimClass::BroadMyth | ClaimClass::Neutral)
+            || v.status_class != StatusClass::Pass)
+    {
         return Err(ComposeError::Serde(
-            "verdict blockers exceed budget (100 entries / 4096 chars)".into(),
+            "admitted verdict must be scoped with terminal Pass status".into(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    if v.blockers.len() > 100
+        || v.blockers.iter().any(|b| {
+            b.trim().is_empty()
+                || b.chars().count() > 4096
+                || b.chars().any(|c| {
+                    c.is_control()
+                        || matches!(c,
+                            '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                            | '\u{200b}'..='\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'..='\u{206f}'
+                            | '\u{feff}')
+                })
+                || !seen.insert(b.as_str())
+        })
+    {
+        return Err(ComposeError::Serde(
+            "verdict blockers exceed budget or are blank/duplicate/control".into(),
         ));
     }
     Ok(())
@@ -323,9 +360,17 @@ fn validate_binding(binding: &VerdictBinding) -> Result<(), ComposeError> {
         // never match the host-enrolled binding they claim to be.
         if value.trim().is_empty()
             || value.trim() != value
-            || value.len() > 256
+            || value.chars().count() > 256
             || value.chars().any(|c| {
-                c.is_control() || matches!(c, '\u{feff}' | '\u{200b}' | '\u{2060}' | '\u{00ad}')
+                c.is_control()
+                    || matches!(c,
+                        '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}' | '\u{2029}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{206f}'
+                        | '\u{feff}')
             })
         {
             return Err(ComposeError::Serde(format!(
@@ -393,9 +438,9 @@ pub fn verify_signed_verdict_bound(
         .as_slice()
         .try_into()
         .map_err(|_| ComposeError::BadKeyMaterial)?;
-    let vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| ComposeError::BadKeyMaterial)?;
+    let vk = check_strong_key(&pk_bytes)?;
     let sig = Signature::from_bytes(&sig_bytes);
-    vk.verify(
+    vk.verify_strict(
         &bound_payload(&sv.binding, sv.signer_role, &sv.verdict_json),
         &sig,
     )
@@ -483,7 +528,7 @@ impl HostVerdictTrust {
             .as_slice()
             .try_into()
             .map_err(|_| ComposeError::BadKeyMaterial)?;
-        VerifyingKey::from_bytes(&pk).map_err(|_| ComposeError::BadKeyMaterial)?;
+        check_strong_key(&pk)?;
         validate_binding(&expected_binding)?;
         Ok(Self {
             pinned_role,

@@ -56,11 +56,28 @@ pub fn organelle() -> Arc<dyn Organelle> {
 }
 
 /// Wave89: bounded/masked echo; error lists capped in count and size.
+fn invisible(c: char) -> bool {
+    // Wave123: canonical invisible/bidi set, masked in echoes.
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}')
+}
 fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+        .map(|c| if invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
 }
 fn cap_errors(errs: Vec<String>) -> Vec<String> {
     let total = errs.len();
@@ -68,10 +85,15 @@ fn cap_errors(errs: Vec<String>) -> Vec<String> {
         .into_iter()
         .take(100)
         .map(|e| {
-            e.chars()
+            let mut s: String = e
+                .chars()
                 .take(256)
-                .map(|c| if c.is_control() { '?' } else { c })
-                .collect()
+                .map(|c| if invisible(c) { '?' } else { c })
+                .collect();
+            if e.chars().count() > 256 {
+                s.push_str("...");
+            }
+            s
         })
         .collect();
     if total > 100 {
@@ -183,16 +205,33 @@ impl Organelle for JsonValidate {
             let Some(obj) = schema.as_object() else {
                 return;
             };
+            // Wave123: integer-valued floats (2.0) are valid JSON
+            // Schema integers; only non-integral/negative refuse.
+            fn keyword_u64(v: &Value) -> Option<u64> {
+                if let Some(u) = v.as_u64() {
+                    return Some(u);
+                }
+                let f = v.as_f64()?;
+                if v.is_number()
+                    && f.is_finite()
+                    && f.fract() == 0.0
+                    && (0.0..18446744073709551616.0).contains(&f)
+                {
+                    Some(f as u64)
+                } else {
+                    None
+                }
+            }
             for key in ["minLength", "maxLength", "minItems", "maxItems"] {
                 if let Some(v) = obj.get(key) {
-                    if v.as_u64().is_none() {
+                    if keyword_u64(v).is_none() {
                         errs.push(format!("{key} must be a non-negative integer"));
                     }
                 }
             }
             if let (Some(lo), Some(hi)) = (
-                obj.get("minItems").and_then(|v| v.as_u64()),
-                obj.get("maxItems").and_then(|v| v.as_u64()),
+                obj.get("minItems").and_then(keyword_u64),
+                obj.get("maxItems").and_then(keyword_u64),
             ) {
                 if lo > hi {
                     errs.push(format!("minItems {lo} exceeds maxItems {hi}"));
@@ -215,6 +254,50 @@ impl Organelle for JsonValidate {
                         errs.push("duplicate enum entry".to_string());
                         break;
                     }
+                }
+            }
+            // Wave123: unsatisfiable schemas named as such instead
+            // of silently rejecting every value.
+            if obj.get("additionalProperties") == Some(&Value::Bool(false)) {
+                if let Some(req) = obj.get("required").and_then(|v| v.as_array()) {
+                    let props = obj.get("properties").and_then(|v| v.as_object());
+                    for r in req.iter().filter_map(|v| v.as_str()) {
+                        if !props.is_some_and(|p| p.contains_key(r)) {
+                            errs.push(format!(
+                                "unsatisfiable schema: required property \"{}\" is refused by additionalProperties",
+                                bounded(r)
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(c) = obj.get("const") {
+                let type_ok = match obj.get("type").and_then(|v| v.as_str()) {
+                    None => true,
+                    Some("object") => c.is_object(),
+                    Some("array") => c.is_array(),
+                    Some("string") => c.is_string(),
+                    Some("number") => c.is_number(),
+                    Some("integer") => {
+                        c.as_i64().is_some()
+                            || c.as_u64().is_some()
+                            || c.as_f64()
+                                .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+                    }
+                    Some("boolean") => c.is_boolean(),
+                    Some("null") => c.is_null(),
+                    Some(_) => true,
+                };
+                let bound_ok = match (
+                    c.as_f64(),
+                    obj.get("minimum").and_then(|v| v.as_f64()),
+                    obj.get("maximum").and_then(|v| v.as_f64()),
+                ) {
+                    (Some(x), lo, hi) => lo.is_none_or(|l| x >= l) && hi.is_none_or(|h| x <= h),
+                    _ => true,
+                };
+                if !type_ok || !bound_ok {
+                    errs.push("unsatisfiable schema: const contradicts type/bounds".to_string());
                 }
             }
             if let Some(pat) = obj.get("pattern").and_then(|v| v.as_str()) {
@@ -265,6 +348,17 @@ impl Organelle for JsonValidate {
                             && f < 9_223_372_036_854_775_808.0 =>
                     {
                         Value::from(f as i64)
+                    }
+                    // Wave123: integral floats in u64 range (1e19)
+                    // are integers and equal their u64 spelling.
+                    Some(f)
+                        if n.is_f64()
+                            && f.is_finite()
+                            && f.fract() == 0.0
+                            && (9_223_372_036_854_775_808.0..18446744073709551616.0)
+                                .contains(&f) =>
+                    {
+                        Value::from(f as u64)
                     }
                     _ => v.clone(),
                 },
@@ -351,6 +445,58 @@ impl Organelle for JsonValidate {
                     exact_bounds(items, v, errs);
                 }
             }
+        }
+        // Wave123: validator scans enum linearly per checked
+        // value, so enum x value-subtree is quadratic work inside
+        // the node caps (a scalar against a 90k enum stays valid,
+        // wave89-pinned; an array against a large items-enum does
+        // not get unbounded comparisons).
+        fn enum_work_exceeded(schema: &Value, value: &Value) -> bool {
+            // Aggregate visits per enum-bearing schema node: an
+            // items-enum is scanned once per array element.
+            let mut visits: std::collections::HashMap<*const Value, (usize, usize)> =
+                std::collections::HashMap::new();
+            let mut stack: Vec<(&Value, &Value)> = vec![(schema, value)];
+            while let Some((s, v)) = stack.pop() {
+                let Some(obj) = s.as_object() else { continue };
+                if let Some(enm) = obj.get("enum").and_then(|e| e.as_array()) {
+                    let entry = visits.entry(s as *const Value).or_insert((enm.len(), 0));
+                    entry.1 += 1;
+                }
+                if let (Some(props), Some(map)) = (
+                    obj.get("properties").and_then(|x| x.as_object()),
+                    v.as_object(),
+                ) {
+                    for (k, sub) in props {
+                        if let Some(x) = map.get(k) {
+                            stack.push((sub, x));
+                        }
+                    }
+                }
+                if let (Some(items), Some(arr)) = (obj.get("items"), v.as_array()) {
+                    for x in arr {
+                        stack.push((items, x));
+                    }
+                }
+                if let (Some(ap), Some(map)) = (obj.get("additionalProperties"), v.as_object()) {
+                    if ap.is_object() {
+                        let props = obj.get("properties").and_then(|x| x.as_object());
+                        for (k, x) in map {
+                            if !props.is_some_and(|p| p.contains_key(k)) {
+                                stack.push((ap, x));
+                            }
+                        }
+                    }
+                }
+            }
+            visits
+                .values()
+                .any(|(len, count)| len.saturating_mul(*count) > 10_000_000)
+        }
+        if enum_work_exceeded(schema, &input["value"]) {
+            return Ok(
+                serde_json::json!({"valid": false, "errors": ["enum validation work exceeds budget"]}),
+            );
         }
         let norm_schema = normalize_numbers(schema);
         let norm_value = normalize_numbers(&input["value"]);

@@ -5,13 +5,14 @@
 //! specific signer without revealing message content to third parties.
 //! Adapted for integration with pt-keystore's key hierarchy.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A provenanced message — content-hashed with an attestation signature.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProvenancedMessage {
     /// Hex-encoded Ed25519 signature (64 bytes → 128 hex chars).
     pub attestation_hex: String,
@@ -114,6 +115,22 @@ impl WillowProvenance {
         trust: &WillowTrust,
         now: i64,
     ) -> Result<(), WillowError> {
+        // Wave123: canonical lowercase hex only, bounded message,
+        // no pre-epoch timestamps.
+        fn canonical_hex(s: &str, hex_len: usize) -> bool {
+            s.len() == hex_len
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+        if !canonical_hex(&token.attester_pubkey_hex, 64) {
+            return Err(WillowError::BadKey);
+        }
+        if !canonical_hex(&token.attestation_hex, 128) || token.message.len() > 1_000_000 {
+            return Err(WillowError::BadSignature);
+        }
+        if token.timestamp < 0 || now < 0 {
+            return Err(WillowError::StaleTimestamp);
+        }
         let pinned = trust
             .roots
             .get(&token.epoch)
@@ -144,7 +161,10 @@ impl WillowProvenance {
             .map_err(|_| WillowError::BadSignature)?;
         let vk = VerifyingKey::from_bytes(pinned).map_err(|_| WillowError::BadKey)?;
         let sig = Signature::from_bytes(&sig_bytes);
-        vk.verify(
+        if vk.is_weak() {
+            return Err(WillowError::BadKey);
+        }
+        vk.verify_strict(
             &signing_payload(token.epoch, token.timestamp, &token.message),
             &sig,
         )
@@ -153,7 +173,7 @@ impl WillowProvenance {
 
     /// Rotate to a new epoch key.
     pub fn rotate_epoch(&mut self) -> u64 {
-        self.current_epoch += 1;
+        self.current_epoch = self.current_epoch.saturating_add(1);
         let new_key = SigningKey::generate(&mut rand_core::OsRng);
         self.epoch_keys.insert(self.current_epoch, new_key.clone());
         self.signing_key = new_key;
@@ -201,13 +221,24 @@ impl WillowTrust {
 
     /// Pin `pubkey_hex` as the attester key for `epoch`.
     pub fn pin(&mut self, epoch: u64, pubkey_hex: &str) -> Result<(), WillowError> {
+        // Wave123: canonical lowercase hex, strong keys only.
+        if pubkey_hex.len() != 64
+            || !pubkey_hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(WillowError::BadKey);
+        }
         let key: [u8; 32] = hex::decode(pubkey_hex)
             .map_err(|_| WillowError::BadKey)?
             .as_slice()
             .try_into()
             .map_err(|_| WillowError::BadKey)?;
-        // Reject non-curve points at enrollment, not at verify time.
-        VerifyingKey::from_bytes(&key).map_err(|_| WillowError::BadKey)?;
+        // Reject non-curve/weak points at enrollment, not verify.
+        let vk = VerifyingKey::from_bytes(&key).map_err(|_| WillowError::BadKey)?;
+        if vk.is_weak() {
+            return Err(WillowError::BadKey);
+        }
         self.roots.insert(epoch, key);
         Ok(())
     }

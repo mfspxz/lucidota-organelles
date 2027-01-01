@@ -43,10 +43,10 @@ fn c2_r005_tamper_transplant_and_structure_fail_closed() {
     let mut t = v.clone();
     let other = t["keys"][1]["pubkey"].clone();
     t["keys"][0]["pubkey"] = other;
-    let loaded = Keystore::from_json(&t.to_string(), "synthetic-pw").unwrap();
+    // Wave123: duplicate pubkey across roles refused at load.
     assert!(
-        loaded.sign(KeyRole::Master, b"m").is_err(),
-        "pubkey swap must not sign"
+        Keystore::from_json(&t.to_string(), "synthetic-pw").is_err(),
+        "pubkey swap must not load or sign"
     );
 
     // Ciphertext bitflip.
