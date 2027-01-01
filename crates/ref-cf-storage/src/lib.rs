@@ -143,6 +143,30 @@ impl From<TransportError> for CfError {
     }
 }
 
+/// Canonical invisible/bidi lookalike set (wave120).
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
+
+/// Bounded, sanitized echo of caller/server strings in errors (wave120:
+/// server error messages were echoed unbounded with bidi raw).
+fn bounded_echo(s: &str, max_chars: usize) -> String {
+    let mut out: String = s
+        .chars()
+        .take(max_chars)
+        .map(|c| if invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
 fn join_errors(errors: &[CfApiError]) -> String {
     if errors.is_empty() {
         return "no error detail in response".to_string();
@@ -270,6 +294,7 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), CfError> {
             b'\'' | b'"' | b'`' => {
                 let quote = bytes[i];
                 i += 1;
+                let mut terminated = false;
                 while i < bytes.len() {
                     if bytes[i] == quote {
                         if i + 1 < bytes.len() && bytes[i + 1] == quote {
@@ -277,15 +302,30 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), CfError> {
                             continue;
                         }
                         i += 1;
+                        terminated = true;
                         break;
                     }
                     i += 1;
+                }
+                // Wave120: an unterminated literal swallowed the rest of
+                // the statement and still validated as read-only.
+                if !terminated {
+                    return Err(CfError::InvalidRequest(
+                        "d1_query refused (cf.d1.read is read-only): unterminated quoted literal/identifier"
+                            .to_string(),
+                    ));
                 }
                 cleaned.push(' ');
             }
             b'[' => {
                 while i < bytes.len() && bytes[i] != b']' {
                     i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err(CfError::InvalidRequest(
+                        "d1_query refused (cf.d1.read is read-only): unterminated [identifier]"
+                            .to_string(),
+                    ));
                 }
                 i += 1;
                 cleaned.push(' ');
@@ -298,8 +338,19 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), CfError> {
             }
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
                 i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                let mut terminated = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        terminated = true;
+                        break;
+                    }
                     i += 1;
+                }
+                if !terminated {
+                    return Err(CfError::InvalidRequest(
+                        "d1_query refused (cf.d1.read is read-only): unterminated block comment"
+                            .to_string(),
+                    ));
                 }
                 i = (i + 2).min(bytes.len());
                 cleaned.push(' ');
@@ -430,6 +481,41 @@ fn pct_encode(s: &str, keep_slash: bool) -> String {
     out
 }
 
+/// Wave120: KV put options were unvalidated (ttl below the documented
+/// 60s minimum, ttl+expiration both sent, epoch expiration).
+fn validate_kv_put_options(opts: &KvPutOptions) -> Result<(), CfError> {
+    if let Some(ttl) = opts.expiration_ttl {
+        if ttl < 60 {
+            return Err(CfError::InvalidRequest(
+                "expiration_ttl must be at least 60 seconds".to_string(),
+            ));
+        }
+    }
+    if opts.expiration_ttl.is_some() && opts.expiration.is_some() {
+        return Err(CfError::InvalidRequest(
+            "expiration_ttl and expiration are mutually exclusive".to_string(),
+        ));
+    }
+    if opts.expiration == Some(0) {
+        return Err(CfError::InvalidRequest(
+            "expiration must be a positive unix timestamp".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Wave120: KV list limit was unvalidated (0 / over the 1000 maximum).
+fn validate_kv_list_options(opts: &KvListOptions) -> Result<(), CfError> {
+    if let Some(limit) = opts.limit {
+        if !(1..=1000).contains(&limit) {
+            return Err(CfError::InvalidRequest(
+                "limit must be in 1..=1000".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn require_nonempty(what: &str, v: &str) -> Result<(), CfError> {
     if v.is_empty() {
         return Err(CfError::InvalidRequest(format!("{what} must not be empty")));
@@ -508,7 +594,49 @@ impl CfRestClient {
     }
 
     fn url(&self, path: &str) -> String {
-        format!("{}/accounts/{}{}", self.api_base, self.account_id, path)
+        // Wave120: account_id was interpolated unencoded; a crafted id
+        // reshaped the path/query. One percent-encoded segment.
+        format!(
+            "{}/accounts/{}{}",
+            self.api_base,
+            pct_encode(&self.account_id, false),
+            path
+        )
+    }
+
+    /// Wave120: empty/whitespace/control credentials and a malformed
+    /// api_base failed only at the transport (or reshaped the URL);
+    /// refuse before any request. The token goes in a header, so
+    /// control/invisible/whitespace in it is header injection.
+    fn validate_identity(&self) -> Result<(), CfError> {
+        if self.account_id.is_empty() || self.account_id.chars().any(invisible) {
+            return Err(CfError::InvalidRequest(
+                "account_id must be non-empty without control/invisible characters".to_string(),
+            ));
+        }
+        if self.token.is_empty()
+            || self
+                .token
+                .chars()
+                .any(|c| invisible(c) || c.is_whitespace())
+        {
+            return Err(CfError::InvalidRequest(
+                "api token must be non-empty without whitespace/control/invisible characters"
+                    .to_string(),
+            ));
+        }
+        let base_ok = (self.api_base.starts_with("https://")
+            || self.api_base.starts_with("http://"))
+            && !self
+                .api_base
+                .chars()
+                .any(|c| invisible(c) || c.is_whitespace() || c == '?' || c == '#');
+        if !base_ok {
+            return Err(CfError::InvalidRequest(
+                "api_base must be an http(s) URL without query/fragment/whitespace".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// One HTTP round trip.  Any status comes back as an outcome;
@@ -522,6 +650,7 @@ impl CfRestClient {
         body: Option<Vec<u8>>,
         content_type: Option<&str>,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), CfError> {
+        self.validate_identity()?;
         let mut req = HttpsRequest::new(method, self.url(path))
             .header("Authorization", format!("Bearer {}", self.token))
             .timeout_ms(self.timeout_ms)
@@ -569,9 +698,10 @@ fn parse_envelope(status: u16, bytes: &[u8]) -> Result<Value, CfError> {
         .and_then(|v| v["errors"].as_array().cloned())
         .unwrap_or_default()
         .iter()
+        .take(16)
         .map(|e| CfApiError {
             code: e["code"].as_i64().unwrap_or(0),
-            message: e["message"].as_str().unwrap_or("").to_string(),
+            message: bounded_echo(e["message"].as_str().unwrap_or(""), 256),
         })
         .collect();
     if status == 401 || status == 403 {
@@ -587,7 +717,10 @@ fn parse_envelope(status: u16, bytes: &[u8]) -> Result<Value, CfError> {
                 code: 0,
                 message: format!(
                     "HTTP {status} without a Cloudflare error envelope: {}",
-                    String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
+                    bounded_echo(
+                        &String::from_utf8_lossy(&bytes[..bytes.len().min(200)]),
+                        200
+                    )
                 ),
             }]
         } else {
@@ -611,15 +744,137 @@ fn meta_from(v: &Value) -> D1Meta {
     }
 }
 
+/// Wave120: a present-but-mistyped meta field was indistinguishable from
+/// an absent one (both became None). Absent stays None; mistyped or
+/// negative-count meta is a malformed success shape.
+fn validate_meta(v: &Value) -> Result<(), CfError> {
+    let bad = |what: &str| {
+        Err(CfError::Api {
+            status: 200,
+            errors: vec![CfApiError {
+                code: 0,
+                message: format!("malformed D1 meta: {what}"),
+            }],
+        })
+    };
+    if v.is_null() {
+        return Ok(());
+    }
+    let Some(obj) = v.as_object() else {
+        return bad("meta is not an object");
+    };
+    if let Some(x) = obj.get("changed_db") {
+        if !x.is_boolean() && !x.is_null() {
+            return bad("changed_db is not a boolean");
+        }
+    }
+    for field in ["changes", "rows_read", "rows_written"] {
+        if let Some(x) = obj.get(field) {
+            match x.as_i64() {
+                Some(n) if n >= 0 => {}
+                _ if x.is_null() => {}
+                _ => return bad(field),
+            }
+        }
+    }
+    if let Some(x) = obj.get("last_row_id") {
+        if x.as_i64().is_none() && !x.is_null() {
+            return bad("last_row_id is not an integer");
+        }
+    }
+    if let Some(x) = obj.get("duration") {
+        match x.as_f64() {
+            Some(d) if d.is_finite() && d >= 0.0 => {}
+            _ if x.is_null() => {}
+            _ => return bad("duration"),
+        }
+    }
+    Ok(())
+}
+
+/// Wave120: kv_list silently invented an empty page from a malformed
+/// success shape (mistyped keys/cursor/list_complete, nameless keys).
+fn parse_kv_list_page(result: &Value) -> Result<KvListPage, CfError> {
+    let bad = |what: &str| {
+        Err(CfError::Api {
+            status: 200,
+            errors: vec![CfApiError {
+                code: 0,
+                message: format!("malformed KV list result: {what}"),
+            }],
+        })
+    };
+    let Some(raw_keys) = result["keys"].as_array() else {
+        return bad("keys is not an array");
+    };
+    let mut keys = Vec::with_capacity(raw_keys.len());
+    for k in raw_keys {
+        let Some(name) = k["name"].as_str().filter(|n| !n.is_empty()) else {
+            return bad("key without a non-empty name");
+        };
+        let expiration = match k.get("expiration") {
+            None | Some(Value::Null) => None,
+            Some(x) => match x.as_i64() {
+                Some(n) => Some(n),
+                None => return bad("key expiration is not an integer"),
+            },
+        };
+        keys.push(KvKey {
+            name: name.to_string(),
+            expiration,
+            metadata: if k["metadata"].is_null() {
+                None
+            } else {
+                Some(k["metadata"].clone())
+            },
+        });
+    }
+    let Some(list_complete) = result["list_complete"].as_bool() else {
+        return bad("list_complete is not a boolean");
+    };
+    let cursor = match result.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(x) => match x.as_str().filter(|c| !c.is_empty()) {
+            Some(c) => Some(c.to_string()),
+            None => return bad("cursor is not a non-empty string"),
+        },
+    };
+    if !list_complete && cursor.is_none() {
+        return bad("incomplete page without a cursor");
+    }
+    Ok(KvListPage {
+        keys,
+        list_complete,
+        cursor,
+    })
+}
+
 /// Parse one D1 statement result out of the envelope `result` array.
 fn d1_statement(result: Value, status_what: &str) -> Result<(Vec<Value>, D1Meta), CfError> {
-    let arr = result.as_array().cloned().unwrap_or_default();
-    let first = arr.into_iter().next().unwrap_or(Value::Null);
+    // Wave120: an empty/mistyped statement result silently became zero
+    // rows with default meta. A success shape must say so.
+    let bad = |what: &str| {
+        Err(CfError::Api {
+            status: 200,
+            errors: vec![CfApiError {
+                code: 0,
+                message: format!("{status_what}: malformed D1 statement result: {what}"),
+            }],
+        })
+    };
+    let Some(arr) = result.as_array() else {
+        return bad("result is not an array");
+    };
+    let Some(first) = arr.first() else {
+        return bad("result array is empty");
+    };
     if first["success"].as_bool() == Some(false) {
-        let msg = first["error"]
-            .as_str()
-            .unwrap_or("D1 statement failed without an error message")
-            .to_string();
+        let msg = bounded_echo(
+            first["error"]
+                .as_str()
+                .unwrap_or("D1 statement failed without an error message"),
+            256,
+        );
         return Err(CfError::Api {
             status: 200,
             errors: vec![CfApiError {
@@ -628,8 +883,14 @@ fn d1_statement(result: Value, status_what: &str) -> Result<(Vec<Value>, D1Meta)
             }],
         });
     }
-    let rows = first["results"].as_array().cloned().unwrap_or_default();
-    Ok((rows, meta_from(&first["meta"])))
+    if first["success"].as_bool() != Some(true) {
+        return bad("statement success is not true");
+    }
+    let Some(rows) = first["results"].as_array() else {
+        return bad("results is not an array");
+    };
+    validate_meta(&first["meta"])?;
+    Ok((rows.clone(), meta_from(&first["meta"])))
 }
 
 impl KvStore for CfRestClient {
@@ -648,8 +909,16 @@ impl KvStore for CfRestClient {
             // a miss, not a failure.
             404 => Ok(None),
             _ => {
+                // Wave120: an unexpected 2xx success envelope was read
+                // as a miss. Only 200 is a value, only 404 is a miss.
                 parse_envelope(status, &bytes)?;
-                Ok(None) // unreachable in practice; envelope errors above
+                Err(CfError::Api {
+                    status,
+                    errors: vec![CfApiError {
+                        code: 0,
+                        message: format!("unexpected HTTP {status} for KV get"),
+                    }],
+                })
             }
         }
     }
@@ -663,6 +932,7 @@ impl KvStore for CfRestClient {
     ) -> Result<(), CfError> {
         require_nonempty("namespace id", binding)?;
         require_nonempty("key", key)?;
+        validate_kv_put_options(opts)?;
         let mut path = format!(
             "/storage/kv/namespaces/{}/values/{}",
             pct_encode(binding, false),
@@ -707,6 +977,7 @@ impl KvStore for CfRestClient {
 
     fn kv_list(&self, binding: &str, opts: &KvListOptions) -> Result<KvListPage, CfError> {
         require_nonempty("namespace id", binding)?;
+        validate_kv_list_options(opts)?;
         let mut path = format!("/storage/kv/namespaces/{}/keys", pct_encode(binding, false));
         let mut q: Vec<String> = vec![];
         if let Some(p) = &opts.prefix {
@@ -722,26 +993,7 @@ impl KvStore for CfRestClient {
             path = format!("{path}?{}", q.join("&"));
         }
         let result = self.envelope(Method::Get, &path, None, None)?;
-        let keys = result["keys"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|k| KvKey {
-                name: k["name"].as_str().unwrap_or("").to_string(),
-                expiration: k["expiration"].as_i64(),
-                metadata: if k["metadata"].is_null() {
-                    None
-                } else {
-                    Some(k["metadata"].clone())
-                },
-            })
-            .collect();
-        Ok(KvListPage {
-            keys,
-            list_complete: result["list_complete"].as_bool().unwrap_or(false),
-            cursor: result["cursor"].as_str().map(|s| s.to_string()),
-        })
+        parse_kv_list_page(&result)
     }
 }
 
@@ -806,7 +1058,13 @@ impl R2Store for CfRestClient {
             404 => Ok(None),
             _ => {
                 parse_envelope(status, &bytes)?;
-                Ok(None) // unreachable in practice
+                Err(CfError::Api {
+                    status,
+                    errors: vec![CfApiError {
+                        code: 0,
+                        message: format!("unexpected HTTP {status} for R2 get"),
+                    }],
+                })
             }
         }
     }
@@ -820,6 +1078,14 @@ impl R2Store for CfRestClient {
     ) -> Result<(), CfError> {
         require_nonempty("bucket", binding)?;
         require_nonempty("key", key)?;
+        if let Some(ct) = content_type {
+            if ct.is_empty() || ct.chars().count() > 256 || ct.chars().any(invisible) {
+                return Err(CfError::InvalidRequest(
+                    "content_type must be non-empty, <=256 chars, no control/invisible characters"
+                        .to_string(),
+                ));
+            }
+        }
         let path = format!(
             "/r2/buckets/{}/objects/{}",
             pct_encode(binding, false),
@@ -855,7 +1121,17 @@ impl R2Store for CfRestClient {
             pct_encode(key, true)
         );
         let (status, _h, bytes) = self.round_trip(Method::Delete, &path, None, None)?;
-        if status == 404 || (200..300).contains(&status) {
+        if status == 404 {
+            return Ok(());
+        }
+        if (200..300).contains(&status) {
+            // Wave120: an explicit success:false on a 200 was ignored
+            // (r2_put already checked; delete did not).
+            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                if v["success"].as_bool() == Some(false) {
+                    parse_envelope(status, &bytes)?;
+                }
+            }
             return Ok(());
         }
         parse_envelope(status, &bytes)?;
@@ -1045,7 +1321,13 @@ pub mod wasm_bindings {
             if v.is_null() || v.is_undefined() {
                 return Ok(None);
             }
-            Ok(v.as_string())
+            // Wave120: a non-string resolution was read as a miss.
+            match v.as_string() {
+                Some(text) => Ok(Some(text)),
+                None => Err(CfError::Binding(
+                    "kv.get resolved to a non-string".to_string(),
+                )),
+            }
         }
 
         pub async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, CfError> {
@@ -1089,6 +1371,7 @@ pub mod wasm_bindings {
             opts: &KvPutOptions,
         ) -> Result<(), CfError> {
             require_nonempty("key", key)?;
+            validate_kv_put_options(opts)?;
             let options = js_sys::Object::new();
             if let Some(ttl) = opts.expiration_ttl {
                 js_sys::Reflect::set(
@@ -1123,6 +1406,7 @@ pub mod wasm_bindings {
         }
 
         pub async fn list(&self, opts: &KvListOptions) -> Result<KvListPage, CfError> {
+            validate_kv_list_options(opts)?;
             let options = js_sys::Object::new();
             if let Some(p) = &opts.prefix {
                 js_sys::Reflect::set(
@@ -1151,26 +1435,7 @@ pub mod wasm_bindings {
             let p = call1(&self.inner, "list", &options.into())?;
             let v = awaited(p, "kv.list").await?;
             let page = js_to_value(&v);
-            let keys = page["keys"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .map(|k| KvKey {
-                    name: k["name"].as_str().unwrap_or("").to_string(),
-                    expiration: k["expiration"].as_i64(),
-                    metadata: if k["metadata"].is_null() {
-                        None
-                    } else {
-                        Some(k["metadata"].clone())
-                    },
-                })
-                .collect();
-            Ok(KvListPage {
-                keys,
-                list_complete: page["list_complete"].as_bool().unwrap_or(false),
-                cursor: page["cursor"].as_str().map(|s| s.to_string()),
-            })
+            parse_kv_list_page(&page)
         }
     }
 
@@ -1206,8 +1471,14 @@ pub mod wasm_bindings {
                     out["error"].as_str().unwrap_or("unknown error")
                 )));
             }
+            let Some(results) = out["results"].as_array() else {
+                return Err(CfError::Binding(
+                    "d1 query results is not an array".to_string(),
+                ));
+            };
+            validate_meta(&out["meta"])?;
             Ok(D1Result {
-                results: out["results"].as_array().cloned().unwrap_or_default(),
+                results: results.clone(),
                 meta: meta_from(&out["meta"]),
             })
         }
@@ -1223,6 +1494,7 @@ pub mod wasm_bindings {
                     out["error"].as_str().unwrap_or("unknown error")
                 )));
             }
+            validate_meta(&out["meta"])?;
             Ok(meta_from(&out["meta"]))
         }
     }
@@ -1253,6 +1525,7 @@ pub mod wasm_bindings {
             get_prop(&self.inner, "size")
                 .ok()
                 .and_then(|v| v.as_f64())
+                .filter(|n| n.is_finite() && *n >= 0.0)
                 .map(|n| n as u64)
         }
 
@@ -1399,19 +1672,24 @@ pub mod wasm_bindings {
 
 #[cfg(feature = "organelle")]
 fn manifest() -> OrganelleManifest {
+    // Wave120: schemas were open (no additionalProperties), key was
+    // declared optional for ops that require it, and queue body was
+    // required but undeclared.
     let binding_key = serde_json::json!({
         "type": "object",
-        "required": ["binding"],
+        "additionalProperties": false,
+        "required": ["binding", "key"],
         "properties": {
-            "binding": {"type": "string", "minLength": 1},
-            "key": {"type": "string", "minLength": 1}
+            "binding": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "key": {"type": "string", "minLength": 1, "maxLength": 4096}
         }
     });
     let binding_sql = serde_json::json!({
         "type": "object",
+        "additionalProperties": false,
         "required": ["binding", "sql"],
         "properties": {
-            "binding": {"type": "string", "minLength": 1},
+            "binding": {"type": "string", "minLength": 1, "maxLength": 4096},
             "sql": {"type": "string", "minLength": 1},
             "params": {"type": "array"}
         }
@@ -1437,10 +1715,11 @@ fn manifest() -> OrganelleManifest {
                 description: "write a KV value (binding = namespace id); value_text, optional expiration_ttl seconds".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["binding", "key", "value_text"],
                     "properties": {
-                        "binding": {"type": "string", "minLength": 1},
-                        "key": {"type": "string", "minLength": 1},
+                        "binding": {"type": "string", "minLength": 1, "maxLength": 4096},
+                        "key": {"type": "string", "minLength": 1, "maxLength": 4096},
                         "value_text": {"type": "string"},
                         "expiration_ttl": {"type": "integer", "minimum": 60}
                     }
@@ -1460,12 +1739,13 @@ fn manifest() -> OrganelleManifest {
                 description: "list KV keys (binding = namespace id); optional prefix / limit / cursor".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["binding"],
                     "properties": {
-                        "binding": {"type": "string", "minLength": 1},
-                        "prefix": {"type": "string"},
-                        "limit": {"type": "integer", "minimum": 1},
-                        "cursor": {"type": "string"}
+                        "binding": {"type": "string", "minLength": 1, "maxLength": 4096},
+                        "prefix": {"type": "string", "maxLength": 4096},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                        "cursor": {"type": "string", "minLength": 1, "maxLength": 4096}
                     }
                 }),
                 mutation_class: None,
@@ -1497,12 +1777,13 @@ fn manifest() -> OrganelleManifest {
                 description: "write an R2 object (binding = bucket name); value_text, optional content_type".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["binding", "key", "value_text"],
                     "properties": {
-                        "binding": {"type": "string", "minLength": 1},
-                        "key": {"type": "string", "minLength": 1},
+                        "binding": {"type": "string", "minLength": 1, "maxLength": 4096},
+                        "key": {"type": "string", "minLength": 1, "maxLength": 4096},
                         "value_text": {"type": "string"},
-                        "content_type": {"type": "string"}
+                        "content_type": {"type": "string", "minLength": 1, "maxLength": 256}
                     }
                 }),
                 mutation_class: Some(MutationClass::Write),
@@ -1520,9 +1801,11 @@ fn manifest() -> OrganelleManifest {
                 description: "send one message to a Queue (binding = queue id); body is any JSON value".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["binding", "body"],
                     "properties": {
-                        "binding": {"type": "string", "minLength": 1}
+                        "binding": {"type": "string", "minLength": 1, "maxLength": 4096},
+                        "body": {}
                     }
                 }),
                 mutation_class: Some(MutationClass::Write),
@@ -1615,11 +1898,70 @@ impl Organelle for CfStorage {
         op: &str,
         input: Value,
     ) -> Result<Value, OrganelleError> {
-        let binding = input["binding"].as_str().unwrap_or("");
-        let key = input["key"].as_str().unwrap_or("");
+        // Wave120: the surface silently defaulted missing/mistyped
+        // fields (missing value_text wrote "", mistyped params became
+        // [], missing queue body sent null, limit truncated through
+        // `as u32`, unknown fields ignored, unknown-op echo unbounded).
+        // Validate exactly, before the client/config check, so invalid
+        // input never reaches the transport.
+        fn rejected(msg: impl Into<String>) -> OrganelleError {
+            OrganelleError::new("rejected", msg)
+        }
+        let allowed: &[&str] = match op {
+            "kv_get" | "kv_delete" | "r2_get" | "r2_delete" => &["binding", "key"],
+            "kv_put" => &["binding", "key", "value_text", "expiration_ttl"],
+            "kv_list" => &["binding", "prefix", "limit", "cursor"],
+            "d1_query" | "d1_execute" => &["binding", "sql", "params"],
+            "r2_put" => &["binding", "key", "value_text", "content_type"],
+            "queue_send" => &["binding", "body"],
+            _ => {
+                return Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    bounded_echo(op, 64)
+                )))
+            }
+        };
+        let obj = input
+            .as_object()
+            .ok_or_else(|| rejected("input must be an object"))?;
+        for k in obj.keys() {
+            if !allowed.contains(&k.as_str()) {
+                return Err(rejected(format!("unknown field {}", bounded_echo(k, 64))));
+            }
+        }
+        let req_str =
+            |field: &str, allow_empty: bool, max_chars: usize| -> Result<&str, OrganelleError> {
+                let v = obj
+                    .get(field)
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| rejected(format!("{field} (string) required")))?;
+                if (!allow_empty && v.is_empty()) || v.chars().count() > max_chars {
+                    return Err(rejected(format!("{field} out of range")));
+                }
+                Ok(v)
+            };
+        let opt_str = |field: &str,
+                       allow_empty: bool,
+                       max_chars: usize|
+         -> Result<Option<&str>, OrganelleError> {
+            match obj.get(field) {
+                None => Ok(None),
+                Some(v) => {
+                    let v = v
+                        .as_str()
+                        .ok_or_else(|| rejected(format!("{field} must be a string")))?;
+                    if (!allow_empty && v.is_empty()) || v.chars().count() > max_chars {
+                        return Err(rejected(format!("{field} out of range")));
+                    }
+                    Ok(Some(v))
+                }
+            }
+        };
+        let binding = req_str("binding", false, 4096)?;
         let fail = |e: CfError| OrganelleError::failed(e.to_string());
         match op {
             "kv_get" => {
+                let key = req_str("key", false, 4096)?;
                 let v = self.client()?.kv_get(binding, key).map_err(fail)?;
                 match v {
                     Some(bytes) => Ok(serde_json::json!({
@@ -1631,9 +1973,18 @@ impl Organelle for CfStorage {
                 }
             }
             "kv_put" => {
-                let value = input["value_text"].as_str().unwrap_or("");
+                let key = req_str("key", false, 4096)?;
+                let value = req_str("value_text", true, usize::MAX)?;
+                let expiration_ttl = match obj.get("expiration_ttl") {
+                    None => None,
+                    Some(v) => Some(
+                        v.as_u64()
+                            .filter(|ttl| *ttl >= 60)
+                            .ok_or_else(|| rejected("expiration_ttl must be an integer >= 60"))?,
+                    ),
+                };
                 let opts = KvPutOptions {
-                    expiration_ttl: input["expiration_ttl"].as_u64(),
+                    expiration_ttl,
                     expiration: None,
                 };
                 self.client()?
@@ -1642,14 +1993,24 @@ impl Organelle for CfStorage {
                 Ok(serde_json::json!({"ok": true, "bytes": value.len()}))
             }
             "kv_delete" => {
+                let key = req_str("key", false, 4096)?;
                 self.client()?.kv_delete(binding, key).map_err(fail)?;
                 Ok(serde_json::json!({"ok": true}))
             }
             "kv_list" => {
+                let limit = match obj.get("limit") {
+                    None => None,
+                    Some(v) => Some(
+                        v.as_u64()
+                            .filter(|n| (1..=1000).contains(n))
+                            .ok_or_else(|| rejected("limit must be an integer in 1..=1000"))?
+                            as u32,
+                    ),
+                };
                 let opts = KvListOptions {
-                    prefix: input["prefix"].as_str().map(|s| s.to_string()),
-                    limit: input["limit"].as_u64().map(|n| n as u32),
-                    cursor: input["cursor"].as_str().map(|s| s.to_string()),
+                    prefix: opt_str("prefix", true, 4096)?.map(|s| s.to_string()),
+                    limit,
+                    cursor: opt_str("cursor", false, 4096)?.map(|s| s.to_string()),
                 };
                 let page = self.client()?.kv_list(binding, &opts).map_err(fail)?;
                 Ok(serde_json::json!({
@@ -1662,28 +2023,34 @@ impl Organelle for CfStorage {
                     "cursor": page.cursor,
                 }))
             }
-            "d1_query" => {
-                let sql = input["sql"].as_str().unwrap_or("");
-                let params: Vec<Value> = input["params"].as_array().cloned().unwrap_or_default();
-                let r = self
-                    .client()?
-                    .d1_query(binding, sql, &params)
-                    .map_err(fail)?;
-                Ok(serde_json::json!({
-                    "results": r.results,
-                    "meta": meta_json(&r.meta),
-                }))
-            }
-            "d1_execute" => {
-                let sql = input["sql"].as_str().unwrap_or("");
-                let params: Vec<Value> = input["params"].as_array().cloned().unwrap_or_default();
-                let m = self
-                    .client()?
-                    .d1_execute(binding, sql, &params)
-                    .map_err(fail)?;
-                Ok(serde_json::json!({"meta": meta_json(&m)}))
+            "d1_query" | "d1_execute" => {
+                let sql = req_str("sql", false, usize::MAX)?;
+                let params: Vec<Value> = match obj.get("params") {
+                    None => Vec::new(),
+                    Some(v) => v
+                        .as_array()
+                        .cloned()
+                        .ok_or_else(|| rejected("params must be an array"))?,
+                };
+                if op == "d1_query" {
+                    let r = self
+                        .client()?
+                        .d1_query(binding, sql, &params)
+                        .map_err(fail)?;
+                    Ok(serde_json::json!({
+                        "results": r.results,
+                        "meta": meta_json(&r.meta),
+                    }))
+                } else {
+                    let m = self
+                        .client()?
+                        .d1_execute(binding, sql, &params)
+                        .map_err(fail)?;
+                    Ok(serde_json::json!({"meta": meta_json(&m)}))
+                }
             }
             "r2_get" => {
+                let key = req_str("key", false, 4096)?;
                 let v = self.client()?.r2_get(binding, key).map_err(fail)?;
                 match v {
                     Some(obj) => Ok(serde_json::json!({
@@ -1697,28 +2064,33 @@ impl Organelle for CfStorage {
                 }
             }
             "r2_put" => {
-                let value = input["value_text"].as_str().unwrap_or("");
+                let key = req_str("key", false, 4096)?;
+                let value = req_str("value_text", true, usize::MAX)?;
+                let content_type = opt_str("content_type", false, 256)?;
+                if let Some(ct) = content_type {
+                    if ct.chars().any(invisible) {
+                        return Err(rejected(
+                            "content_type contains control/invisible characters",
+                        ));
+                    }
+                }
                 self.client()?
-                    .r2_put(
-                        binding,
-                        key,
-                        value.as_bytes(),
-                        input["content_type"].as_str(),
-                    )
+                    .r2_put(binding, key, value.as_bytes(), content_type)
                     .map_err(fail)?;
                 Ok(serde_json::json!({"ok": true, "bytes": value.len()}))
             }
             "r2_delete" => {
+                let key = req_str("key", false, 4096)?;
                 self.client()?.r2_delete(binding, key).map_err(fail)?;
                 Ok(serde_json::json!({"ok": true}))
             }
             "queue_send" => {
-                self.client()?
-                    .queue_send(binding, &input["body"])
-                    .map_err(fail)?;
+                // Explicit null is a real body; missing is not.
+                let body = obj.get("body").ok_or_else(|| rejected("body required"))?;
+                self.client()?.queue_send(binding, body).map_err(fail)?;
                 Ok(serde_json::json!({"ok": true}))
             }
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => unreachable!("op checked above"),
         }
     }
 }

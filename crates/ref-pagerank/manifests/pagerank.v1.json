@@ -1,49 +1,103 @@
 {
- "schema_version": "1",
- "name": "pagerank",
- "codon": "pr",
- "version": "1.0.0",
- "description": "Reference PageRank + Personalized PageRank organelle (inventory A01/A02)",
- "contracts": [
-  {
-   "op": "pagerank",
-   "description": "power-iteration PageRank, damping 0.85 default",
-   "input_schema": {
-    "required": [
-     "n",
-     "edges"
-    ],
-    "type": "object"
-   }
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
   },
-  {
-   "op": "ppr",
-   "description": "personalized PageRank from seed set",
-   "input_schema": {
-    "required": [
-     "n",
-     "edges",
-     "seeds"
-    ],
-    "type": "object"
-   }
-  }
- ],
- "authority": {
-  "mutation_class": "read_only",
-  "declared_valence": "proven",
-  "required_capability": null,
-  "granted_capabilities": []
- },
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "receipt_policy": {
-  "content_addressed": true,
-  "algorithm": "sha256",
-  "chain": true
- }
+  "codon": "pr",
+  "contracts": [
+    {
+      "description": "power-iteration PageRank, damping 0.85 default",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "items": {
+                "maximum": 999999,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "n": {
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n",
+          "edges"
+        ],
+        "type": "object"
+      },
+      "op": "pagerank"
+    },
+    {
+      "description": "personalized PageRank from seed set",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "items": {
+                "maximum": 999999,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "n": {
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "seeds": {
+            "items": {
+              "maximum": 999999,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "n",
+          "edges",
+          "seeds"
+        ],
+        "type": "object"
+      },
+      "op": "ppr"
+    }
+  ],
+  "description": "Reference PageRank + Personalized PageRank organelle (inventory A01/A02)",
+  "name": "pagerank",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }

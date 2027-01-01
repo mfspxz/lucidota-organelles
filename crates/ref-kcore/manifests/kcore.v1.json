@@ -1,37 +1,59 @@
 {
- "schema_version": "1",
- "name": "kcore",
- "codon": "kc",
- "version": "1.0.0",
- "description": "Reference k-core decomposition organelle (inventory A05)",
- "contracts": [
-  {
-   "op": "k_core",
-   "description": "Batagelj-Zaversnik core numbers, undirected",
-   "input_schema": {
-    "required": [
-     "n",
-     "edges"
-    ],
-    "type": "object"
-   }
-  }
- ],
- "authority": {
-  "mutation_class": "read_only",
-  "declared_valence": "proven",
-  "required_capability": null,
-  "granted_capabilities": []
- },
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "receipt_policy": {
-  "content_addressed": true,
-  "algorithm": "sha256",
-  "chain": true
- }
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
+  "codon": "kc",
+  "contracts": [
+    {
+      "description": "Batagelj-Zaversnik core numbers, undirected",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "items": {
+                "maximum": 999999,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          },
+          "n": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n",
+          "edges"
+        ],
+        "type": "object"
+      },
+      "op": "k_core"
+    }
+  ],
+  "description": "Reference k-core decomposition organelle (inventory A05)",
+  "name": "kcore",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }

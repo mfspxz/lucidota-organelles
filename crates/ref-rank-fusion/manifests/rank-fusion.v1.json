@@ -1,47 +1,88 @@
 {
- "schema_version": "1",
- "name": "rank-fusion",
- "codon": "rf",
- "version": "1.0.0",
- "description": "Reference rank fusion organelle: RRF + dedup-aware ranking (inventory A16/A17)",
- "contracts": [
-  {
-   "op": "rrf",
-   "description": "reciprocal rank fusion k=60 default",
-   "input_schema": {
-    "required": [
-     "lists"
-    ],
-    "type": "object"
-   }
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
   },
-  {
-   "op": "dedup",
-   "description": "collapse ranking to one per group, best rank kept",
-   "input_schema": {
-    "required": [
-     "ranking",
-     "groups"
-    ],
-    "type": "object"
-   }
-  }
- ],
- "authority": {
-  "mutation_class": "read_only",
-  "declared_valence": "proven",
-  "required_capability": null,
-  "granted_capabilities": []
- },
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "receipt_policy": {
-  "content_addressed": true,
-  "algorithm": "sha256",
-  "chain": true
- }
+  "codon": "rf",
+  "contracts": [
+    {
+      "description": "reciprocal rank fusion k=60 default",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "k": {
+            "maximum": 9007199254740992,
+            "minimum": 0,
+            "type": "number"
+          },
+          "lists": {
+            "items": {
+              "items": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "maxItems": 10000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "lists"
+        ],
+        "type": "object"
+      },
+      "op": "rrf"
+    },
+    {
+      "description": "collapse ranking to one per group, best rank kept",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "groups": {
+            "additionalProperties": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "ranking": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "ranking",
+          "groups"
+        ],
+        "type": "object"
+      },
+      "op": "dedup"
+    }
+  ],
+  "description": "Reference rank fusion organelle: RRF + dedup-aware ranking (inventory A16/A17)",
+  "name": "rank-fusion",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }

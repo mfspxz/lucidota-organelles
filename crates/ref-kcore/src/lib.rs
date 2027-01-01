@@ -15,12 +15,23 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Canonical invisible/bidi lookalike set (wave120): error echo and
+/// identities must not carry these raw.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
+
 /// Bounded caller-string echo for errors (wave86: unbounded echo).
 fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().count() > 64 {
         out.push_str("...");
@@ -113,10 +124,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "k_core" => {
             check_fields(input, &["n", "edges"])?;
-            let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
-            if n > 1_000_000 {
+            let n_u64 = input["n"].as_u64().ok_or_else(|| err("n required"))?;
+            // Wave120: bound in u64 before casting (32-bit truncation).
+            if n_u64 > 1_000_000 {
                 return Err(err("n out of range"));
             }
+            let n = n_u64 as usize;
             let raw_edges = input["edges"]
                 .as_array()
                 .ok_or_else(|| err("edges required"))?;
@@ -132,7 +145,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|a| a.len() == 2)
                     .ok_or_else(|| err("edge must be [a,b]"))?;
                 match (a[0].as_u64(), a[1].as_u64()) {
-                    (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
+                    (Some(x), Some(y)) if x < n as u64 && y < n as u64 => {
                         let (x, y) = (x as usize, y as usize);
                         if x == y {
                             return Err(err("self-loop edge rejected"));
@@ -166,7 +179,7 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "k_core".to_string(),
             description: "Batagelj-Zaversnik core numbers, undirected".to_string(),
-            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000}}}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0,"maximum":999999}}}}}),
             mutation_class: None,
             required_capability: None,
         }],

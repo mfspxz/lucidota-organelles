@@ -13,12 +13,23 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Canonical invisible/bidi lookalike set (wave120): error echo and
+/// identities must not carry these raw.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
+
 /// Bounded caller-string echo for errors (wave86: unbounded echo).
 fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().count() > 64 {
         out.push_str("...");
@@ -46,7 +57,9 @@ pub fn normalized_levenshtein(a: &str, b: &str) -> f64 {
     strsim::normalized_levenshtein(a, b)
 }
 pub fn basename(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+    // Wave120: Windows separators too; a trailing separator still
+    // yields "" (pinned wave25).
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {

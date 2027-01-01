@@ -16,12 +16,23 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Canonical invisible/bidi lookalike set (wave120): error echo and
+/// identities must not carry these raw.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
+
 /// Bounded caller-string echo for errors (wave87: unbounded echo).
 fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().nth(64).is_some() {
         out.push_str("...");
@@ -184,12 +195,14 @@ pub fn top_k(scores: &[f64], k: usize) -> Vec<(usize, f64)> {
     idx.into_iter().map(|i| (i, clean(scores[i]))).collect()
 }
 fn parse_graph(input: &Value) -> Result<(usize, Vec<(usize, usize)>), OrganelleError> {
-    let n = input["n"]
+    let n_u64 = input["n"]
         .as_u64()
-        .ok_or_else(|| err("n (positive integer) required"))? as usize;
-    if n == 0 || n > 1_000_000 {
+        .ok_or_else(|| err("n (positive integer) required"))?;
+    // Wave120: bound in u64 before casting (32-bit truncation).
+    if n_u64 == 0 || n_u64 > 1_000_000 {
         return Err(err("n out of range 1..=1000000"));
     }
+    let n = n_u64 as usize;
     let raw_edges = input["edges"]
         .as_array()
         .ok_or_else(|| err("edges (array of [src,dst]) required"))?;
@@ -205,7 +218,7 @@ fn parse_graph(input: &Value) -> Result<(usize, Vec<(usize, usize)>), OrganelleE
             .ok_or_else(|| err("edge must be [src,dst]"))?;
         let (s, t) = (a[0].as_u64(), a[1].as_u64());
         match (s, t) {
-            (Some(s), Some(t)) if (s as usize) < n && (t as usize) < n => {
+            (Some(s), Some(t)) if s < n as u64 && t < n as u64 => {
                 let e = (s as usize, t as usize);
                 if !seen.insert(e) {
                     return Err(err("duplicate directed edge rejected"));
@@ -243,9 +256,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         let seeds: Vec<usize> = raw_seeds
             .iter()
             .map(|v| {
-                v.as_u64()
-                    .map(|x| x as usize)
-                    .ok_or_else(|| err("seeds must be non-negative integers"))
+                // Bound in u64 before casting: a seed >= 1_000_000 can
+                // never be in range (n <= 1_000_000).
+                match v.as_u64() {
+                    Some(x) if x < 1_000_000 => Ok(x as usize),
+                    Some(_) => Err(err("seeds empty/out of range")),
+                    None => Err(err("seeds must be non-negative integers")),
+                }
             })
             .collect::<Result<_, _>>()?;
         if seeds.is_empty() {
@@ -289,14 +306,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "pagerank".to_string(),
                 description: "power-iteration PageRank, damping 0.85 default".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n", "edges"],"properties":{"n":{"type":"integer","minimum":1,"maximum":1000000},"edges":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n", "edges"],"properties":{"n":{"type":"integer","minimum":1,"maximum":1000000},"edges":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0,"maximum":999999}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "ppr".to_string(),
                 description: "personalized PageRank from seed set".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n", "edges", "seeds"],"properties":{"n":{"type":"integer","minimum":1,"maximum":1000000},"edges":{"type":"array","maxItems":100000},"seeds":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n", "edges", "seeds"],"properties":{"n":{"type":"integer","minimum":1,"maximum":1000000},"edges":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0,"maximum":999999}}},"seeds":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"integer","minimum":0,"maximum":999999}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

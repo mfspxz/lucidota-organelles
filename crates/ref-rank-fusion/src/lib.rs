@@ -13,12 +13,23 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Canonical invisible/bidi lookalike set (wave120): error echo and
+/// identities must not carry these raw.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
+
 /// Bounded caller-string echo for errors (wave86: unbounded echo).
 fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().count() > 64 {
         out.push_str("...");
@@ -39,10 +50,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
 
 fn valid_id(s: &str) -> bool {
     // wave86: internal control characters were accepted in identities.
-    !s.is_empty()
-        && s.trim() == s
-        && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control())
+    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096 && !s.chars().any(invisible)
 }
 
 /// Total identity-char budget per list/groups (wave86: per-id cap alone
@@ -57,7 +65,13 @@ pub fn rrf_fuse(lists: &[Vec<String>], k: f64) -> Vec<(String, f64)> {
     let mut scores: HashMap<String, f64> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     for list in lists {
+        // Wave120: a duplicate id within one list keeps only its first
+        // rank (handle_op rejects duplicates; the direct API double-counted).
+        let mut seen_in_list: HashSet<&str> = HashSet::new();
         for (i, id) in list.iter().enumerate() {
+            if !seen_in_list.insert(id.as_str()) {
+                continue;
+            }
             let e = scores.entry(id.clone()).or_insert_with(|| {
                 order.push(id.clone());
                 0.0
@@ -221,14 +235,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "rrf".to_string(),
                 description: "reciprocal rank fusion k=60 default".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["lists"],"properties":{"lists":{"type":"array","maxItems":10000},"k":{"type":"number","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["lists"],"properties":{"lists":{"type":"array","maxItems":10000,"items":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"k":{"type":"number","minimum":0,"maximum":9007199254740992u64}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "dedup".to_string(),
                 description: "collapse ranking to one per group, best rank kept".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ranking","groups"],"properties":{"ranking":{"type":"array","maxItems":100000},"groups":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ranking","groups"],"properties":{"ranking":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"groups":{"type":"object","additionalProperties":{"type":"string","minLength":1,"maxLength":4096}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
