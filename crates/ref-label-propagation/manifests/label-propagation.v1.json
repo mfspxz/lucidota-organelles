@@ -27,6 +27,8 @@
                   "type": "string"
                 },
                 "weight": {
+                  "default": 1.0,
+                  "description": ">0 exclusive, integers at most 2^53 exact (handler-enforced)",
                   "minimum": 0,
                   "type": "number"
                 }
@@ -62,6 +64,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "communities"
     },
     {
@@ -97,6 +100,8 @@
                   "type": "string"
                 },
                 "weight": {
+                  "default": 1.0,
+                  "description": ">0 exclusive, integers at most 2^53 exact (handler-enforced)",
                   "minimum": 0,
                   "type": "number"
                 }
@@ -127,6 +132,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "score"
     }
   ],

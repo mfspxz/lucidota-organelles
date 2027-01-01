@@ -22,24 +22,69 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
-/// Wave106: bounded/masked error echo.
+/// Wave138: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave138: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave138: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 /// Wave106: canonical identity (non-blank unpadded, <=4096 chars, no
 /// control/invisible/bidi lookalikes).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -68,11 +113,14 @@ fn exact_f64(x: &Value) -> Option<f64> {
 }
 
 fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
+    // Wave138: missing handled by callers; null/mistyped named here.
     let s = v
         .as_str()
-        .ok_or_else(|| err(format!("{what}: string required")))?;
+        .ok_or_else(|| err(format!("{what}: expected string, got {}", shape(v))))?;
     if !ident(s) {
-        return Err(err(format!("{what}: non-blank unpadded required")));
+        return Err(err(format!(
+            "{what}: canonical identity (non-blank unpadded, no invisible/bidi) required"
+        )));
     }
     Ok(s.to_string())
 }
@@ -83,9 +131,10 @@ struct Graph {
     edges: Vec<(usize, usize, f64)>,
 }
 fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
-    let edges = input["edges"]
+    let edges_v = field(input, "edges")?;
+    let edges = edges_v
         .as_array()
-        .ok_or_else(|| err("edges: array required"))?;
+        .ok_or_else(|| err(format!("edges: expected array, got {}", shape(edges_v))))?;
     if edges.is_empty() {
         return Err(err("edges: non-empty required"));
     }
@@ -116,31 +165,50 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     let _ = budget;
     let mut set: BTreeSet<String> = BTreeSet::new();
     if let Some(ns) = input.get("nodes") {
-        let ns = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
+        let ns = ns
+            .as_array()
+            .ok_or_else(|| err(format!("nodes: expected array, got {}", shape(ns))))?;
         if ns.len() > 100_000 {
             return Err(err("nodes: exceeds 100000"));
         }
-        for n in ns {
-            if !set.insert(node(n, "nodes[]")?) {
-                return Err(err("nodes[]: duplicate node"));
+        for (i, n) in ns.iter().enumerate() {
+            if !set.insert(node(n, &format!("nodes[{i}]"))?) {
+                return Err(err(format!("nodes[{i}]: duplicate node")));
             }
         }
     }
     // undirected: canonical (min,max) key, parallel edges sum weights
     let mut wmap: BTreeMap<(String, String), f64> = BTreeMap::new();
-    for e in edges {
+    for (ei, e) in edges.iter().enumerate() {
+        if !e.is_object() {
+            return Err(err(format!(
+                "edges[{ei}]: expected object, got {}",
+                shape(e)
+            )));
+        }
         check_fields(e, &["a", "b", "weight"])
-            .map_err(|_| err("edges[]: object with only a/b/weight required"))?;
-        let a = node(&e["a"], "edges[].a")?;
-        let b = node(&e["b"], "edges[].b")?;
+            .map_err(|_| err(format!("edges[{ei}]: unknown field")))?;
+        let a_v = e
+            .get("a")
+            .ok_or_else(|| err(format!("edges[{ei}].a: missing required field")))?;
+        let b_v = e
+            .get("b")
+            .ok_or_else(|| err(format!("edges[{ei}].b: missing required field")))?;
+        let a = node(a_v, &format!("edges[{ei}].a"))?;
+        let b = node(b_v, &format!("edges[{ei}].b"))?;
         if a == b {
             return Err(err("edges[]: a != b required"));
         }
         let w = match e.get("weight") {
             Some(v) => {
-                let w = exact_f64(v).ok_or_else(|| err("edges[].weight: numeric required"))?;
+                let w = exact_f64(v).ok_or_else(|| {
+                    err(format!(
+                        "edges[{ei}].weight: expected finite number (integers <=2^53), got {}",
+                        shape(v)
+                    ))
+                })?;
                 if !w.is_finite() || w <= 0.0 {
-                    return Err(err("edges[].weight: >0 finite required"));
+                    return Err(err(format!("edges[{ei}].weight: >0 finite required")));
                 }
                 w
             }
@@ -183,9 +251,12 @@ pub fn communities(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["edges", "nodes", "max_iter"])?;
     let max_iter = match input.get("max_iter") {
         Some(v) => {
-            let m = v
-                .as_u64()
-                .ok_or_else(|| err("max_iter: positive integer required"))?;
+            let m = v.as_u64().ok_or_else(|| {
+                err(format!(
+                    "max_iter: expected positive integer, got {}",
+                    shape(v)
+                ))
+            })?;
             if m == 0 || m > 10000 {
                 return Err(err("max_iter: in 1..=10000 required"));
             }
@@ -246,26 +317,33 @@ pub fn communities(input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["edges", "nodes", "communities"])?;
-    let comms = input["communities"]
-        .as_array()
-        .ok_or_else(|| err("communities: array required"))?;
+    let comms_v = field(input, "communities")?;
+    let comms = comms_v.as_array().ok_or_else(|| {
+        err(format!(
+            "communities: expected array, got {}",
+            shape(comms_v)
+        ))
+    })?;
     if comms.len() > 100_000 {
         return Err(err("communities: exceeds 100000"));
     }
     let g = parse_graph(input)?;
     let mut assign: BTreeMap<String, usize> = BTreeMap::new();
     for (ci, c) in comms.iter().enumerate() {
-        let members = c
-            .as_array()
-            .ok_or_else(|| err("communities[]: array required"))?;
+        let members = c.as_array().ok_or_else(|| {
+            err(format!(
+                "communities[{ci}]: expected array, got {}",
+                shape(c)
+            ))
+        })?;
         if members.is_empty() {
             return Err(err("communities[]: non-empty required"));
         }
         if assign.len() + members.len() > 100_000 {
             return Err(err("communities: members exceed 100000"));
         }
-        for m in members {
-            let n = node(m, "communities[][]")?;
+        for (mi, m) in members.iter().enumerate() {
+            let n = node(m, &format!("communities[{ci}][{mi}]"))?;
             if !g.idx.contains_key(&n) {
                 return Err(err("communities: unknown node"));
             }
@@ -324,8 +402,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "label-propagation".to_string(), codon: "lb".to_string(),
         version: "1.0.0".to_string(), description: "Deterministic synchronous label-propagation communities (weighted, smallest-label tie-break, oscillation reported) + exact modularity score".to_string(),
-        contracts: vec![Contract { op: "communities".to_string(), description: "Label-propagation community partition of an undirected weighted graph".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges"],"additionalProperties":false,"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096},"weight":{"type":"number","minimum":0}}}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"max_iter":{"type":"integer","minimum":1,"maximum":10000,"default":100}}}), mutation_class: None, required_capability: None },
-            Contract { op: "score".to_string(), description: "Weighted modularity Q and intra-community weight fraction of a partition".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges","communities"],"additionalProperties":false,"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096},"weight":{"type":"number","minimum":0}}}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"communities":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"string","minLength":1,"maxLength":4096}}}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "communities".to_string(), description: "Label-propagation community partition of an undirected weighted graph".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges"],"additionalProperties":false,"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096},"weight":{"type":"number","minimum":0,"default":1.0,"description":">0 exclusive, integers at most 2^53 exact (handler-enforced)"}}}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"max_iter":{"type":"integer","minimum":1,"maximum":10000,"default":100}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+            Contract { op: "score".to_string(), description: "Weighted modularity Q and intra-community weight fraction of a partition".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges","communities"],"additionalProperties":false,"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096},"weight":{"type":"number","minimum":0,"default":1.0,"description":">0 exclusive, integers at most 2^53 exact (handler-enforced)"}}}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"communities":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"string","minLength":1,"maxLength":4096}}}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

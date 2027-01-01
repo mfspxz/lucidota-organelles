@@ -23,6 +23,7 @@
             "type": "number"
           },
           "dt": {
+            "description": ">0 exclusive (handler-enforced)",
             "minimum": 0,
             "type": "number"
           },
@@ -32,6 +33,7 @@
             "type": "number"
           },
           "force_series": {
+            "description": "finite numbers, integers at most 2^53 exact (handler-enforced)",
             "items": {
               "type": "number"
             },
@@ -39,6 +41,7 @@
             "type": "array"
           },
           "m_head": {
+            "description": ">0 exclusive (handler-enforced)",
             "minimum": 0,
             "type": "number"
           },
@@ -55,6 +58,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "integrate"
     },
     {
@@ -78,6 +82,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "pulse"
     },
     {
@@ -110,6 +115,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "burst"
     }
   ],

@@ -28,6 +28,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "minhash"
     },
     {
@@ -45,6 +46,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "entropy"
     },
     {
@@ -54,10 +56,12 @@
         "properties": {
           "int16_max": {
             "default": 32767,
+            "description": ">0 exclusive (handler-enforced)",
             "minimum": 0,
             "type": "number"
           },
           "values": {
+            "description": "finite numbers, integers at most 2^53 exact (handler-enforced)",
             "items": {
               "type": "number"
             },
@@ -71,6 +75,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "vector_literal"
     }
   ],

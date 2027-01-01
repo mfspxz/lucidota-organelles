@@ -19,6 +19,7 @@
             "type": "integer"
           },
           "path": {
+            "description": "rows non-empty equal length, at most 100000 total elements, finite exact numbers integers at most 2^53 (handler-enforced)",
             "items": {
               "items": {
                 "type": "number"
@@ -36,6 +37,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "lead_lag"
     },
     {
@@ -50,6 +52,7 @@
             "type": "integer"
           },
           "path": {
+            "description": "rows non-empty equal length, at most 100000 total elements, finite exact numbers integers at most 2^53 (handler-enforced)",
             "items": {
               "items": {
                 "type": "number"
@@ -67,6 +70,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "signature"
     },
     {
@@ -81,6 +85,7 @@
             "type": "integer"
           },
           "path": {
+            "description": "rows non-empty equal length, at most 100000 total elements, finite exact numbers integers at most 2^53 (handler-enforced)",
             "items": {
               "items": {
                 "type": "number"
@@ -98,6 +103,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "signature_flat"
     },
     {
@@ -112,6 +118,7 @@
             "type": "integer"
           },
           "path": {
+            "description": "rows non-empty equal length, at most 100000 total elements, finite exact numbers integers at most 2^53 (handler-enforced)",
             "items": {
               "items": {
                 "type": "number"
@@ -129,6 +136,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "logsig_level2"
     },
     {
@@ -143,6 +151,7 @@
             "type": "integer"
           },
           "path": {
+            "description": "rows non-empty equal length, at most 100000 total elements, finite exact numbers integers at most 2^53 (handler-enforced)",
             "items": {
               "items": {
                 "type": "number"
@@ -160,6 +169,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "normalize"
     }
   ],

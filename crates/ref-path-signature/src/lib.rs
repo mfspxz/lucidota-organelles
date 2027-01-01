@@ -29,21 +29,57 @@ fn exact_f64(v: &Value) -> Option<f64> {
 
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
-        .ok_or_else(|| err("number array required"))?
+        .ok_or_else(|| err(format!("path row: expected array, got {}", shape(v))))?
         .iter()
-        .map(|x| {
-            exact_f64(x)
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite exact numbers required"))
+        .enumerate()
+        .map(|(j, x)| {
+            exact_f64(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "path element [{j}]: expected finite exact number, got {}",
+                    shape(x)
+                ))
+            })
+        })
+        .collect()
+}
+/// Wave138: row index in element errors (path[i][j]).
+fn path_rows(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    let rows = v
+        .as_array()
+        .ok_or_else(|| err(format!("path: expected array, got {}", shape(v))))?;
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let row = r
+                .as_array()
+                .ok_or_else(|| err(format!("path[{i}]: expected array, got {}", shape(r))))?;
+            row.iter()
+                .enumerate()
+                .map(|(j, x)| {
+                    exact_f64(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                        err(format!(
+                            "path[{i}][{j}]: expected finite exact number, got {}",
+                            shape(x)
+                        ))
+                    })
+                })
+                .collect()
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    // Wave138: missing vs null vs mistyped distinct; integers beyond
+    // 2^53 in magnitude would round silently through as_f64.
+    let v = field(input, key)?;
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
+    }
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -66,7 +102,7 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     let rows = v
         .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+        .ok_or_else(|| err(format!("path: expected array, got {}", shape(v))))?;
     // Caps from shape before converting/cloning any element.
     if rows.len() > 100_000 {
         return Err(err("path rows exceeds 100000 cap"));
@@ -77,6 +113,12 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
         .sum();
     if elements > 100_000 {
         return Err(err("path elements exceeds 100000 cap"));
+    }
+    // Wave138: non-array row named with index+shape.
+    for (i, r) in rows.iter().enumerate() {
+        if !r.is_array() {
+            return Err(err(format!("path[{i}]: expected array, got {}", shape(r))));
+        }
     }
     // Wave106: shape from borrowed lengths before converting elements,
     // so a mistyped element cannot mask a ragged path.
@@ -90,7 +132,8 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
             return Err(err("path rows must be non-empty and equal length"));
         }
     }
-    rows.iter().map(f64_list).collect()
+    let _ = rows;
+    path_rows(v)
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -161,24 +204,69 @@ fn level2(path: &[Vec<f64>]) -> Vec<Vec<f64>> {
     s2
 }
 
-/// Wave106: bounded/masked error echo.
+/// Wave138: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave138: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave138: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 /// Wave106: canonical identity (non-blank unpadded, <=4096 chars, no
 /// control/invisible/bidi lookalikes).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -215,7 +303,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         )));
     }
     check_fields(input, &["path", "depth"])?;
-    let path = matrix(&input["path"])?;
+    let path_v = field(input, "path")?;
+    let path = matrix(path_v)?;
     cap_len(path.len(), "path rows")?;
     cap_len(path.iter().map(|r| r.len()).sum(), "path elements")?;
     if path.is_empty() || path[0].is_empty() || path.iter().any(|r| r.len() != path[0].len()) {
@@ -224,7 +313,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let depth = match input.get("depth") {
         None => 3usize,
         Some(v) => {
-            let d = v.as_i64().ok_or_else(|| err("depth must be integer"))?;
+            let d = v
+                .as_i64()
+                .ok_or_else(|| err(format!("depth: expected integer, got {}", shape(v))))?;
             if !(1..=10).contains(&d) {
                 return Err(err("depth must be in 1..=10"));
             }
@@ -347,36 +438,36 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "lead_lag".to_string(),
                 description: "Lead-lag transform".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"description":"rows non-empty equal length, at most 100000 total elements, finite exact numbers integers at most 2^53 (handler-enforced)","items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "signature".to_string(),
                 description: "Signature levels (flat per level)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"description":"rows non-empty equal length, at most 100000 total elements, finite exact numbers integers at most 2^53 (handler-enforced)","items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "signature_flat".to_string(),
                 description: "Flattened signature".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"description":"rows non-empty equal length, at most 100000 total elements, finite exact numbers integers at most 2^53 (handler-enforced)","items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "logsig_level2".to_string(),
                 description: "Level-2 log signature".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"description":"rows non-empty equal length, at most 100000 total elements, finite exact numbers integers at most 2^53 (handler-enforced)","items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "normalize".to_string(),
                 description: "Normalize path to unit total variation".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"description":"rows non-empty equal length, at most 100000 total elements, finite exact numbers integers at most 2^53 (handler-enforced)","items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

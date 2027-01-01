@@ -14,47 +14,101 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave103: bounded/masked error echo.
+/// Wave138: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave138: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave138: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 /// Wave103: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
-        .map(|x| {
-            // Integers beyond 2^53 would round silently through as_f64.
+    // Wave138: element index+type distinct (missing/null/mistyped).
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err(format!("force_series: expected array, got {}", shape(v))))?;
+    arr.iter()
+        .enumerate()
+        .map(|(i, x)| {
             if x.as_u64().is_some_and(|u| u > (1u64 << 53))
-                || x.as_i64().is_some_and(|i| i < -(1i64 << 53))
+                || x.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
             {
-                return Err(err("value beyond exact integer range"));
+                return Err(err(format!(
+                    "force_series[{i}]: integer beyond exact f64 range (2^53)"
+                )));
             }
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+            x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "force_series[{i}]: expected finite number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    // Integers beyond 2^53 would round silently through as_f64.
-    let v = &input[key];
-    if v.as_u64().is_some_and(|u| u > (1u64 << 53)) || v.as_i64().is_some_and(|i| i < -(1i64 << 53))
+    // Wave138: missing vs null vs mistyped distinct; integers beyond
+    // 2^53 in magnitude would round silently through as_f64.
+    let v = field(input, key)?;
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
     {
-        return Err(err(format!("{key} beyond exact integer range")));
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
     }
     v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -76,7 +130,7 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
@@ -220,6 +274,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // their type errors were masked by element errors.
             let dt = num(input, "dt")?;
             let m_head = num(input, "m_head")?;
+            let _force_v = field(input, "force_series")?;
             // Force cap before element conversion/cloning.
             if input["force_series"]
                 .as_array()
@@ -240,9 +295,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "pulse" => {
             check_keys(input, &["peak_force", "steps"])?;
+            let steps_v = field(input, "steps")?;
+            let steps = steps_v
+                .as_i64()
+                .ok_or_else(|| err(format!("steps: expected integer, got {}", shape(steps_v))))?;
             Ok(serde_json::json!({"force_series": pulse_force(
             num(input, "peak_force")?,
-            input["steps"].as_i64().ok_or_else(|| err("steps required"))?)?}))
+            steps)?}))
         }
         "burst" => {
             check_keys(
@@ -251,7 +310,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )?;
             let steps = match input.get("steps") {
                 None => 12i64,
-                Some(v) => v.as_i64().ok_or_else(|| err("steps must be an integer"))?,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| err(format!("steps: expected integer, got {}", shape(v))))?,
             };
             // work_value before urgency/cost so its type error is not
             // masked by theirs.
@@ -289,22 +350,22 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "integrate".to_string(),
                 description: "Strike integration under quadratic drag".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"force_series":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"dt":{"type":"number","minimum":0},"m_head":{"type":"number","minimum":0},"drag_cd":{"type":"number","minimum":0,"default":0.3},"fluid_density":{"type":"number","minimum":0,"default":1000},"area":{"type":"number","minimum":0,"default":0.001},"v0":{"type":"number","minimum":0,"default":0}},"required":["force_series","dt","m_head"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"force_series":{"type":"array","maxItems":1000000,"description":"finite numbers, integers at most 2^53 exact (handler-enforced)","items":{"type":"number"}},"dt":{"type":"number","minimum":0,"description":">0 exclusive (handler-enforced)"},"m_head":{"type":"number","minimum":0,"description":">0 exclusive (handler-enforced)"},"drag_cd":{"type":"number","minimum":0,"default":0.3},"fluid_density":{"type":"number","minimum":0,"default":1000},"area":{"type":"number","minimum":0,"default":0.001},"v0":{"type":"number","minimum":0,"default":0}},"required":["force_series","dt","m_head"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "pulse".to_string(),
                 description: "Triangular pulse force series".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"peak_force":{"type":"number","minimum":0},"steps":{"type":"integer","minimum":1,"maximum":1000000}},"required":["peak_force","steps"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "burst".to_string(),
                 description: "Burst admission score (composition of pulse+integrate)".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"work_value":{"type":"number"},"cost_drag":{"type":"number","minimum":0},"urgency_force":{"type":"number","minimum":0},"steps":{"type":"integer","minimum":1,"maximum":1000000,"default":12}},"required":["work_value","cost_drag","urgency_force"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
