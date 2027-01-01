@@ -8,7 +8,7 @@
   "codon": "fx",
   "contracts": [
     {
-      "description": "t*x1+(1-t)*x0 rows",
+      "description": "t*x1+(1-t)*x0 rows; x0/x1 identical shape, t length matches rows, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -54,10 +54,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "interpolant"
     },
     {
-      "description": "x1-x0",
+      "description": "x1-x0; identical shape, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -94,10 +95,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "target"
     },
     {
-      "description": "Mean squared velocity error",
+      "description": "Mean squared velocity error; identical shape, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -148,10 +150,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "loss"
     },
     {
-      "description": "Euler solve, affine v(z,t)=A z + c t + d",
+      "description": "Euler solve, affine v(z,t)=A z + c t + d; steps default 10, c/d length must match x0, A square matching x0, 10000000 work cap, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -203,10 +206,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "euler"
     },
     {
-      "description": "Midpoint solve, affine v",
+      "description": "Midpoint solve, affine v; steps default 10, c/d length must match x0, A square matching x0, 10000000 work cap, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -258,10 +262,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "midpoint"
     },
     {
-      "description": "Chord/arc straightness",
+      "description": "Chord/arc straightness; trajectory at least two points, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -284,16 +289,18 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "straightness"
     },
     {
-      "description": "numpy RNG sample (rejected)",
+      "description": "numpy RNG sample (rejected); sample_t always rejected",
       "input_schema": {
         "additionalProperties": false,
         "properties": {},
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "sample_t"
     }
   ],

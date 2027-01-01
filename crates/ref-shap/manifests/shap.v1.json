@@ -8,7 +8,7 @@
   "codon": "sh",
   "contracts": [
     {
-      "description": "Shapley kernel weight",
+      "description": "Shapley kernel weight; subset_size < feature_count, 1 <= feature_count <= 170",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -29,10 +29,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "kernel_weight"
     },
     {
-      "description": "Exact Shapley value from value table",
+      "description": "Exact Shapley value from value table; values length 2^feature_count, feature_index < feature_count <= 30, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -62,10 +63,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "exact_shapley"
     },
     {
-      "description": "Mean |SHAP| by feature from tensor",
+      "description": "Mean |SHAP| by feature from tensor; canonical feature_names, unique feature_names, 10000000 total feature-name text, tensor rows feature_names.len()+1 wide",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -91,16 +93,18 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "mean_abs"
     },
     {
-      "description": "XGBoost TreeSHAP tensor (optional dep, rejected)",
+      "description": "XGBoost TreeSHAP tensor (optional dep, rejected); tree_tensor always rejected",
       "input_schema": {
         "additionalProperties": false,
         "properties": {},
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "tree_tensor"
     }
   ],

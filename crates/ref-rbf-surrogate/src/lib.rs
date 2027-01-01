@@ -13,25 +13,83 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave143: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave143: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+fn f64_list(v: &Value, what: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{what}: expected array, got {}", shape(v))))?;
     if a.len() > 100_000 {
         return Err(err("number array: <=100000 required"));
     }
     a.iter()
-        .map(|x| {
-            exact(x)
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required (integers <=2^53)"))
+        .enumerate()
+        .map(|(i, x)| {
+            exact(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{what}[{i}]: expected finite exact number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact(&input[key])
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number, integers <=2^53)")))
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key}: expected finite number (integers <=2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -43,7 +101,7 @@ fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError>
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
-    let a = f64_list(v)?;
+    let a = f64_list(v, "point")?;
     if a.len() != 2 {
         return Err(err("point must be [x, y]"));
     }
@@ -51,10 +109,10 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 }
 
 #[allow(dead_code)]
-fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
+fn matrix(v: &Value, what: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+        .ok_or_else(|| err(format!("{what}: expected array, got {}", shape(v))))?;
     // total-element cap from shape, before converting any element
     let total: usize = arr
         .iter()
@@ -63,7 +121,10 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     if total > 100_000 {
         return Err(err("matrix: <=100000 elements required"));
     }
-    arr.iter().map(f64_list).collect()
+    arr.iter()
+        .enumerate()
+        .map(|(i, r)| f64_list(r, &format!("{what}[{i}]")))
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -101,12 +162,12 @@ fn exact(v: &Value) -> Option<f64> {
     v.as_f64()
 }
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
-    let o = input
+    let obj = input
         .as_object()
-        .ok_or_else(|| err("input object required"))?;
-    for k in o.keys() {
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
+    for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -250,8 +311,8 @@ fn fit(input: &Value) -> Result<Fit, OrganelleError> {
             return Err(err("fit: work cap exceeded"));
         }
     }
-    let centers = matrix(&input["points"])?;
-    let y = f64_list(&input["values"])?;
+    let centers = matrix(field(input, "points")?, "points")?;
+    let y = f64_list(field(input, "values")?, "values")?;
     if centers.is_empty()
         || centers.len() != y.len()
         || centers[0].is_empty()
@@ -272,11 +333,18 @@ fn fit(input: &Value) -> Result<Fit, OrganelleError> {
     Ok((centers.clone(), solve_linear(&k, &y)?, eps))
 }
 fn predict(centers: &[Vec<f64>], w: &[f64], eps: f64, x: &[f64]) -> Result<f64, OrganelleError> {
-    let mut s = 0.0;
+    // Wave143: plain accumulation overflowed on cancelling huge
+    // weights although the prediction itself is finite; scale by
+    // the largest term first (genuine overflow still surfaces).
+    let mut terms = Vec::with_capacity(w.len());
     for (wi, c) in w.iter().zip(centers) {
-        s += wi * gaussian_between(x, c, eps)?;
+        terms.push(wi * gaussian_between(x, c, eps)?);
     }
-    Ok(s)
+    let scale = terms.iter().map(|t| t.abs()).fold(0.0f64, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return Ok(terms.iter().sum());
+    }
+    Ok(scale * terms.iter().map(|t| t / scale).sum::<f64>())
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -295,17 +363,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "euclidean" => {
             check_fields(input, &["a", "b"])?;
             Ok(serde_json::json!({"distance":
-            euclidean(&f64_list(&input["a"])?, &f64_list(&input["b"])?)?}))
+            euclidean(&f64_list(field(input, "a")?, "a")?, &f64_list(field(input, "b")?, "b")?)?}))
         }
         "solve_linear" => {
             check_fields(input, &["a", "b"])?;
             Ok(serde_json::json!({"x":
-            solve_linear(&matrix(&input["a"])?, &f64_list(&input["b"])?)?}))
+            solve_linear(&matrix(field(input, "a")?, "a")?, &f64_list(field(input, "b")?, "b")?)?}))
         }
         "fit_predict" => {
             check_fields(input, &["points", "values", "queries", "epsilon", "ridge"])?;
             let (centers, w, eps) = fit(input)?;
-            let queries = matrix(&input["queries"])?;
+            let queries = matrix(field(input, "queries")?, "queries")?;
             if queries.is_empty() {
                 return Err(err("queries required"));
             }
@@ -341,10 +409,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => true,
                 Some(v) => v
                     .as_bool()
-                    .ok_or_else(|| err("minimize must be a boolean"))?,
+                    .ok_or_else(|| err(format!("minimize: expected boolean, got {}", shape(v))))?,
             };
             let (centers, w, eps) = fit(input)?;
-            let cands = matrix(&input["candidates"])?;
+            let cands = matrix(field(input, "candidates")?, "candidates")?;
             if cands.is_empty() {
                 return Err(err("candidates required"));
             }
@@ -379,7 +447,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let point: Vec<f64> = point.iter().map(|v| norm0(*v)).collect();
             Ok(serde_json::json!({"point": point, "value": value, "weights": w}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -393,37 +464,37 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "gaussian".to_string(),
-                description: "Gaussian kernel".to_string(),
+                description: "Gaussian kernel; epsilon > 0 exclusive, r >= 0, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["r"],"properties":{"r":{"type":"number","minimum":0},"epsilon":{"type":"number","minimum":0,"default":1.0}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "euclidean".to_string(),
-                description: "Euclidean distance".to_string(),
+                description: "Euclidean distance; equal non-empty dimensions, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"b":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "solve_linear".to_string(),
-                description: "Gauss-Jordan with partial pivot".to_string(),
+                description: "Gauss-Jordan with partial pivot; square rectangular matrix matching b, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"b":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "fit_predict".to_string(),
-                description: "Fit surrogate, predict points (composition)".to_string(),
+                description: "Fit surrogate, predict points (composition); epsilon > 0 exclusive, ridge >= 0, points rectangular matching values, queries non-empty, 10000000 fit work cap, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","values","queries"],"properties":{"points":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"values":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"queries":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"epsilon":{"type":"number","minimum":0,"default":1.0},"ridge":{"type":"number","minimum":0,"default":1e-9}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "grid_search".to_string(),
-                description: "Best candidate by surrogate prediction".to_string(),
+                description: "Best candidate by surrogate prediction; epsilon > 0 exclusive, ridge >= 0, candidates non-empty, minimize default true, 10000000 fit work cap, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","values","candidates"],"properties":{"points":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"values":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"candidates":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"epsilon":{"type":"number","minimum":0,"default":1.0},"ridge":{"type":"number","minimum":0,"default":1e-9},"minimize":{"type":"boolean","default":true}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

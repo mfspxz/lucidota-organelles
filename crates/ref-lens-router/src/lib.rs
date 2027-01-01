@@ -13,13 +13,61 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave143: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave143: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -250,48 +298,57 @@ fn validate_input(input: &Value) -> Result<(), OrganelleError> {
     // missing/malformed required fields.
     if let Some(v) = input.get("dims") {
         if v.as_i64().filter(|d| (1..=32).contains(d)).is_none() {
-            return Err(err("dims must be an integer 1..=32"));
+            return Err(err(format!(
+                "dims: expected integer 1..=32, got {}",
+                shape(v)
+            )));
         }
     }
     if let Some(v) = input.get("dry_run") {
         if !v.is_boolean() {
-            return Err(err("dry_run must be a boolean"));
+            return Err(err(format!("dry_run: expected boolean, got {}", shape(v))));
         }
     }
     if let Some(v) = input.get("created_at") {
         let ok = v
             .as_str()
             .map(|s| {
-                s.chars().count() <= 4096
-                    && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+                s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control() || is_invisible(c))
             })
             .unwrap_or(false);
         if !ok {
-            return Err(err(
-                "created_at must be a string <=4096 chars without control characters",
-            ));
+            return Err(err(format!(
+                "created_at: expected string <=4096 chars without control or invisible characters, got {}",
+                shape(v)
+            )));
         }
     }
     for key in ["raw_command", "normalized_intent"] {
         // NUL rejected: the ternary digest joins raw\0intent\0context, so
         // embedded NULs made distinct pairs hash identically (Wave108).
-        match input.get(key).and_then(|v| v.as_str()) {
+        let v = field(input, key)?;
+        match v.as_str() {
             Some(s) if s.chars().count() <= 1_000_000 && !s.contains('\u{0}') => {}
             _ => {
                 return Err(err(format!(
-                    "{key} required (string <=1000000 chars, no NUL)"
+                    "{key}: expected string <=1000000 chars, no NUL, got {}",
+                    shape(v)
                 )))
             }
         }
     }
-    validate_value(&input["context"])?;
+    let context = field(input, "context")?;
+    validate_value(context)?;
     if let Some(v) = input.get("db_check") {
         if !v.is_null() {
             validate_value(v)?;
         }
     }
-    if input.get("context").filter(|v| v.is_object()).is_none() {
-        return Err(err("context required (object)"));
+    if !context.is_object() {
+        return Err(err(format!(
+            "context: expected object, got {}",
+            shape(context)
+        )));
     }
     Ok(())
 }
@@ -348,7 +405,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             "created_at",
             "db_check",
         ],
-        _ => return Err(OrganelleError::not_found("unknown op")),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(op)
+            )))
+        }
     };
     check_fields(input, allowed)?;
     validate_input(input)?;
@@ -373,7 +435,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "reason": "dry-run: DB schema check skipped"})
             } else { input["db_check"].clone() },
             "created_at": input["created_at"].as_str().unwrap_or("") })),
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -388,37 +453,37 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "payload_hash".to_string(),
-                description: "SHA256 of canonical payload".to_string(),
+                description: "SHA256 of canonical payload; raw_command/normalized_intent string <=1000000 chars, no NUL; context object, depth at most 100, 100000 nodes, 1000000 total chars".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","minLength":0,"maxLength":1000000},"normalized_intent":{"type":"string","minLength":0,"maxLength":1000000},"context":{"type":"object"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "primitive_id".to_string(),
-                description: "Stable primitive id 0..24".to_string(),
+                description: "Stable primitive id 0..24; no NUL in command/intent; context depth at most 100, 100000 nodes, 1000000 total chars".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","minLength":0,"maxLength":1000000},"normalized_intent":{"type":"string","minLength":0,"maxLength":1000000},"context":{"type":"object"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "ternary_vector".to_string(),
-                description: "Ternary vector from digest".to_string(),
+                description: "Ternary vector from digest; dims default 12, no NUL; context depth at most 100, 100000 nodes, 1000000 total chars".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","minLength":0,"maxLength":1000000},"normalized_intent":{"type":"string","minLength":0,"maxLength":1000000},"context":{"type":"object"},"dims":{"type":"integer","minimum":1,"maximum":32,"default":12}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "confidence".to_string(),
-                description: "Confidence bps".to_string(),
+                description: "Confidence bps; no NUL; context depth at most 100, 100000 nodes, 1000000 total chars".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","minLength":0,"maxLength":1000000},"normalized_intent":{"type":"string","minLength":0,"maxLength":1000000},"context":{"type":"object"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "route_stub".to_string(),
-                description: "Stub route output (composition)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","minLength":0,"maxLength":1000000},"normalized_intent":{"type":"string","minLength":0,"maxLength":1000000},"context":{"type":"object"},"dims":{"type":"integer","minimum":1,"maximum":32,"default":12},"dry_run":{"type":"boolean","default":false},"created_at":{"type":"string","maxLength":4096,"default":""},"db_check":{}}}),
-                mutation_class: None,
+                description: "Stub route output (composition); db_check any JSON value or null (depth at most 100, 100000 nodes, 1000000 total chars), created_at string <=4096 chars, no control or invisible characters, dry_run default false, no NUL".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","minLength":0,"maxLength":1000000},"normalized_intent":{"type":"string","minLength":0,"maxLength":1000000},"context":{"type":"object"},"dims":{"type":"integer","minimum":1,"maximum":32,"default":12},"dry_run":{"type":"boolean","default":false},"created_at":{"type":"string","maxLength":4096,"default":""},"db_check":{"description":"db_check any JSON value or null, depth at most 100, 100000 nodes, 1000000 total chars"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

@@ -13,6 +13,54 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave143: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave143: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn exact(v: &Value) -> Option<f64> {
     if let Some(u) = v.as_u64() {
         if u > 9_007_199_254_740_992 {
@@ -29,25 +77,35 @@ fn exact(v: &Value) -> Option<f64> {
     v.as_f64()
 }
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+fn f64_list(v: &Value, what: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{what}: expected array, got {}", shape(v))))?;
     if a.len() > 100_000 {
         return Err(err("number array exceeds 100000 entries"));
     }
     a.iter()
-        .map(|x| {
-            exact(x)
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required (integers <=2^53)"))
+        .enumerate()
+        .map(|(i, x)| {
+            exact(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{what}[{i}]: expected finite exact number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    // Wave143: exact() (2^53 bound) was bypassed via as_f64 here.
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key}: expected finite number (integers <=2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -59,7 +117,7 @@ fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError>
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
-    let a = f64_list(v)?;
+    let a = f64_list(v, "point")?;
     if a.len() != 2 {
         return Err(err("point must be [x, y]"));
     }
@@ -67,25 +125,28 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 }
 
 #[allow(dead_code)]
-fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
+fn matrix(v: &Value, what: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
     let rows = v
         .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+        .ok_or_else(|| err(format!("{what}: expected array, got {}", shape(v))))?;
     if rows.len() > 100_000 {
         return Err(err("matrix exceeds 100000 rows"));
     }
     // Total-element cap from borrowed row lengths, before converting.
     let mut total = 0usize;
-    for r in rows {
+    for (i, r) in rows.iter().enumerate() {
         let r = r
             .as_array()
-            .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+            .ok_or_else(|| err(format!("{what}[{i}]: expected array, got {}", shape(r))))?;
         total = total.saturating_add(r.len());
         if total > 100_000 {
             return Err(err("matrix exceeds 100000 elements"));
         }
     }
-    rows.iter().map(f64_list).collect()
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| f64_list(r, &format!("{what}[{i}]")))
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -140,10 +201,10 @@ fn norm(a: &[f64]) -> f64 {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -162,7 +223,7 @@ fn finite_mat(m: &[Vec<f64>], what: &str) -> Result<(), OrganelleError> {
     Ok(())
 }
 
-fn shape(m: &[Vec<f64>], what: &str) -> Result<(usize, usize), OrganelleError> {
+fn mat_shape(m: &[Vec<f64>], what: &str) -> Result<(usize, usize), OrganelleError> {
     if m.is_empty() || m[0].is_empty() || m.iter().any(|r| r.len() != m[0].len()) {
         return Err(err(format!(
             "{what} must be a non-empty rectangular matrix"
@@ -171,7 +232,7 @@ fn shape(m: &[Vec<f64>], what: &str) -> Result<(usize, usize), OrganelleError> {
     Ok((m.len(), m[0].len()))
 }
 fn same_shape(a: &[Vec<f64>], b: &[Vec<f64>]) -> Result<(), OrganelleError> {
-    if shape(a, "x0")? != shape(b, "x1")? {
+    if mat_shape(a, "x0")? != mat_shape(b, "x1")? {
         return Err(err("matrices must have identical shape"));
     }
     Ok(())
@@ -183,8 +244,8 @@ struct Velocity {
 }
 fn parse_velocity(input: &Value, dim: usize) -> Result<Velocity, OrganelleError> {
     // Wave111: A/c/d were re-parsed from JSON on every solver step.
-    let a = matrix(&input["A"])?;
-    if shape(&a, "A")? != (dim, dim) {
+    let a = matrix(field(input, "A")?, "A")?;
+    if mat_shape(&a, "A")? != (dim, dim) {
         return Err(err("A must be square with dimension matching x0"));
     }
     let mut parsed = Velocity {
@@ -194,7 +255,7 @@ fn parse_velocity(input: &Value, dim: usize) -> Result<Velocity, OrganelleError>
     };
     for key in ["c", "d"] {
         if input.get(key).is_some() {
-            let w = f64_list(&input[key])?;
+            let w = f64_list(&input[key], key)?;
             if w.len() != dim {
                 return Err(err(format!("{key} length must match x0")));
             }
@@ -215,7 +276,14 @@ fn velocity(p: &Velocity, z: &[f64], t: f64) -> Vec<f64> {
             .map(|row| {
                 let mut terms: Vec<f64> = row.iter().zip(z).map(|(a, b)| a * b).collect();
                 terms.sort_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap());
-                terms.iter().sum()
+                // Wave143: sorted plain sum still overflowed on
+                // cancelling huge terms; scale by the largest term.
+                let scale = terms.iter().map(|t| t.abs()).fold(0.0f64, f64::max);
+                if scale == 0.0 || !scale.is_finite() {
+                    terms.iter().sum()
+                } else {
+                    scale * terms.iter().map(|t| t / scale).sum::<f64>()
+                }
             })
             .collect();
     if let Some(w) = &p.c {
@@ -234,10 +302,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "interpolant" => {
             check_fields(input, &["x0", "x1", "t"])?;
-            let x0 = matrix(&input["x0"])?;
-            let x1 = matrix(&input["x1"])?;
+            let x0 = matrix(field(input, "x0")?, "x0")?;
+            let x1 = matrix(field(input, "x1")?, "x1")?;
             same_shape(&x0, &x1)?;
-            let t = f64_list(&input["t"])?;
+            let t = f64_list(field(input, "t")?, "t")?;
             if t.len() != x0.len() {
                 return Err(err("t length must match rows"));
             }
@@ -271,8 +339,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "target" => {
             check_fields(input, &["x0", "x1"])?;
-            let x0 = matrix(&input["x0"])?;
-            let x1 = matrix(&input["x1"])?;
+            let x0 = matrix(field(input, "x0")?, "x0")?;
+            let x1 = matrix(field(input, "x1")?, "x1")?;
             same_shape(&x0, &x1)?;
             let out: Vec<Vec<f64>> = x0
                 .iter()
@@ -284,11 +352,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "loss" => {
             check_fields(input, &["v_pred", "x0", "x1"])?;
-            let vp = matrix(&input["v_pred"])?;
-            let x0 = matrix(&input["x0"])?;
-            let x1 = matrix(&input["x1"])?;
+            let vp = matrix(field(input, "v_pred")?, "v_pred")?;
+            let x0 = matrix(field(input, "x0")?, "x0")?;
+            let x1 = matrix(field(input, "x1")?, "x1")?;
             same_shape(&x0, &x1)?;
-            if shape(&vp, "v_pred")? != shape(&x0, "x0")? {
+            if mat_shape(&vp, "v_pred")? != mat_shape(&x0, "x0")? {
                 return Err(err("v_pred shape must match x0/x1"));
             }
             let mut diffs: Vec<f64> = Vec::new();
@@ -331,21 +399,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(v) => v
                     .as_i64()
                     .filter(|n| (1..=100_000).contains(n))
-                    .ok_or_else(|| err("steps must be an integer in 1..=100000"))?,
+                    .ok_or_else(|| {
+                        err(format!(
+                            "steps: expected integer in 1..=100000, got {}",
+                            shape(v)
+                        ))
+                    })?,
             };
             // Optionals c/d validated before x0/A so mistyped c/d are
             // not masked by malformed required fields.
             for key in ["c", "d"] {
                 if let Some(v) = input.get(key) {
-                    f64_list(v).map_err(|_| {
-                        err(format!(
-                            "{key} must be a number array (finite, integers <=2^53)"
-                        ))
-                    })?;
+                    f64_list(v, key)?;
                 }
             }
             let dt = 1.0 / steps as f64;
-            let mut z = f64_list(&input["x0"])?;
+            let mut z = f64_list(field(input, "x0")?, "x0")?;
             if z.is_empty() {
                 return Err(err("x0 must not be empty"));
             }
@@ -389,8 +458,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "straightness" => {
             check_fields(input, &["trajectory"])?;
-            let traj = matrix(&input["trajectory"])?;
-            shape(&traj, "trajectory")?;
+            let traj = matrix(field(input, "trajectory")?, "trajectory")?;
+            mat_shape(&traj, "trajectory")?;
             // Wave111: a single point has no segments/chord; 1.0 was
             // reported vacuously.
             if traj.len() < 2 {
@@ -428,7 +497,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "numpy RNG sample_t not ported; supply explicit t values",
             ))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -443,51 +515,51 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "interpolant".to_string(),
-                description: "t*x1+(1-t)*x0 rows".to_string(),
+                description: "t*x1+(1-t)*x0 rows; x0/x1 identical shape, t length matches rows, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","x1","t"],"properties":{"x0":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"x1":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"t":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "target".to_string(),
-                description: "x1-x0".to_string(),
+                description: "x1-x0; identical shape, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","x1"],"properties":{"x0":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"x1":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "loss".to_string(),
-                description: "Mean squared velocity error".to_string(),
+                description: "Mean squared velocity error; identical shape, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["v_pred","x0","x1"],"properties":{"v_pred":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"x0":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"x1":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "euler".to_string(),
-                description: "Euler solve, affine v(z,t)=A z + c t + d".to_string(),
+                description: "Euler solve, affine v(z,t)=A z + c t + d; steps default 10, c/d length must match x0, A square matching x0, 10000000 work cap, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","A"],"properties":{"x0":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"A":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"c":{"type":"array","maxItems":100000,"items":{"type":"number"}},"d":{"type":"array","maxItems":100000,"items":{"type":"number"}},"steps":{"type":"integer","minimum":1,"maximum":100000,"default":10}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "midpoint".to_string(),
-                description: "Midpoint solve, affine v".to_string(),
+                description: "Midpoint solve, affine v; steps default 10, c/d length must match x0, A square matching x0, 10000000 work cap, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","A"],"properties":{"x0":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"A":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"c":{"type":"array","maxItems":100000,"items":{"type":"number"}},"d":{"type":"array","maxItems":100000,"items":{"type":"number"}},"steps":{"type":"integer","minimum":1,"maximum":100000,"default":10}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "straightness".to_string(),
-                description: "Chord/arc straightness".to_string(),
+                description: "Chord/arc straightness; trajectory at least two points, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["trajectory"],"properties":{"trajectory":{"type":"array","minItems":2,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "sample_t".to_string(),
-                description: "numpy RNG sample (rejected)".to_string(),
+                description: "numpy RNG sample (rejected); sample_t always rejected".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

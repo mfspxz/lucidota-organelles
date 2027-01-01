@@ -8,7 +8,7 @@
   "codon": "tr",
   "contracts": [
     {
-      "description": "SHA256 of canonical payload",
+      "description": "SHA256 of canonical payload; raw_command/normalized_intent string <=1000000 chars, no NUL; context object, depth at most 100, 100000 nodes, 1000000 total chars",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -33,10 +33,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "payload_hash"
     },
     {
-      "description": "Stable primitive id 0..24",
+      "description": "Stable primitive id 0..24; no NUL in command/intent; context depth at most 100, 100000 nodes, 1000000 total chars",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -61,10 +62,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "primitive_id"
     },
     {
-      "description": "Ternary vector from digest",
+      "description": "Ternary vector from digest; dims default 12, no NUL; context depth at most 100, 100000 nodes, 1000000 total chars",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -95,10 +97,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "ternary_vector"
     },
     {
-      "description": "Confidence bps",
+      "description": "Confidence bps; no NUL; context depth at most 100, 100000 nodes, 1000000 total chars",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -123,10 +126,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "confidence"
     },
     {
-      "description": "Stub route output (composition)",
+      "description": "Stub route output (composition); db_check any JSON value or null (depth at most 100, 100000 nodes, 1000000 total chars), created_at string <=4096 chars, no control or invisible characters, dry_run default false, no NUL",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -138,7 +142,9 @@
             "maxLength": 4096,
             "type": "string"
           },
-          "db_check": {},
+          "db_check": {
+            "description": "db_check any JSON value or null, depth at most 100, 100000 nodes, 1000000 total chars"
+          },
           "dims": {
             "default": 12,
             "maximum": 32,
@@ -167,6 +173,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "route_stub"
     }
   ],

@@ -14,17 +14,60 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave103: bounded/masked error echo.
+/// Wave143: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave143: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 /// Wave103: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -53,7 +96,13 @@ fn exact_f64(v: &Value) -> Option<f64> {
     v.as_f64().filter(|f| f.is_finite())
 }
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact_f64(v).ok_or_else(|| {
+        err(format!(
+            "{key}: expected finite number (integers <=2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -75,9 +124,11 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
-    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {}", echo(k))));
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {}", echo(k))));
+        }
     }
     Ok(())
 }
@@ -309,23 +360,23 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "flux".to_string(),
-                description: "Flux from conductance/length/pressure diff".to_string(),
+                description: "Flux from conductance/length/pressure diff; conductance >= 0, edge_length > 0 exclusive, eps > 0 exclusive, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"conductance":{"type":"number","minimum":0},"edge_length":{"type":"number","minimum":0},"pressure_a":{"type":"number"},"pressure_b":{"type":"number"},"eps":{"type":"number","minimum":0,"default":1e-12}},"required":["conductance","edge_length","pressure_a","pressure_b"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "update".to_string(),
-                description: "Conductance update from |flux|".to_string(),
+                description: "Conductance update from |flux|; conductance >= 0, dt default 1, gain default 1, decay default 0.05, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"conductance":{"type":"number","minimum":0},"q":{"type":"number"},"dt":{"type":"number","minimum":0,"default":1},"gain":{"type":"number","minimum":0,"default":1},"decay":{"type":"number","minimum":0,"default":0.05}},"required":["conductance","q"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "step".to_string(),
-                description: "Flux + conductance update (labelled composition)".to_string(),
+                description: "Flux + conductance update (labelled composition); conductance >= 0, edge_length > 0 exclusive, eps > 0 exclusive, dt default 1, decay default 0.05, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"conductance":{"type":"number","minimum":0},"edge_length":{"type":"number","minimum":0},"pressure_a":{"type":"number"},"pressure_b":{"type":"number"},"eps":{"type":"number","minimum":0,"default":1e-12},"dt":{"type":"number","minimum":0,"default":1},"gain":{"type":"number","minimum":0,"default":1},"decay":{"type":"number","minimum":0,"default":0.05}},"required":["conductance","edge_length","pressure_a","pressure_b"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

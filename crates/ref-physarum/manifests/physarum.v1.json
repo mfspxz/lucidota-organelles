@@ -8,7 +8,7 @@
   "codon": "ph",
   "contracts": [
     {
-      "description": "Flux from conductance/length/pressure diff",
+      "description": "Flux from conductance/length/pressure diff; conductance >= 0, edge_length > 0 exclusive, eps > 0 exclusive, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -40,10 +40,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "flux"
     },
     {
-      "description": "Conductance update from |flux|",
+      "description": "Conductance update from |flux|; conductance >= 0, dt default 1, gain default 1, decay default 0.05, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -76,10 +77,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "update"
     },
     {
-      "description": "Flux + conductance update (labelled composition)",
+      "description": "Flux + conductance update (labelled composition); conductance >= 0, edge_length > 0 exclusive, eps > 0 exclusive, dt default 1, decay default 0.05, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -126,6 +128,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "step"
     }
   ],

@@ -8,7 +8,7 @@
   "codon": "rb",
   "contracts": [
     {
-      "description": "Gaussian kernel",
+      "description": "Gaussian kernel; epsilon > 0 exclusive, r >= 0, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -27,10 +27,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "gaussian"
     },
     {
-      "description": "Euclidean distance",
+      "description": "Euclidean distance; equal non-empty dimensions, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -57,10 +58,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "euclidean"
     },
     {
-      "description": "Gauss-Jordan with partial pivot",
+      "description": "Gauss-Jordan with partial pivot; square rectangular matrix matching b, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -91,10 +93,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "solve_linear"
     },
     {
-      "description": "Fit surrogate, predict points (composition)",
+      "description": "Fit surrogate, predict points (composition); epsilon > 0 exclusive, ridge >= 0, points rectangular matching values, queries non-empty, 10000000 fit work cap, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -148,10 +151,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "fit_predict"
     },
     {
-      "description": "Best candidate by surrogate prediction",
+      "description": "Best candidate by surrogate prediction; epsilon > 0 exclusive, ridge >= 0, candidates non-empty, minimize default true, 10000000 fit work cap, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -209,6 +213,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "grid_search"
     }
   ],

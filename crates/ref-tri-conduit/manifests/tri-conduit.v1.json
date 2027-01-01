@@ -8,7 +8,7 @@
   "codon": "td",
   "contracts": [
     {
-      "description": "Signal/noise scores for payload",
+      "description": "Signal/noise scores for payload; exactly one data source, data_text at most 10000000 bytes, canonical mime, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -54,10 +54,11 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "signal_scores"
     },
     {
-      "description": "Serpentina recovery priority from payload shape",
+      "description": "Serpentina recovery priority from payload shape; exactly one data source, data_text at most 10000000 bytes, max_bytes within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -92,10 +93,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "recovery"
     },
     {
-      "description": "Standby/burst/recover decision",
+      "description": "Standby/burst/recover decision; exactly one data source, data_text at most 10000000 bytes, canonical mime, range_r > 0 exclusive, delta > 0 exclusive and delta < 1 exclusive, standby_temperature >= 0, observations within 2^53, max_bytes within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -178,6 +180,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "decide"
     }
   ],

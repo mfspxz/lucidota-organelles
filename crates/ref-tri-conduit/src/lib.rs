@@ -13,14 +13,61 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave143: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave143: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            let _ = k;
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -62,9 +109,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact(&input[key])
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number, integers <=2^53)")))
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key}: expected finite number (integers <=2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -126,7 +177,7 @@ fn data_of(input: &Value) -> Result<(usize, [usize; 256]), OrganelleError> {
     if let Some(t) = input.get("data_text") {
         let t = t
             .as_str()
-            .ok_or_else(|| err("data_text must be a string"))?;
+            .ok_or_else(|| err(format!("data_text: expected string, got {}", shape(t))))?;
         if t.len() > 10_000_000 {
             return Err(err("data_text exceeds 10000000 bytes"));
         }
@@ -138,15 +189,20 @@ fn data_of(input: &Value) -> Result<(usize, [usize; 256]), OrganelleError> {
     if let Some(a) = input.get("data_bytes") {
         let a = a
             .as_array()
-            .ok_or_else(|| err("data_bytes must be an array"))?;
+            .ok_or_else(|| err(format!("data_bytes: expected array, got {}", shape(a))))?;
         if a.len() > 10_000_000 {
             return Err(err("data_bytes exceeds 10000000 entries"));
         }
-        for v in a {
+        for (i, v) in a.iter().enumerate() {
             let b = v
                 .as_i64()
                 .filter(|b| (0..=255).contains(b))
-                .ok_or_else(|| err("data_bytes entries must be integers 0..=255"))?;
+                .ok_or_else(|| {
+                    err(format!(
+                        "data_bytes[{i}]: expected integer 0..=255, got {}",
+                        shape(v)
+                    ))
+                })?;
             counts[b as usize] += 1;
         }
         return Ok((a.len(), counts));
@@ -155,7 +211,12 @@ fn data_of(input: &Value) -> Result<(usize, [usize; 256]), OrganelleError> {
         let n = n
             .as_i64()
             .filter(|n| (0..=10_000_000).contains(n))
-            .ok_or_else(|| err("data_len must be an integer 0..=10000000"))?;
+            .ok_or_else(|| {
+                err(format!(
+                    "data_len: expected integer 0..=10000000, got {}",
+                    shape(n)
+                ))
+            })?;
         counts[b'x' as usize] = n as usize;
         return Ok((n as usize, counts));
     }
@@ -165,7 +226,10 @@ fn validate_signal_params(input: &Value) -> Result<(), OrganelleError> {
     if let Some(v) = input.get("status_code") {
         // Wave110: any integer (99999, -1) scored as an HTTP status.
         if v.as_i64().filter(|n| (100..=599).contains(n)).is_none() {
-            return Err(err("status_code must be an integer in 100..=599"));
+            return Err(err(format!(
+                "status_code: expected integer in 100..=599, got {}",
+                shape(v)
+            )));
         }
     }
     if let Some(v) = input.get("mime") {
@@ -176,25 +240,24 @@ fn validate_signal_params(input: &Value) -> Result<(), OrganelleError> {
                 !s.trim().is_empty()
                     && s.trim() == s
                     && s.chars().count() <= 4096
-                    && !s.chars().any(|c| {
-                        c.is_control()
-                            || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-                    })
+                    && !s.chars().any(|c| c.is_control() || is_invisible(c))
             })
             .unwrap_or(false);
         if !ok {
-            return Err(err(
-                "mime must be a string <=4096 chars, no control characters",
-            ));
+            return Err(err(format!(
+                "mime: expected canonical mime string <=4096 chars, no control or invisible characters, got {}",
+                shape(v)
+            )));
         }
     }
     if let Some(v) = input.get("standby_temperature") {
         // Wave110: negative temperature accepted on paths that never
         // read it (only finiteness was validated).
         if exact(v).filter(|f| f.is_finite() && *f >= 0.0).is_none() {
-            return Err(err(
-                "standby_temperature must be a finite number (integers <=2^53)",
-            ));
+            return Err(err(format!(
+                "standby_temperature >= 0: expected finite number (integers <=2^53), got {}",
+                shape(v)
+            )));
         }
     }
     for key in ["keyword_hits", "structural_links"] {
@@ -203,13 +266,19 @@ fn validate_signal_params(input: &Value) -> Result<(), OrganelleError> {
                 .filter(|n| *n >= 0 && *n <= 9_007_199_254_740_992)
                 .is_none()
             {
-                return Err(err(format!("{key} must be an integer >= 0")));
+                return Err(err(format!(
+                    "{key}: expected integer >= 0 within 2^53, got {}",
+                    shape(v)
+                )));
             }
         }
     }
     if let Some(v) = input.get("parse_error") {
         if !v.is_boolean() {
-            return Err(err("parse_error must be a boolean"));
+            return Err(err(format!(
+                "parse_error: expected boolean, got {}",
+                shape(v)
+            )));
         }
     }
     if let Some(v) = input.get("max_bytes") {
@@ -217,7 +286,10 @@ fn validate_signal_params(input: &Value) -> Result<(), OrganelleError> {
             .filter(|n| *n > 0 && *n <= 9_007_199_254_740_992)
             .is_none()
         {
-            return Err(err("max_bytes must be an integer > 0"));
+            return Err(err(format!(
+                "max_bytes: expected integer > 0 within 2^53, got {}",
+                shape(v)
+            )));
         }
     }
     Ok(())
@@ -314,7 +386,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             "tie_threshold",
             "standby_temperature",
         ],
-        _ => return Err(OrganelleError::not_found("unknown op")),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(op)
+            )))
+        }
     };
     check_fields(input, allowed)?;
     validate_signal_params(input)?;
@@ -335,21 +412,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "byte_entropy": byte_entropy(data_len, &counts), "size": data_len }))
         }
         "recovery" => Ok(serde_json::json!({"recovery_priority": recovery(
-            data_len, input["max_bytes"].as_i64()
-                .ok_or_else(|| err("max_bytes required"))?,
+            data_len, field(input, "max_bytes")?.as_i64()
+                .ok_or_else(|| err(format!("max_bytes: expected integer, got {}", shape(&input["max_bytes"]))))?,
             input["parse_error"].as_bool().unwrap_or(false))})),
         "decide" => {
-            let n = input["observations"]
+            let n = field(input, "observations")?
                 .as_i64()
                 .filter(|n| *n >= 1 && *n <= 9_007_199_254_740_992)
-                .ok_or_else(|| err("observations must be an integer >= 1"))?;
+                .ok_or_else(|| {
+                    err(format!(
+                        "observations: expected integer >= 1 within 2^53, got {}",
+                        shape(&input["observations"])
+                    ))
+                })?;
             let (signal, noise) = signal_scores(input, data_len, &counts);
             let range_r = num_or(input, "range_r", 1.0)?;
             let delta = num_or(input, "delta", 1e-5)?;
             let tie = num_or(input, "tie_threshold", 0.03)?;
             // Wave110: tie_threshold > 1 split unconditionally.
             if range_r <= 0.0 || !(0.0 < delta && delta < 1.0) || !(0.0..=1.0).contains(&tie) {
-                return Err(err("r > 0, 0 < delta < 1, n > 0 required"));
+                return Err(err("range_r > 0 exclusive, delta > 0 exclusive, delta < 1 exclusive, 0 <= tie_threshold <= 1, observations > 0 required"));
             }
             // Scaled: range_r^2 and 1/delta both overflowed to inf/null.
             let epsilon = range_r * ((-delta.ln()) / (2.0 * n as f64)).sqrt();
@@ -391,7 +473,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "recovery_priority": rec, "reason": reason }),
             )
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -406,23 +491,23 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "signal_scores".to_string(),
-                description: "Signal/noise scores for payload".to_string(),
+                description: "Signal/noise scores for payload; exactly one data source, data_text at most 10000000 bytes, canonical mime, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"data_text":{"type":"string","maxLength":10000000},"data_bytes":{"type":"array","maxItems":10000000,"items":{"type":"integer","minimum":0,"maximum":255}},"data_len":{"type":"integer","minimum":0,"maximum":10000000},"status_code":{"type":"integer","minimum":100,"maximum":599},"mime":{"type":"string","minLength":1,"maxLength":4096},"keyword_hits":{"type":"integer","minimum":0,"maximum":9007199254740992i64},"structural_links":{"type":"integer","minimum":0,"maximum":9007199254740992i64}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "recovery".to_string(),
-                description: "Serpentina recovery priority from payload shape".to_string(),
+                description: "Serpentina recovery priority from payload shape; exactly one data source, data_text at most 10000000 bytes, max_bytes within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["max_bytes"],"properties":{"data_text":{"type":"string","maxLength":10000000},"data_bytes":{"type":"array","maxItems":10000000,"items":{"type":"integer","minimum":0,"maximum":255}},"data_len":{"type":"integer","minimum":0,"maximum":10000000},"max_bytes":{"type":"integer","minimum":1},"parse_error":{"type":"boolean"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "decide".to_string(),
-                description: "Standby/burst/recover decision".to_string(),
+                description: "Standby/burst/recover decision; exactly one data source, data_text at most 10000000 bytes, canonical mime, range_r > 0 exclusive, delta > 0 exclusive and delta < 1 exclusive, standby_temperature >= 0, observations within 2^53, max_bytes within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["observations"],"properties":{"data_text":{"type":"string","maxLength":10000000},"data_bytes":{"type":"array","maxItems":10000000,"items":{"type":"integer","minimum":0,"maximum":255}},"data_len":{"type":"integer","minimum":0,"maximum":10000000},"status_code":{"type":"integer","minimum":100,"maximum":599},"mime":{"type":"string","minLength":1,"maxLength":4096},"keyword_hits":{"type":"integer","minimum":0,"maximum":9007199254740992i64},"structural_links":{"type":"integer","minimum":0,"maximum":9007199254740992i64},"max_bytes":{"type":"integer","minimum":1,"default":1500000},"parse_error":{"type":"boolean","default":false},"observations":{"type":"integer","minimum":1},"range_r":{"type":"number","minimum":0,"default":1.0},"delta":{"type":"number","minimum":0,"maximum":1,"default":0.00001},"tie_threshold":{"type":"number","minimum":0,"maximum":1,"default":0.03},"standby_temperature":{"type":"number","minimum":0,"default":0.35}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
