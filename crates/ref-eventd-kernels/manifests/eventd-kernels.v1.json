@@ -8,7 +8,7 @@
   "codon": "ek",
   "contracts": [
     {
-      "description": "Quiet-period debounce + cooldown simulation",
+      "description": "Quiet-period debounce + cooldown simulation; handler-enforced: debounce floored at 2, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -30,10 +30,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "debounce_sim"
     },
     {
-      "description": "Byte-offset ledger tail chunk processing",
+      "description": "Byte-offset ledger tail chunk processing; handler-enforced: canonical pattern/path identity, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -62,10 +63,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "ledger_chunk"
     },
     {
-      "description": "Interval fire decision incl. change hash",
+      "description": "Interval fire decision incl. change hash; handler-enforced: unique fire_on_exit, canonical emit_kind identity, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -104,10 +106,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "interval_decision"
     },
     {
-      "description": "Ignore-dir path filter",
+      "description": "Ignore-dir path filter; handler-enforced: canonical unique ignore_dirs, ignore_dirs entries contain no slash, canonical paths",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -136,10 +139,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "ignore_filter"
     },
     {
-      "description": "Debounce/interval floors",
+      "description": "Debounce/interval floors; handler-enforced: debounce floored at 2, every_secs floored at 30, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -157,6 +161,7 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "effective"
     }
   ],

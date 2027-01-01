@@ -13,6 +13,54 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave145: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave145: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -27,9 +75,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact(&input[key])
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key} must be a finite number (integers within 2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -57,23 +109,28 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
         .collect()
 }
 #[allow(dead_code)]
-fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+fn str_list_named(v: &Value, name: &str) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
-        .ok_or_else(|| err("string array required"))?
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?
         .iter()
-        .map(|x| {
+        .enumerate()
+        .map(|(i, x)| {
             x.as_str()
                 .map(String::from)
-                .ok_or_else(|| err("string array required"))
+                .ok_or_else(|| err(format!("{name}[{i}] must be a string, got {}", shape(x))))
         })
         .collect()
 }
 #[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    str_list_named(v, "value")
+}
+#[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
@@ -126,10 +183,10 @@ fn exact(v: &Value) -> Option<f64> {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -138,13 +195,8 @@ fn padded(s: &str) -> bool {
     s.trim() != s
 }
 fn invisible(c: char) -> bool {
-    // Wave113: bidi/invisible lookalikes passed the controls-only check.
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+    // Wave113/145: bidi/invisible lookalikes passed earlier checks.
+    c.is_control() || is_invisible(c)
 }
 fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
     if s.chars().count() > 4096 || s.chars().any(invisible) {
@@ -165,9 +217,12 @@ type Graph = (Vec<String>, BTreeMap<String, Vec<String>>);
 fn graph(input: &Value) -> Result<Graph, OrganelleError> {
     // Borrowed shape caps before cloning/converting any string: a
     // mistyped entry masked the cap errors.
-    let nodes_arr = input["nodes"]
-        .as_array()
-        .ok_or_else(|| err("string array required"))?;
+    let nodes_arr = field(input, "nodes")?.as_array().ok_or_else(|| {
+        err(format!(
+            "nodes must be an array, got {}",
+            shape(&input["nodes"])
+        ))
+    })?;
     if nodes_arr.len() > 100_000 {
         return Err(err("nodes exceeds 100000 entries"));
     }
@@ -182,7 +237,7 @@ fn graph(input: &Value) -> Result<Graph, OrganelleError> {
             return Err(err("adj exceeds 100000 edges"));
         }
     }
-    let nodes = str_list(&input["nodes"])?;
+    let nodes = str_list_named(field(input, "nodes")?, "nodes")?;
     let mut total_id_chars: usize = 0;
     for n in &nodes {
         if n.trim().is_empty() || padded(n) {
@@ -198,16 +253,19 @@ fn graph(input: &Value) -> Result<Graph, OrganelleError> {
     if node_set.len() != nodes.len() {
         return Err(err("nodes must be unique"));
     }
-    let obj = input["adj"]
-        .as_object()
-        .ok_or_else(|| err("adj object required"))?;
+    let obj = field(input, "adj")?.as_object().ok_or_else(|| {
+        err(format!(
+            "adj must be an object, got {}",
+            shape(&input["adj"])
+        ))
+    })?;
     let mut adj = BTreeMap::new();
     let mut total_edges = 0usize;
     for (k, v) in obj {
         if !node_set.contains(k.as_str()) {
             return Err(err("adj key must be a node"));
         }
-        let nbrs = str_list(v)?;
+        let nbrs = str_list_named(v, &format!("adj.{}", echo(k)))?;
         total_edges += nbrs.len();
         if total_edges > 100_000 {
             return Err(err("adj exceeds 100000 edges"));
@@ -275,7 +333,8 @@ fn degree(nodes: &[String], adj: &BTreeMap<String, Vec<String>>) -> Vec<(String,
         .iter()
         .map(|id| (id.clone(), adj.get(id).map_or(0, |a| a.len()) as i64))
         .collect();
-    out.sort_by_key(|x| std::cmp::Reverse(x.1));
+    // Wave145: ties depended on input node order; canonical name order.
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out
 }
 fn components(nodes: &[String], adj: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
@@ -311,7 +370,12 @@ fn components(nodes: &[String], adj: &BTreeMap<String, Vec<String>>) -> Vec<Vec<
         comp.sort();
         comps.push(comp);
     }
-    comps.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    // Wave145: equal-size components depended on input node order.
+    comps.sort_by(|a, b| {
+        b.len()
+            .cmp(&a.len())
+            .then_with(|| a.first().cmp(&b.first()))
+    });
     comps
 }
 fn py_round8(x: f64) -> f64 {
@@ -354,7 +418,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     Some(v) => v
                         .as_i64()
                         .filter(|i| (0..=10000).contains(i))
-                        .ok_or_else(|| err("iterations must be int in [0,10000]"))?,
+                        .ok_or_else(|| {
+                            err(format!(
+                                "iterations must be int in [0,10000], got {}",
+                                shape(v)
+                            ))
+                        })?,
                 };
                 tolerance = num_or(input, "tolerance", 1e-6)?;
                 if tolerance < 0.0 {
@@ -368,7 +437,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         let s = v
                             .as_str()
                             .filter(|s| !s.trim().is_empty() && !padded(s))
-                            .ok_or_else(|| err("source must be non-blank unpadded string"))?;
+                            .ok_or_else(|| {
+                                err(format!(
+                                    "source must be non-blank unpadded string, got {}",
+                                    shape(v)
+                                ))
+                            })?;
                         cap_str(s, "source")?;
                         s.to_string()
                     }
@@ -377,8 +451,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     None => None,
                     Some(v) => Some(
                         v.as_i64()
-                            .filter(|i| *i >= 0)
-                            .ok_or_else(|| err("edge_count must be non-negative integer"))?,
+                            .filter(|i| *i >= 0 && *i <= 9_007_199_254_740_992)
+                            .ok_or_else(|| {
+                                err(format!(
+                                    "edge_count must be non-negative integer within 2^53, got {}",
+                                    shape(v)
+                                ))
+                            })?,
                     ),
                 };
                 generated_at = match input.get("generated_at") {
@@ -387,7 +466,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         let s = v
                             .as_str()
                             .filter(|s| !s.trim().is_empty() && !padded(s))
-                            .ok_or_else(|| err("generated_at must be non-blank unpadded string"))?;
+                            .ok_or_else(|| {
+                                err(format!(
+                                    "generated_at must be non-blank unpadded string, got {}",
+                                    shape(v)
+                                ))
+                            })?;
                         cap_str(s, "generated_at")?;
                         Value::String(s.to_string())
                     }
@@ -453,7 +537,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "psql graph loaders not ported; supply nodes/adj explicitly",
             ))
         }
-        _ => Err(OrganelleError::new("not_found", "unknown op")),
+        _ => Err(OrganelleError::new(
+            "not_found",
+            format!("unknown op {}", echo(op)),
+        )),
     }
 }
 
@@ -468,37 +555,37 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "pagerank".to_string(),
-                description: "Mistletoe PageRank variant".to_string(),
+                description: "Mistletoe PageRank variant; handler-enforced: canonical unique nodes, adj keys and neighbours are nodes, unique adj neighbours, 10000000 pagerank work cap".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"adj":{"type":"object","additionalProperties":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"damping":{"type":"number","minimum":0,"maximum":1,"default":0.85},"iterations":{"type":"integer","minimum":0,"maximum":10000,"default":100},"tolerance":{"type":"number","minimum":0,"default":1e-6}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "degree".to_string(),
-                description: "Degree centrality".to_string(),
+                description: "Degree centrality; handler-enforced: canonical unique nodes, adj keys and neighbours are nodes, unique adj neighbours".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"adj":{"type":"object","additionalProperties":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "components".to_string(),
-                description: "Connected components".to_string(),
+                description: "Connected components; handler-enforced: canonical unique nodes, adj keys and neighbours are nodes, unique adj neighbours".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"adj":{"type":"object","additionalProperties":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "scores".to_string(),
-                description: "run_mistletoe_scores composition, graph supplied".to_string(),
+                description: "run_mistletoe_scores composition, graph supplied; handler-enforced: canonical unique nodes, adj keys and neighbours are nodes, unique adj neighbours, canonical source identity, canonical generated_at identity, edge_count within 2^53, 10000000 pagerank work cap".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"adj":{"type":"object","additionalProperties":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"damping":{"type":"number","minimum":0,"maximum":1,"default":0.85},"iterations":{"type":"integer","minimum":0,"maximum":10000,"default":100},"tolerance":{"type":"number","minimum":0,"default":1e-6},"generated_at":{"type":"string","maxLength":4096},"source":{"type":"string","maxLength":4096,"default":"supplied"},"edge_count":{"type":"integer","minimum":0}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "load".to_string(),
-                description: "psql loaders (rejected)".to_string(),
+                description: "psql loaders (rejected); handler-enforced: always rejected".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

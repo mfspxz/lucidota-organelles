@@ -8,7 +8,7 @@
   "codon": "ho",
   "contracts": [
     {
-      "description": "Hoeffding epsilon for range r, delta, n",
+      "description": "Hoeffding epsilon for range r, delta, n; handler-enforced: r > 0 exclusive, delta in (0,1) exclusive, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -34,10 +34,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "bound"
     },
     {
-      "description": "Split decision from best/second gain; r/delta/tie optional",
+      "description": "Split decision from best/second gain; r/delta/tie optional; handler-enforced: r > 0 exclusive, delta in (0,1) exclusive, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -76,10 +77,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "should_split"
     },
     {
-      "description": "Gini inequality coefficient of non-negative values",
+      "description": "Gini inequality coefficient of non-negative values; handler-enforced: non-negative values, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -96,10 +98,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "gini_coefficient"
     },
     {
-      "description": "Gini impurity of label distribution",
+      "description": "Gini impurity of label distribution; handler-enforced: labels within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -116,10 +119,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "gini_impurity"
     },
     {
-      "description": "Gini impurity reduction of a split",
+      "description": "Gini impurity reduction of a split; handler-enforced: left and right partition parent, labels within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -152,10 +156,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "gini_gain"
     },
     {
-      "description": "Hoeffding-Gini hybrid split over candidate gains (r=0.5)",
+      "description": "Hoeffding-Gini hybrid split over candidate gains (r=0.5); handler-enforced: delta in (0,1) exclusive, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -189,10 +194,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "hybrid"
     },
     {
-      "description": "StreamingNode: fold examples, evaluate binary-feature splits",
+      "description": "StreamingNode: fold examples, evaluate binary-feature splits; handler-enforced: delta in (0,1) exclusive, canonical feature identity, same feature set, labels within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -239,6 +245,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "streaming"
     }
   ],

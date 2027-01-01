@@ -14,23 +14,67 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 }
 
 /// Wave106: bounded/masked error echo.
+/// Wave145: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave145: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 /// Wave106: canonical identity (non-blank unpadded, <=4096 chars, no
 /// control/invisible/bidi lookalikes).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -52,10 +96,10 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    let v = field(input, key)?;
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key} must be a finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -75,8 +119,10 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 }
 
 #[allow(dead_code)]
-fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("string array required"))?;
+fn str_list_named(v: &Value, name: &str) -> Result<Vec<String>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     if a.len() > 100_000 {
         return Err(err("string array capped at 100000"));
     }
@@ -91,28 +137,29 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
     }
     let _ = budget;
     a.iter()
-        .map(|x| {
+        .enumerate()
+        .map(|(i, x)| {
             x.as_str()
                 .map(String::from)
-                .ok_or_else(|| err("string array required"))
+                .ok_or_else(|| err(format!("{name}[{i}] must be a string, got {}", shape(x))))
         })
         .collect()
 }
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    str_list_named(v, "value")
+}
 fn ident_ok(s: &str) -> bool {
     // Wave106: invisible/bidi lookalikes were distinct identities.
-    s.chars().count() <= 4096
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-        })
+    s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -126,9 +173,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn opt_u64(input: &Value, key: &str, default: u64) -> Result<u64, OrganelleError> {
     match input.get(key) {
         None => Ok(default),
+        // Wave145: integers beyond 2^53 silently rounded for consumers.
         Some(v) => v
             .as_u64()
-            .ok_or_else(|| err(format!("{key} must be a non-negative integer"))),
+            .filter(|n| *n <= 9_007_199_254_740_992)
+            .ok_or_else(|| {
+                err(format!(
+                    "{key} must be a non-negative integer within 2^53, got {}",
+                    shape(v)
+                ))
+            }),
     }
 }
 fn opt_str<'a>(input: &'a Value, key: &str, default: &'a str) -> Result<&'a str, OrganelleError> {
@@ -136,7 +190,7 @@ fn opt_str<'a>(input: &'a Value, key: &str, default: &'a str) -> Result<&'a str,
         None => Ok(default),
         Some(v) => v
             .as_str()
-            .ok_or_else(|| err(format!("{key} must be a string"))),
+            .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v)))),
     }
 }
 fn opt_bool(input: &Value, key: &str, default: bool) -> Result<bool, OrganelleError> {
@@ -144,7 +198,7 @@ fn opt_bool(input: &Value, key: &str, default: bool) -> Result<bool, OrganelleEr
         None => Ok(default),
         Some(v) => v
             .as_bool()
-            .ok_or_else(|| err(format!("{key} must be a boolean"))),
+            .ok_or_else(|| err(format!("{key} must be a boolean, got {}", shape(v)))),
     }
 }
 
@@ -160,12 +214,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok()
                 .and_then(|d| d.checked_mul(1000))
                 .ok_or_else(|| err("debounce_secs too large"))?;
-            let mut events: Vec<i64> = input["events_ms"]
-                .as_array()
-                .filter(|a| a.len() <= 100_000)
-                .ok_or_else(|| err("events_ms array required"))?
+            let events_arr = field(input, "events_ms")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "events_ms must be an array, got {}",
+                    shape(&input["events_ms"])
+                ))
+            })?;
+            if events_arr.len() > 100_000 {
+                return Err(err("events_ms exceeds 100000 entries"));
+            }
+            let mut events: Vec<i64> = events_arr
                 .iter()
-                .map(|v| v.as_i64().ok_or_else(|| err("events_ms must be integers")))
+                .enumerate()
+                .map(|(i, v)| {
+                    v.as_i64()
+                        .filter(|n| n.unsigned_abs() <= 9_007_199_254_740_992)
+                        .ok_or_else(|| {
+                            err(format!(
+                                "events_ms[{i}] must be an integer within 2^53, got {}",
+                                shape(v)
+                            ))
+                        })
+                })
                 .collect::<Result<_, OrganelleError>>()?;
             events.sort();
             let mut fires: Vec<i64> = Vec::new();
@@ -259,20 +329,39 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )?;
             let code = match input.get("code") {
                 None => 0,
-                Some(v) => v.as_i64().ok_or_else(|| err("code must be an integer"))?,
+                Some(v) => v
+                    .as_i64()
+                    .filter(|n| n.unsigned_abs() <= 9_007_199_254_740_992)
+                    .ok_or_else(|| {
+                        err(format!(
+                            "code must be an integer within 2^53, got {}",
+                            shape(v)
+                        ))
+                    })?,
             };
             let fire_on_exit: Vec<i64> = match input.get("fire_on_exit") {
                 None => Vec::new(),
-                Some(v) => v
-                    .as_array()
-                    .filter(|a| a.len() <= 100_000)
-                    .ok_or_else(|| err("fire_on_exit must be an array"))?
-                    .iter()
-                    .map(|x| {
-                        x.as_i64()
-                            .ok_or_else(|| err("fire_on_exit must be integers"))
-                    })
-                    .collect::<Result<_, OrganelleError>>()?,
+                Some(v) => {
+                    let a = v.as_array().ok_or_else(|| {
+                        err(format!("fire_on_exit must be an array, got {}", shape(v)))
+                    })?;
+                    if a.len() > 100_000 {
+                        return Err(err("fire_on_exit exceeds 100000 entries"));
+                    }
+                    a.iter()
+                        .enumerate()
+                        .map(|(i, x)| {
+                            x.as_i64()
+                                .filter(|n| n.unsigned_abs() <= 9_007_199_254_740_992)
+                                .ok_or_else(|| {
+                                    err(format!(
+                                        "fire_on_exit[{i}] must be an integer within 2^53, got {}",
+                                        shape(x)
+                                    ))
+                                })
+                        })
+                        .collect::<Result<_, OrganelleError>>()?
+                }
             };
             if fire_on_exit
                 .iter()
@@ -323,7 +412,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "ignore_filter" => {
             check_fields(input, &["paths", "ignore_dirs"])?;
-            let ignore = str_list(&input["ignore_dirs"])?;
+            let ignore = str_list_named(field(input, "ignore_dirs")?, "ignore_dirs")?;
             if ignore.len() > 100_000
                 || ignore
                     .iter()
@@ -333,10 +422,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .collect::<std::collections::HashSet<_>>()
                     .len()
                     != ignore.len()
+                // Wave145: an entry with '/' can never match a path
+                // component and silently ignored nothing.
+                || ignore.iter().any(|d| d.contains('/'))
             {
-                return Err(err("ignore_dirs entries must be non-blank unpadded unique"));
+                return Err(err(
+                    "ignore_dirs entries must be non-blank unpadded unique without slash",
+                ));
             }
-            let paths = str_list(&input["paths"])?;
+            let paths = str_list_named(field(input, "paths")?, "paths")?;
             if paths.len() > 100_000
                 || paths
                     .iter()
@@ -370,11 +464,11 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "eventd-kernels".to_string(), codon: "ek".to_string(),
         version: "1.0.0".to_string(), description: "Reference eventd watch kernels: debounce, ledger tail, interval change (eventd/src/main.rs port)".to_string(),
-        contracts: vec![Contract { op: "debounce_sim".to_string(), description: "Quiet-period debounce + cooldown simulation".to_string(), input_schema: serde_json::json!({"type":"object","required":["events_ms"],"additionalProperties":false,"properties":{"events_ms":{"type":"array","maxItems":100000,"items":{"type":"integer"}},"debounce_secs":{"type":"integer","minimum":0,"default":10}}}), mutation_class: None, required_capability: None },
-Contract { op: "ledger_chunk".to_string(), description: "Byte-offset ledger tail chunk processing".to_string(), input_schema: serde_json::json!({"type":"object","required":["data"],"additionalProperties":false,"properties":{"data":{"type":"string","maxLength":1000000},"offset":{"type":"integer","minimum":0,"default":0},"pattern":{"type":"string","maxLength":4096,"default":""},"path":{"type":"string","maxLength":4096,"default":""}}}), mutation_class: None, required_capability: None },
-Contract { op: "interval_decision".to_string(), description: "Interval fire decision incl. change hash".to_string(), input_schema: serde_json::json!({"type":"object","required":["output"],"additionalProperties":false,"properties":{"code":{"type":"integer","default":0},"fire_on_exit":{"type":"array","maxItems":100000,"items":{"type":"integer"}},"on_change_only":{"type":"boolean","default":false},"output":{"type":"string","maxLength":1000000},"prev_hash":{"type":"string","maxLength":4096},"emit_kind":{"type":"string","minLength":1,"maxLength":4096,"default":"watch.fired"}}}), mutation_class: None, required_capability: None },
-Contract { op: "ignore_filter".to_string(), description: "Ignore-dir path filter".to_string(), input_schema: serde_json::json!({"type":"object","required":["paths","ignore_dirs"],"additionalProperties":false,"properties":{"paths":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"ignore_dirs":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}}}), mutation_class: None, required_capability: None },
-Contract { op: "effective".to_string(), description: "Debounce/interval floors".to_string(), input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"debounce_secs":{"type":"integer","minimum":0,"default":10},"every_secs":{"type":"integer","minimum":0,"default":0}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "debounce_sim".to_string(), description: "Quiet-period debounce + cooldown simulation; handler-enforced: debounce floored at 2, integers within 2^53".to_string(), input_schema: serde_json::json!({"type":"object","required":["events_ms"],"additionalProperties":false,"properties":{"events_ms":{"type":"array","maxItems":100000,"items":{"type":"integer"}},"debounce_secs":{"type":"integer","minimum":0,"default":10}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "ledger_chunk".to_string(), description: "Byte-offset ledger tail chunk processing; handler-enforced: canonical pattern/path identity, integers within 2^53".to_string(), input_schema: serde_json::json!({"type":"object","required":["data"],"additionalProperties":false,"properties":{"data":{"type":"string","maxLength":1000000},"offset":{"type":"integer","minimum":0,"default":0},"pattern":{"type":"string","maxLength":4096,"default":""},"path":{"type":"string","maxLength":4096,"default":""}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "interval_decision".to_string(), description: "Interval fire decision incl. change hash; handler-enforced: unique fire_on_exit, canonical emit_kind identity, integers within 2^53".to_string(), input_schema: serde_json::json!({"type":"object","required":["output"],"additionalProperties":false,"properties":{"code":{"type":"integer","default":0},"fire_on_exit":{"type":"array","maxItems":100000,"items":{"type":"integer"}},"on_change_only":{"type":"boolean","default":false},"output":{"type":"string","maxLength":1000000},"prev_hash":{"type":"string","maxLength":4096},"emit_kind":{"type":"string","minLength":1,"maxLength":4096,"default":"watch.fired"}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "ignore_filter".to_string(), description: "Ignore-dir path filter; handler-enforced: canonical unique ignore_dirs, ignore_dirs entries contain no slash, canonical paths".to_string(), input_schema: serde_json::json!({"type":"object","required":["paths","ignore_dirs"],"additionalProperties":false,"properties":{"paths":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"ignore_dirs":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "effective".to_string(), description: "Debounce/interval floors; handler-enforced: debounce floored at 2, every_secs floored at 30, integers within 2^53".to_string(), input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"debounce_secs":{"type":"integer","minimum":0,"default":10},"every_secs":{"type":"integer","minimum":0,"default":0}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

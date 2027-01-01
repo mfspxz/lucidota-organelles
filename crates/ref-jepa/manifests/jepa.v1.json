@@ -8,7 +8,7 @@
   "codon": "je",
   "contracts": [
     {
-      "description": "Normalized linear encoder",
+      "description": "Normalized linear encoder; handler-enforced: W_enc rows match x length, b_enc length matches W_enc rows, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -47,10 +47,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "encoder"
     },
     {
-      "description": "Normalized predictor on [s_y; z]",
+      "description": "Normalized predictor on [s_y; z]; handler-enforced: W_pred rows match s_y+z length, b_pred length matches W_pred rows, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -96,10 +97,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "predictor"
     },
     {
-      "description": "JEPA energy ||s_x - p_hat||^2",
+      "description": "JEPA energy ||s_x - p_hat||^2; handler-enforced: encoder and predictor output lengths match, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -176,10 +178,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "energy"
     },
     {
-      "description": "Mean batch energy",
+      "description": "Mean batch energy; handler-enforced: X/Y/Z equal length non-empty, integers within 2^53, 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -272,10 +275,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "loss_batch"
     },
     {
-      "description": "Mean rep variance + collapsed flag",
+      "description": "Mean rep variance + collapsed flag; handler-enforced: non-empty X_samples, integers within 2^53, 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -319,10 +323,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "collapse_check"
     },
     {
-      "description": "VICReg variance+covariance regularizer",
+      "description": "VICReg variance+covariance regularizer; handler-enforced: Z1/Z2 share shape batch >= 2, integers within 2^53, 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -371,16 +376,18 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "vicreg"
     },
     {
-      "description": "numpy RNG init (rejected)",
+      "description": "numpy RNG init (rejected); handler-enforced: always rejected",
       "input_schema": {
         "additionalProperties": false,
         "properties": {},
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "init"
     }
   ],

@@ -8,7 +8,7 @@
   "codon": "py",
   "contracts": [
     {
-      "description": "128-slot procedural scaffold (coord_128 as string)",
+      "description": "128-slot procedural scaffold (coord_128 as string); handler-enforced: canonical unique villagers, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -41,10 +41,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "scaffold"
     },
     {
-      "description": "Rank seeds by relevance bps descending",
+      "description": "Rank seeds by relevance bps descending; handler-enforced: canonical unique seeds, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -69,10 +70,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "curator"
     },
     {
-      "description": "Concept expansion seed strings",
+      "description": "Concept expansion seed strings; handler-enforced: canonical seed identity, 10000000 expansion output cap, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -93,10 +95,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "expansion"
     },
     {
-      "description": "Relevance confidence bps of seed",
+      "description": "Relevance confidence bps of seed; handler-enforced: canonical seed identity",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -111,10 +114,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "relevance"
     },
     {
-      "description": "129x5000 matrix summary (uuid/counts/head cells)",
+      "description": "129x5000 matrix summary (uuid/counts/head cells); handler-enforced: canonical source identity, canonical villager identity",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -138,6 +142,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "matrix_summary"
     }
   ],

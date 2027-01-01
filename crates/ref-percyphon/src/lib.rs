@@ -13,13 +13,61 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave145: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave145: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -56,9 +104,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact(&input[key])
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key} must be a finite number (integers within 2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -86,8 +138,10 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
         .collect()
 }
 #[allow(dead_code)]
-fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("string array required"))?;
+fn str_list_named(v: &Value, name: &str) -> Result<Vec<String>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     if a.len() > 100_000 {
         return Err(err("string array exceeds 100000 entries"));
     }
@@ -101,22 +155,30 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         return Err(err("string array exceeds 1000000 total chars"));
     }
     a.iter()
-        .map(|x| {
+        .enumerate()
+        .map(|(i, x)| {
             x.as_str()
                 .filter(|s| s.chars().count() <= 1_000_000)
                 .map(String::from)
-                .ok_or_else(|| err("string array required (each <= 1000000 chars)"))
+                .ok_or_else(|| {
+                    err(format!(
+                        "{name}[{i}] must be a string <=1000000 chars, got {}",
+                        shape(x)
+                    ))
+                })
         })
         .collect()
+}
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    str_list_named(v, "value")
 }
 fn clean(s: &str, what: &str) -> Result<(), OrganelleError> {
     if s.trim().is_empty() || s.trim() != s {
         return Err(err(format!("{what} must be non-blank and unpadded")));
     }
     // Wave112: bidi/invisible lookalikes accepted as distinct identities.
-    if s.chars().count() > 4096
-        || s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
-    {
+    if s.chars().count() > 4096 || s.chars().any(|c| c.is_control() || is_invisible(c)) {
         return Err(err(format!("{what} exceeds 4096 chars or has controls")));
     }
     Ok(())
@@ -127,15 +189,20 @@ fn opt_count(input: &Value, key: &str, default: i64) -> Result<i64, OrganelleErr
         Some(v) => v
             .as_i64()
             .filter(|n| (0..=100_000).contains(n))
-            .ok_or_else(|| err(format!("{key} must be an integer in 0..=100000"))),
+            .ok_or_else(|| {
+                err(format!(
+                    "{key} must be an integer in 0..=100000, got {}",
+                    shape(v)
+                ))
+            }),
     }
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
@@ -247,7 +314,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "expansion" => check_fields(input, &["seed", "n"])?,
         "relevance" => check_fields(input, &["seed"])?,
         "matrix_summary" => check_fields(input, &["villagers", "source"])?,
-        _ => return Err(OrganelleError::not_found("unknown op".to_string())),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(op)
+            )))
+        }
     }
     match op {
         "scaffold" => {
@@ -255,9 +327,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let wrath = num_or(input, "psyche_wrath_velocity", 0.0)?;
             let shield = num_or(input, "psyche_forensic_shield_ratio", 0.0)?;
             let fluid = opt_count(input, "fluid_slots", 100)?;
-            let villagers = str_list(&input["villagers"])?;
+            let villagers = str_list_named(field(input, "villagers")?, "villagers")?;
             for v in &villagers {
                 clean(v, "villager")?;
+            }
+            // Wave145: duplicate villager identities inflated source_count.
+            if villagers
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != villagers.len()
+            {
+                return Err(err("villagers must be unique"));
             }
             let seed = {
                 let joined_len: usize = villagers.iter().take(5000).map(|v| v.len() + 1).sum();
@@ -324,9 +405,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "curator" => {
             let top_k = opt_count(input, "top_k", 5000)? as usize;
-            let seeds = str_list(&input["seeds"])?;
+            let seeds = str_list_named(field(input, "seeds")?, "seeds")?;
             for s in &seeds {
                 clean(s, "seed")?;
+            }
+            // Wave145: duplicate seed identities ranked twice.
+            if seeds.iter().collect::<std::collections::HashSet<_>>().len() != seeds.len() {
+                return Err(err("seeds must be unique"));
             }
             // Relevance precomputed once per seed (was per comparison).
             let mut ranked: Vec<(usize, String, i64)> = seeds
@@ -371,10 +456,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // Optional source first: mistyped source masked by villagers.
             let source = match input.get("source") {
                 None => "Runtime",
-                Some(v) => v.as_str().ok_or_else(|| err("source must be a string"))?,
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| err(format!("source must be a string, got {}", shape(v))))?,
             };
             clean(source, "source")?;
-            let villagers = str_list(&input["villagers"])?;
+            let villagers = str_list_named(field(input, "villagers")?, "villagers")?;
             let mut terms: Vec<String> = villagers
                 .iter()
                 .map(|v| v.trim().to_string())
@@ -387,7 +474,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // control identities entered the seed (padding trim pinned).
             if terms
                 .iter()
-                .any(|t| t.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')))
+                .any(|t| t.chars().any(|c| c.is_control() || is_invisible(c)))
             {
                 return Err(err("villager identity has controls or lookalikes"));
             }
@@ -443,7 +530,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "authority": "procedural_scaffold_candidate_not_truth",
                 "boundary_rows": boundary}))
         }
-        _ => Err(OrganelleError::not_found("unknown op".to_string())),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -458,37 +548,37 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "scaffold".to_string(),
-                description: "128-slot procedural scaffold (coord_128 as string)".to_string(),
+                description: "128-slot procedural scaffold (coord_128 as string); handler-enforced: canonical unique villagers, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["villagers"],"properties":{"villagers":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"psyche_wrath_velocity":{"type":"number","default":0},"psyche_forensic_shield_ratio":{"type":"number","default":0},"fluid_slots":{"type":"integer","minimum":0,"maximum":100000,"default":100}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "curator".to_string(),
-                description: "Rank seeds by relevance bps descending".to_string(),
+                description: "Rank seeds by relevance bps descending; handler-enforced: canonical unique seeds, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seeds"],"properties":{"seeds":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"top_k":{"type":"integer","minimum":0,"maximum":100000,"default":5000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "expansion".to_string(),
-                description: "Concept expansion seed strings".to_string(),
+                description: "Concept expansion seed strings; handler-enforced: canonical seed identity, 10000000 expansion output cap, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seed"],"properties":{"seed":{"type":"string","minLength":1,"maxLength":4096},"n":{"type":"integer","minimum":0,"maximum":100000,"default":8}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "relevance".to_string(),
-                description: "Relevance confidence bps of seed".to_string(),
+                description: "Relevance confidence bps of seed; handler-enforced: canonical seed identity".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seed"],"properties":{"seed":{"type":"string","minLength":1,"maxLength":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "matrix_summary".to_string(),
-                description: "129x5000 matrix summary (uuid/counts/head cells)".to_string(),
+                description: "129x5000 matrix summary (uuid/counts/head cells); handler-enforced: canonical source identity, canonical villager identity".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["villagers"],"properties":{"villagers":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":1000000}},"source":{"type":"string","minLength":1,"maxLength":4096,"default":"Runtime"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

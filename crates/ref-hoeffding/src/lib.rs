@@ -10,13 +10,61 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave145: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave145: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -68,18 +116,28 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         })
         .collect()
 }
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+fn f64_list_named(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     if a.len() > 100_000 {
-        return Err(err("number array exceeds 100000 entries"));
+        return Err(err(format!("{name} exceeds 100000 entries")));
     }
     a.iter()
-        .map(|x| {
-            exact(x)
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+        .enumerate()
+        .map(|(i, x)| {
+            exact(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}] must be a finite number (integers within 2^53), got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    f64_list_named(v, "value")
 }
 
 pub fn hoeffding_bound(r: f64, delta: f64, n: usize) -> Result<f64, OrganelleError> {
@@ -183,8 +241,12 @@ fn impurity_from_counts(c: &std::collections::HashMap<i64, usize>, total: usize)
     if total == 0 {
         return 0.0;
     }
-    1.0 - c
-        .values()
+    // Wave145: HashMap iteration order made the float sum order
+    // nondeterministic; canonical ascending-count order.
+    let mut counts: Vec<usize> = c.values().copied().collect();
+    counts.sort_unstable();
+    1.0 - counts
+        .iter()
         .map(|&v| {
             let p = v as f64 / total as f64;
             p * p
@@ -229,22 +291,53 @@ pub fn should_split_hybrid(
     let second = if sorted.len() > 1 { sorted[1] } else { 0.0 };
     should_split(best, second, 0.5, delta, n, tie_threshold)
 }
+fn num_field(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key} must be a finite number (integers within 2^53), got {}",
+            shape(v)
+        ))
+    })
+}
 fn parse_n(input: &Value) -> Result<usize, OrganelleError> {
     // Wave112: n beyond 2^53 silently rounded through f64.
-    input["n"]
-        .as_u64()
+    let v = field(input, "n")?;
+    v.as_u64()
         .filter(|n| *n <= 9_007_199_254_740_992)
         .map(|n| n as usize)
-        .ok_or_else(|| err("n must be an integer <= 9007199254740992"))
+        .ok_or_else(|| {
+            err(format!(
+                "n must be an integer within 2^53, got {}",
+                shape(v)
+            ))
+        })
 }
-fn labels(v: &Value) -> Result<Vec<i64>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("label array required"))?;
+fn labels_named(v: &Value, name: &str) -> Result<Vec<i64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     if a.len() > 100_000 {
-        return Err(err("label array exceeds 100000 entries"));
+        return Err(err(format!("{name} exceeds 100000 entries")));
     }
     a.iter()
-        .map(|x| x.as_i64().ok_or_else(|| err("label ints required")))
+        .enumerate()
+        .map(|(i, x)| {
+            // Wave145: labels beyond 2^53 silently rounded for consumers.
+            x.as_i64()
+                .filter(|n| n.unsigned_abs() <= 9_007_199_254_740_992)
+                .ok_or_else(|| {
+                    err(format!(
+                        "{name}[{i}] must be an integer within 2^53, got {}",
+                        shape(x)
+                    ))
+                })
+        })
         .collect()
+}
+#[allow(dead_code)]
+fn labels(v: &Value) -> Result<Vec<i64>, OrganelleError> {
+    labels_named(v, "labels")
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     // Per-op fields: delta/tie only where used (were parsed globally).
@@ -266,14 +359,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "gini_gain" => check_fields(input, &["parent", "left", "right"])?,
         "hybrid" => check_fields(input, &["gains", "n", "delta", "tie_threshold"])?,
         "streaming" => check_fields(input, &["examples", "delta", "tie_threshold"])?,
-        _ => return Err(OrganelleError::not_found("unknown op".to_string())),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(op)
+            )))
+        }
     }
     let opt_num = |key: &str, default: f64| -> Result<f64, OrganelleError> {
         match input.get(key) {
             None => Ok(default),
-            Some(v) => exact(v)
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err(format!("{key} must be a finite number"))),
+            Some(v) => exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{key} must be a finite number (integers within 2^53), got {}",
+                    shape(v)
+                ))
+            }),
         }
     };
     let delta = opt_num("delta", 1e-7)?;
@@ -290,32 +391,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     }
     match op {
         "bound" => {
-            let r = exact(&input["r"])
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("r required"))?;
+            let r = num_field(input, "r")?;
             let n = parse_n(input)?;
             Ok(
                 serde_json::json!({"epsilon": hoeffding_bound(r, delta, n)?, "r": nz(r), "delta": delta, "n": n}),
             )
         }
         "should_split" => {
-            let best = exact(&input["best_gain"])
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("best_gain required"))?;
+            let best = num_field(input, "best_gain")?;
             let second = opt_num("second_best_gain", 0.0)?;
             let r = opt_num("r", 0.5)?;
             let n = parse_n(input)?;
             Ok(serde_json::to_value(should_split(best, second, r, delta, n, tie)?).unwrap())
         }
         "gini_coefficient" => Ok(serde_json::json!({
-            "gini_coefficient": gini_coefficient(&f64_list(&input["values"])?)?})),
+            "gini_coefficient": gini_coefficient(&f64_list_named(field(input, "values")?, "values")?)?})),
         "gini_impurity" => Ok(serde_json::json!({
-            "gini_impurity": nz(gini_impurity(&labels(&input["labels"])?))})),
+            "gini_impurity": nz(gini_impurity(&labels_named(field(input, "labels")?, "labels")?))})),
         "gini_gain" => {
             let (parent, left, right) = (
-                labels(&input["parent"])?,
-                labels(&input["left"])?,
-                labels(&input["right"])?,
+                labels_named(field(input, "parent")?, "parent")?,
+                labels_named(field(input, "left")?, "left")?,
+                labels_named(field(input, "right")?, "right")?,
             );
             let mut combined = counts(&left);
             for (k, v) in counts(&right) {
@@ -327,15 +424,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"gini_gain": nz(gini_gain(&parent, &left, &right))}))
         }
         "hybrid" => {
-            let gains = f64_list(&input["gains"])?;
+            let gains = f64_list_named(field(input, "gains")?, "gains")?;
             let n = parse_n(input)?;
             Ok(serde_json::to_value(should_split_hybrid(&gains, delta, n, tie)?).unwrap())
         }
         "streaming" => {
             // StreamingNode port: examples folded in order, then evaluate_splits.
-            let examples = input["examples"]
-                .as_array()
-                .ok_or_else(|| err("examples required"))?;
+            let examples = field(input, "examples")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "examples must be an array, got {}",
+                    shape(&input["examples"])
+                ))
+            })?;
             if examples.len() > 100_000 {
                 return Err(err("examples exceeds 100000 entries"));
             }
@@ -344,16 +444,30 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut feature_stats: FeatureStats = std::collections::HashMap::new();
             let mut feature_keys: Option<std::collections::BTreeSet<String>> = None;
             let mut total_feature_entries = 0usize;
-            for ex in examples {
+            for (ei, ex) in examples.iter().enumerate() {
                 check_fields(ex, &["label", "features"])?;
-                let label = ex["label"].as_i64().ok_or_else(|| err("label required"))?;
+                let label_v = ex
+                    .get("label")
+                    .ok_or_else(|| err(format!("examples[{ei}].label: missing required field")))?;
+                let label = label_v
+                    .as_i64()
+                    .filter(|n| n.unsigned_abs() <= 9_007_199_254_740_992)
+                    .ok_or_else(|| {
+                        err(format!(
+                            "examples[{ei}].label must be an integer within 2^53, got {}",
+                            shape(label_v)
+                        ))
+                    })?;
                 *class_counts.entry(label).or_insert(0) += 1;
                 let empty = serde_json::Map::new();
                 let feats = match ex.get("features") {
                     None => &empty,
-                    Some(v) => v
-                        .as_object()
-                        .ok_or_else(|| err("features must be an object"))?,
+                    Some(v) => v.as_object().ok_or_else(|| {
+                        err(format!(
+                            "examples[{ei}].features must be an object, got {}",
+                            shape(v)
+                        ))
+                    })?,
                 };
                 total_feature_entries += feats.len();
                 if total_feature_entries > 100_000 {
@@ -373,14 +487,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                     // Wave112: lookalike feature identities accepted.
                     if fid.chars().count() > 4096
-                        || fid.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+                        || fid.chars().any(|c| c.is_control() || is_invisible(c))
                     {
                         return Err(err("feature ids exceed 4096 chars or have controls"));
                     }
-                    let bit = val
-                        .as_i64()
-                        .filter(|b| *b == 0 || *b == 1)
-                        .ok_or_else(|| err("feature values must be 0 or 1"))?;
+                    let bit = val.as_i64().filter(|b| *b == 0 || *b == 1).ok_or_else(|| {
+                        err(format!(
+                            "features.{} must be 0 or 1, got {}",
+                            echo(fid),
+                            shape(val)
+                        ))
+                    })?;
                     let entry = feature_stats.entry(fid.clone()).or_default();
                     if bit == 0 {
                         *entry.0.entry(label).or_insert(0) += 1;
@@ -391,8 +508,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let n = examples.len();
             if n < 2 {
-                return Ok(serde_json::json!({"should_split": false, "epsilon": 0.0,
-                    "gain_gap": 0.0, "reason": "insufficient_examples", "n_examples": n}));
+                // Wave145: epsilon reported 0 although the bound is
+                // positive (same defect wave112 fixed for empty hybrid).
+                let epsilon = if n == 1 {
+                    hoeffding_bound(0.5, delta, 1)?
+                } else {
+                    0.0
+                };
+                return Ok(
+                    serde_json::json!({"should_split": false, "epsilon": epsilon,
+                    "gain_gap": 0.0, "reason": "insufficient_examples", "n_examples": n}),
+                );
             }
             // Gains from counts directly (was: parent/left/right label
             // vectors re-expanded per feature).
@@ -420,7 +546,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect::<Vec<_>>());
             Ok(v)
         }
-        _ => Err(OrganelleError::not_found("unknown op".to_string())),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -435,53 +564,53 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "bound".to_string(),
-                description: "Hoeffding epsilon for range r, delta, n".to_string(),
+                description: "Hoeffding epsilon for range r, delta, n; handler-enforced: r > 0 exclusive, delta in (0,1) exclusive, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["r","n"],"properties":{"r":{"type":"number","minimum":0},"n":{"type":"integer","minimum":1,"maximum":9007199254740992u64},"delta":{"type":"number","minimum":0,"maximum":1,"default":1e-07}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "should_split".to_string(),
-                description: "Split decision from best/second gain; r/delta/tie optional"
+                description: "Split decision from best/second gain; r/delta/tie optional; handler-enforced: r > 0 exclusive, delta in (0,1) exclusive, integers within 2^53"
                     .to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["best_gain","n"],"properties":{"best_gain":{"type":"number"},"second_best_gain":{"type":"number","default":0},"r":{"type":"number","minimum":0,"default":0.5},"n":{"type":"integer","minimum":1,"maximum":9007199254740992u64},"delta":{"type":"number","minimum":0,"maximum":1,"default":1e-07},"tie_threshold":{"type":"number","minimum":0,"default":0.05}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "gini_coefficient".to_string(),
-                description: "Gini inequality coefficient of non-negative values".to_string(),
+                description: "Gini inequality coefficient of non-negative values; handler-enforced: non-negative values, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "gini_impurity".to_string(),
-                description: "Gini impurity of label distribution".to_string(),
+                description: "Gini impurity of label distribution; handler-enforced: labels within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["labels"],"properties":{"labels":{"type":"array","maxItems":100000,"items":{"type":"integer"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "gini_gain".to_string(),
-                description: "Gini impurity reduction of a split".to_string(),
+                description: "Gini impurity reduction of a split; handler-enforced: left and right partition parent, labels within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","left","right"],"properties":{"parent":{"type":"array","maxItems":100000,"items":{"type":"integer"}},"left":{"type":"array","maxItems":100000,"items":{"type":"integer"}},"right":{"type":"array","maxItems":100000,"items":{"type":"integer"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "hybrid".to_string(),
-                description: "Hoeffding-Gini hybrid split over candidate gains (r=0.5)".to_string(),
+                description: "Hoeffding-Gini hybrid split over candidate gains (r=0.5); handler-enforced: delta in (0,1) exclusive, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["gains","n"],"properties":{"gains":{"type":"array","maxItems":100000,"items":{"type":"number"}},"n":{"type":"integer","minimum":1,"maximum":9007199254740992u64},"delta":{"type":"number","minimum":0,"maximum":1,"default":1e-07},"tie_threshold":{"type":"number","minimum":0,"default":0.05}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "streaming".to_string(),
-                description: "StreamingNode: fold examples, evaluate binary-feature splits"
+                description: "StreamingNode: fold examples, evaluate binary-feature splits; handler-enforced: delta in (0,1) exclusive, canonical feature identity, same feature set, labels within 2^53"
                     .to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["examples"],"properties":{"examples":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["label"],"properties":{"label":{"type":"integer"},"features":{"type":"object","additionalProperties":{"type":"integer","enum":[0,1]}}}}},"delta":{"type":"number","minimum":0,"maximum":1,"default":1e-07},"tie_threshold":{"type":"number","minimum":0,"default":0.05}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

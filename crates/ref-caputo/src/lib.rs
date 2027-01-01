@@ -13,13 +13,61 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave145: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave145: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -48,24 +96,38 @@ fn exact(v: &Value) -> Option<f64> {
     v.as_f64()
 }
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let arr = v.as_array().ok_or_else(|| err("number array required"))?;
+fn f64_list_named(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     if arr.len() > 100_000 {
-        return Err(err("number array exceeds 100000 elements"));
+        return Err(err(format!("{name} exceeds 100000 elements")));
     }
     arr.iter()
-        .map(|x| {
-            exact(x)
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers (integers <=2^53) required"))
+        .enumerate()
+        .map(|(i, x)| {
+            exact(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}] must be a finite number (integers within 2^53), got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    f64_list_named(v, "value")
+}
+#[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact(&input[key])
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key} must be a finite number (integers within 2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -85,28 +147,32 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 }
 
 #[allow(dead_code)]
-fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
+fn matrix_named(v: &Value, name: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
     let rows = v
         .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     if rows.len() > 100_000 {
-        return Err(err("matrix exceeds 100000 rows"));
+        return Err(err(format!("{name} exceeds 100000 rows")));
     }
     let mut total = 0usize;
-    for r in rows {
+    for (i, r) in rows.iter().enumerate() {
         total += r
             .as_array()
-            .ok_or_else(|| err("matrix (array of number arrays) required"))?
+            .ok_or_else(|| err(format!("{name}[{i}] must be an array, got {}", shape(r))))?
             .len();
         if total > 100_000 {
-            return Err(err("matrix exceeds 100000 elements"));
+            return Err(err(format!("{name} exceeds 100000 elements")));
         }
     }
     let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(f64_list(r)?);
+    for (i, r) in rows.iter().enumerate() {
+        out.push(f64_list_named(r, &format!("{name}[{i}]"))?);
     }
     Ok(out)
+}
+#[allow(dead_code)]
+fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    matrix_named(v, "matrix")
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -122,10 +188,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
@@ -206,8 +272,21 @@ fn scaled_product_sum(pairs: &[(f64, f64)]) -> f64 {
         return 0.0;
     }
     let top = terms.iter().map(|t| t.1).max().unwrap();
-    let sum: f64 = terms.iter().map(|&(m, e)| compose(m, e - top)).sum();
-    compose(sum, top)
+    // Wave145: plain sum lost cancelling terms (1 + 1e16 - 1e16 = 0);
+    // Neumaier compensation preserves them.
+    let mut sum = 0.0f64;
+    let mut comp = 0.0f64;
+    for &(m, e) in &terms {
+        let x = compose(m, e - top);
+        let next = sum + x;
+        if sum.abs() >= x.abs() {
+            comp += (sum - next) + x;
+        } else {
+            comp += (x - next) + sum;
+        }
+        sum = next;
+    }
+    compose(sum + comp, top)
 }
 /// ln Gamma(z) for z > 0 (Wave108: Gamma(alpha) itself overflows for
 /// alpha >~ 171 although decay/ssm results stay finite).
@@ -308,8 +387,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "derivative" => {
             check_fields(input, &["f", "t", "alpha"])?;
             let alpha = num(input, "alpha")?;
-            let f = f64_list(&input["f"])?;
-            let t = f64_list(&input["t"])?;
+            let f = f64_list_named(field(input, "f")?, "f")?;
+            let t = f64_list_named(field(input, "t")?, "t")?;
             if f.len() as u128 * f.len() as u128 > 10_000_000 {
                 return Err(err("derivative work cap exceeded"));
             }
@@ -361,8 +440,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     if !top.is_finite() {
                         f64::INFINITY
                     } else {
-                        let s: f64 = terms.iter().map(|&(sgn, l)| sgn * (l - top).exp()).sum();
-                        s * top.exp()
+                        // Wave145: Neumaier compensation for cancelling terms.
+                        let mut s = 0.0f64;
+                        let mut comp = 0.0f64;
+                        for &(sgn, l) in &terms {
+                            let x = sgn * (l - top).exp();
+                            let next = s + x;
+                            if s.abs() >= x.abs() {
+                                comp += (s - next) + x;
+                            } else {
+                                comp += (x - next) + s;
+                            }
+                            s = next;
+                        }
+                        (s + comp) * top.exp()
                     }
                 };
                 result[k] = prefactor * acc;
@@ -376,7 +467,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["t", "alpha", "scale"])?;
             let scale = num_or(input, "scale", 1.0)?;
             let alpha = num(input, "alpha")?;
-            let t = f64_list(&input["t"])?;
+            let t = f64_list_named(field(input, "t")?, "t")?;
             if t.is_empty() || alpha <= 0.0 {
                 return Err(err("decay requires non-empty t and alpha > 0"));
             }
@@ -393,11 +484,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["h_history", "x", "alpha", "A", "B", "C", "dt"])?;
             let dt = num_or(input, "dt", 0.1)?;
             let alpha = num(input, "alpha")?;
-            let hist = matrix(&input["h_history"])?;
-            let x = f64_list(&input["x"])?;
-            let a = matrix(&input["A"])?;
-            let b = matrix(&input["B"])?;
-            let c = matrix(&input["C"])?;
+            let hist = matrix_named(field(input, "h_history")?, "h_history")?;
+            let x = f64_list_named(field(input, "x")?, "x")?;
+            let a = matrix_named(field(input, "A")?, "A")?;
+            let b = matrix_named(field(input, "B")?, "B")?;
+            let c = matrix_named(field(input, "C")?, "C")?;
             if alpha <= 0.0 || dt <= 0.0 {
                 return Err(err("ssm_step requires alpha > 0 and dt > 0"));
             }
@@ -455,7 +546,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 serde_json::json!({"h_new": h_new.iter().map(|v| nz(*v)).collect::<Vec<_>>(), "y_new": y_new.iter().map(|v| nz(*v)).collect::<Vec<_>>()}),
             )
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -470,30 +564,30 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "gamma".to_string(),
-                description: "Lanczos Gamma(z)".to_string(),
+                description: "Lanczos Gamma(z); handler-enforced: gamma pole at non-positive integers, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["z"],"properties":{"z":{"type":"number"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "derivative".to_string(),
-                description: "Caputo derivative at each t".to_string(),
+                description: "Caputo derivative at each t; handler-enforced: alpha in (0,1) exclusive, equal-length non-empty f/t, strictly increasing t, integers within 2^53, 10000000 work cap".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["f","t","alpha"],"properties":{"f":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"t":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"alpha":{"type":"number","minimum":0,"maximum":1}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "decay".to_string(),
-                description: "Power-law decay t^(alpha-1)/Gamma(alpha)".to_string(),
+                description: "Power-law decay t^(alpha-1)/Gamma(alpha); handler-enforced: alpha > 0 exclusive, t >= 0 and t > 0 when alpha < 1, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["t","alpha"],"properties":{"t":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0}},"alpha":{"type":"number","minimum":0},"scale":{"type":"number","default":1.0}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "ssm_step".to_string(),
-                description: "Fractional SSM step over history".to_string(),
+                description: "Fractional SSM step over history; handler-enforced: alpha > 0 exclusive, dt > 0 exclusive, A/C/h_history shapes match B dimension, integers within 2^53, 10000000 work cap".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["h_history","x","alpha","A","B","C"],"properties":{"h_history":{"type":"array","items":{"type":"array","items":{"type":"number"}}},"x":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"alpha":{"type":"number","minimum":0},"A":{"type":"array","items":{"type":"array","items":{"type":"number"}}},"B":{"type":"array","minItems":1,"items":{"type":"array","items":{"type":"number"}}},"C":{"type":"array","minItems":1,"items":{"type":"array","items":{"type":"number"}}},"dt":{"type":"number","minimum":0,"default":0.1}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

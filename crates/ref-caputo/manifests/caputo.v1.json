@@ -8,7 +8,7 @@
   "codon": "cp",
   "contracts": [
     {
-      "description": "Lanczos Gamma(z)",
+      "description": "Lanczos Gamma(z); handler-enforced: gamma pole at non-positive integers, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -21,10 +21,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "gamma"
     },
     {
-      "description": "Caputo derivative at each t",
+      "description": "Caputo derivative at each t; handler-enforced: alpha in (0,1) exclusive, equal-length non-empty f/t, strictly increasing t, integers within 2^53, 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -57,10 +58,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "derivative"
     },
     {
-      "description": "Power-law decay t^(alpha-1)/Gamma(alpha)",
+      "description": "Power-law decay t^(alpha-1)/Gamma(alpha); handler-enforced: alpha > 0 exclusive, t >= 0 and t > 0 when alpha < 1, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -88,10 +90,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "decay"
     },
     {
-      "description": "Fractional SSM step over history",
+      "description": "Fractional SSM step over history; handler-enforced: alpha > 0 exclusive, dt > 0 exclusive, A/C/h_history shapes match B dimension, integers within 2^53, 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -161,6 +164,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "ssm_step"
     }
   ],

@@ -8,7 +8,7 @@
   "codon": "mi",
   "contracts": [
     {
-      "description": "Mistletoe PageRank variant",
+      "description": "Mistletoe PageRank variant; handler-enforced: canonical unique nodes, adj keys and neighbours are nodes, unique adj neighbours, 10000000 pagerank work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -55,10 +55,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "pagerank"
     },
     {
-      "description": "Degree centrality",
+      "description": "Degree centrality; handler-enforced: canonical unique nodes, adj keys and neighbours are nodes, unique adj neighbours",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -88,10 +89,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "degree"
     },
     {
-      "description": "Connected components",
+      "description": "Connected components; handler-enforced: canonical unique nodes, adj keys and neighbours are nodes, unique adj neighbours",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -121,10 +123,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "components"
     },
     {
-      "description": "run_mistletoe_scores composition, graph supplied",
+      "description": "run_mistletoe_scores composition, graph supplied; handler-enforced: canonical unique nodes, adj keys and neighbours are nodes, unique adj neighbours, canonical source identity, canonical generated_at identity, edge_count within 2^53, 10000000 pagerank work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -184,16 +187,18 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "scores"
     },
     {
-      "description": "psql loaders (rejected)",
+      "description": "psql loaders (rejected); handler-enforced: always rejected",
       "input_schema": {
         "additionalProperties": false,
         "properties": {},
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "load"
     }
   ],
