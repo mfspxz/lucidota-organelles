@@ -13,17 +13,23 @@
         "additionalProperties": false,
         "properties": {
           "edges": {
+            "description": "[from,to] pairs or {from,to} objects; canonical node ids; duplicate edges deduplicated and counted; 10000000 total node id text",
+            "items": {
+              "description": "[from,to] pair or {from,to} object with canonical node ids"
+            },
             "maxItems": 100000,
             "minItems": 1,
             "type": "array"
           },
           "max_iter": {
             "default": 1000,
+            "description": "work cap max_iter*(edges+nodes) at most 10000000",
             "maximum": 1000000,
             "minimum": 1,
             "type": "integer"
           },
           "nodes": {
+            "description": "canonical node ids, unique",
             "items": {
               "maxLength": 4096,
               "minLength": 1,
@@ -35,6 +41,7 @@
           },
           "tol": {
             "default": 1e-12,
+            "description": "tol in (0,1) exclusive; integers within 2^53",
             "maximum": 1,
             "minimum": 0,
             "type": "number"
@@ -45,6 +52,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "rank"
     },
     {
@@ -53,6 +61,10 @@
         "additionalProperties": false,
         "properties": {
           "edges": {
+            "description": "[from,to] pairs or {from,to} objects; canonical node ids; duplicate edges deduplicated and counted; 10000000 total node id text",
+            "items": {
+              "description": "[from,to] pair or {from,to} object with canonical node ids"
+            },
             "maxItems": 100000,
             "minItems": 1,
             "type": "array"
@@ -62,9 +74,11 @@
               "minimum": 0,
               "type": "number"
             },
+            "description": "hub keys must be graph nodes; finite weights >=0, integers within 2^53",
             "type": "object"
           },
           "nodes": {
+            "description": "canonical node ids, unique",
             "items": {
               "maxLength": 4096,
               "minLength": 1,
@@ -81,6 +95,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "step"
     }
   ],

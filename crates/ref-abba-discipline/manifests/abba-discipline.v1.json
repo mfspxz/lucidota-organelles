@@ -13,14 +13,17 @@
         "additionalProperties": false,
         "properties": {
           "exists": {
+            "description": "boolean or null",
             "type": "boolean"
           },
           "id": {
+            "description": "canonical identity; string or null",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
           },
           "path": {
+            "description": "canonical identity; string or null in audit, required canonical in rows; unique row paths; 10000000 total row path text",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
@@ -30,6 +33,7 @@
             "type": "string"
           },
           "title": {
+            "description": "string or null, non-blank",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
@@ -40,6 +44,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "audit"
     },
     {
@@ -49,6 +54,7 @@
         "properties": {
           "expected_count": {
             "default": 20,
+            "description": "integer or null",
             "maximum": 100000,
             "minimum": 0,
             "type": "integer"
@@ -61,12 +67,14 @@
                   "type": "boolean"
                 },
                 "exists": {
+                  "description": "boolean or null",
                   "type": "boolean"
                 },
                 "has_claim_discipline_section": {
                   "type": "boolean"
                 },
                 "missing_lenses": {
+                  "description": "known lens names, unique; present and missing disjoint",
                   "items": {
                     "maxLength": 4096,
                     "minLength": 1,
@@ -76,11 +84,13 @@
                   "type": "array"
                 },
                 "path": {
+                  "description": "canonical identity; string or null in audit, required canonical in rows; unique row paths; 10000000 total row path text",
                   "maxLength": 4096,
                   "minLength": 1,
                   "type": "string"
                 },
                 "present_lenses": {
+                  "description": "known lens names, unique; present and missing disjoint; array or null",
                   "items": {
                     "maxLength": 4096,
                     "minLength": 1,
@@ -90,11 +100,13 @@
                   "type": "array"
                 },
                 "subject_id": {
+                  "description": "canonical identity; string or null",
                   "maxLength": 4096,
                   "minLength": 1,
                   "type": "string"
                 },
                 "title": {
+                  "description": "string or null, non-blank",
                   "maxLength": 4096,
                   "minLength": 1,
                   "type": "string"
@@ -117,6 +129,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "report"
     }
   ],

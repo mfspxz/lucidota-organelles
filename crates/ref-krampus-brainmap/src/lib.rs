@@ -14,22 +14,66 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Wave141: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave141: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 /// Wave107: canonical identity (non-blank unpadded, <=4096 chars, no
 /// control/invisible/bidi lookalikes).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -148,17 +192,28 @@ fn feature_value(v: &Value, k: &str) -> Result<f64, OrganelleError> {
     v.as_f64()
         .filter(|f| f.is_finite() && *f >= 0.0)
         .map(|f| f + 0.0)
-        .ok_or_else(|| err(format!("feature {k} must be a non-negative finite number")))
+        .ok_or_else(|| {
+            err(format!(
+                "{k}: expected non-negative finite number, got {}",
+                shape(v)
+            ))
+        })
 }
-fn merge_into(dst: &mut serde_json::Map<String, Value>, src: &Value) -> Result<(), OrganelleError> {
+fn merge_into(
+    dst: &mut serde_json::Map<String, Value>,
+    src: &Value,
+    section: &str,
+) -> Result<(), OrganelleError> {
     let obj = src
         .as_object()
-        .ok_or_else(|| err("feature section must be an object"))?;
+        .ok_or_else(|| err(format!("{section}: expected object, got {}", shape(src))))?;
     for (k, v) in obj {
         if !ident(k) {
-            return Err(err("feature key must be non-blank unpadded"));
+            return Err(err(format!(
+                "{section}: feature key must be canonical identity"
+            )));
         }
-        feature_value(v, k)?;
+        feature_value(v, &format!("{section}.{}", echo(k)))?;
         // Preserve the caller's exact number; only -0.0 normalizes.
         let value = if v.as_f64() == Some(0.0) && v.as_f64().unwrap().is_sign_negative() {
             serde_json::json!(0.0)
@@ -177,14 +232,15 @@ fn feature_value_exact(v: &Value, k: &str) -> Result<f64, OrganelleError> {
         .map(|f| f + 0.0)
         .ok_or_else(|| {
             err(format!(
-                "feature {k} must be a non-negative finite exact number"
+                "{k}: expected non-negative finite exact number (integers within 2^53), got {}",
+                shape(v)
             ))
         })
 }
-fn getf(m: &Value, k: &str) -> Result<f64, OrganelleError> {
+fn getf_in(m: &Value, k: &str, ctx: &str) -> Result<f64, OrganelleError> {
     match m.get(k) {
         None => Ok(0.0),
-        Some(v) => feature_value_exact(v, k),
+        Some(v) => feature_value_exact(v, &format!("{ctx}.{k}")),
     }
 }
 const MASTER_MAP: [(&str, &str); 24] = [
@@ -274,7 +330,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for key in ["operator", "psyche", "resilience", "rainmaker", "telemetry"] {
                 if let Some(section) = input.get(key) {
                     present += 1;
-                    merge_into(&mut out, section)?;
+                    merge_into(&mut out, section, key)?;
                     if out.len() > 100_000 {
                         return Err(err("features exceeds 100000"));
                     }
@@ -289,7 +345,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["features", "text"])?;
             let mut blank_text = false;
             if let Some(t) = input.get("text") {
-                let t = t.as_str().ok_or_else(|| err("text must be a string"))?;
+                let t = t
+                    .as_str()
+                    .ok_or_else(|| err(format!("text: expected string, got {}", shape(t))))?;
                 if t.chars().count() > 1_000_000 {
                     return Err(err("text exceeds 1000000 chars"));
                 }
@@ -298,52 +356,57 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if blank_text && input.get("features").is_none() {
                 return Ok(serde_json::json!({"master": {}}));
             }
-            let f = &input["features"];
+            let f = field(input, "features")?;
             let fobj = f
                 .as_object()
-                .ok_or_else(|| err("features object required"))?;
+                .ok_or_else(|| err(format!("features: expected object, got {}", shape(f))))?;
             for (k, v) in fobj {
                 if !MASTER_MAP.iter().any(|(_, src)| src == k) {
-                    return Err(err("unknown feature"));
+                    return Err(err(format!("unknown feature {}", echo(k))));
                 }
-                feature_value_exact(v, k)?;
+                feature_value_exact(v, &format!("features.{}", echo(k)))?;
             }
             if blank_text {
                 return Ok(serde_json::json!({"master": {}}));
             }
             let mut master = serde_json::Map::new();
             for (dst, src) in MASTER_MAP {
-                master.insert(dst.to_string(), serde_json::json!(getf(f, src)?));
+                master.insert(
+                    dst.to_string(),
+                    serde_json::json!(getf_in(f, src, "features")?),
+                );
             }
             Ok(serde_json::json!({"master": Value::Object(master)}))
         }
         "brain_xyz" => {
             check_fields(input, &["master"])?;
-            let m = &input["master"];
-            let mobj = m.as_object().ok_or_else(|| err("master object required"))?;
+            let m = field(input, "master")?;
+            let mobj = m
+                .as_object()
+                .ok_or_else(|| err(format!("master: expected object, got {}", shape(m))))?;
             for (k, v) in mobj {
                 if !MASTER_MAP.iter().any(|(dst, _)| dst == k) {
-                    return Err(err("unknown master feature"));
+                    return Err(err(format!("unknown master feature {}", echo(k))));
                 }
-                feature_value_exact(v, k)?;
+                feature_value_exact(v, &format!("master.{}", echo(k)))?;
             }
-            let x = getf(m, "visceral_ratio")? * 8.0
-                + getf(m, "ledger_density")? * 6.0
-                + getf(m, "directive_ratio")?.min(8.0) / 8.0
-                + getf(m, "recursion_score")? * 4.0;
-            let y = getf(m, "forensic_shield_ratio")? * 6.0
-                + getf(m, "poetic_entropy")? * 4.0
-                + getf(m, "dissociative_index")?.min(8.0) / 8.0
-                + getf(m, "resource_exhaustion_metric")? * 6.0
-                + getf(m, "bureaucratic_weaponization_index")? * 4.0;
-            let z = getf(m, "corporate_grit_tension")? * 6.0
-                + getf(m, "countdown_density")? * 6.0
-                + getf(m, "asset_structuring_weight")? * 4.0
-                + getf(m, "swarm_orchestration_density")? * 4.0
-                + getf(m, "chaotic_good_tax")? * 4.0
-                + getf(m, "agent_symmetry_ratio")? * 0.5
-                + getf(m, "protocol_discipline")? * 0.2
-                + getf(m, "manic_velocity")? * 0.4;
+            let x = getf_in(m, "visceral_ratio", "master")? * 8.0
+                + getf_in(m, "ledger_density", "master")? * 6.0
+                + getf_in(m, "directive_ratio", "master")?.min(8.0) / 8.0
+                + getf_in(m, "recursion_score", "master")? * 4.0;
+            let y = getf_in(m, "forensic_shield_ratio", "master")? * 6.0
+                + getf_in(m, "poetic_entropy", "master")? * 4.0
+                + getf_in(m, "dissociative_index", "master")?.min(8.0) / 8.0
+                + getf_in(m, "resource_exhaustion_metric", "master")? * 6.0
+                + getf_in(m, "bureaucratic_weaponization_index", "master")? * 4.0;
+            let z = getf_in(m, "corporate_grit_tension", "master")? * 6.0
+                + getf_in(m, "countdown_density", "master")? * 6.0
+                + getf_in(m, "asset_structuring_weight", "master")? * 4.0
+                + getf_in(m, "swarm_orchestration_density", "master")? * 4.0
+                + getf_in(m, "chaotic_good_tax", "master")? * 4.0
+                + getf_in(m, "agent_symmetry_ratio", "master")? * 0.5
+                + getf_in(m, "protocol_discipline", "master")? * 0.2
+                + getf_in(m, "manic_velocity", "master")? * 0.4;
             if ![x, y, z].iter().all(|v| v.is_finite()) {
                 return Err(err("brain projection overflowed finite range"));
             }
@@ -369,22 +432,22 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "full_features".to_string(),
                 description: "Merge supplied extractor feature dicts in order".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"operator":{"type":"object","additionalProperties":{"type":"number","minimum":0}},"psyche":{"type":"object","additionalProperties":{"type":"number","minimum":0}},"resilience":{"type":"object","additionalProperties":{"type":"number","minimum":0}},"rainmaker":{"type":"object","additionalProperties":{"type":"number","minimum":0}},"telemetry":{"type":"object","additionalProperties":{"type":"number","minimum":0}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"operator":{"description":"at least one feature section required; canonical feature keys; 10000000 total feature key text","type":"object","additionalProperties":{"type":"number","minimum":0}},"psyche":{"description":"at least one feature section required; canonical feature keys; 10000000 total feature key text","type":"object","additionalProperties":{"type":"number","minimum":0}},"resilience":{"description":"at least one feature section required; canonical feature keys; 10000000 total feature key text","type":"object","additionalProperties":{"type":"number","minimum":0}},"rainmaker":{"description":"at least one feature section required; canonical feature keys; 10000000 total feature key text","type":"object","additionalProperties":{"type":"number","minimum":0}},"telemetry":{"description":"at least one feature section required; canonical feature keys; 10000000 total feature key text","type":"object","additionalProperties":{"type":"number","minimum":0}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "master_vector".to_string(),
                 description: "20+ dim master vector from feature dict".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"features":{"type":"object","additionalProperties":{"type":"number","minimum":0}},"text":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"features":{"description":"features required unless text is blank; known master source features only; integers within 2^53","type":"object","additionalProperties":{"type":"number","minimum":0}},"text":{"type":"string","maxLength":1000000}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "brain_xyz".to_string(),
                 description: "3-axis projection of master vector".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["master"],"additionalProperties":false,"properties":{"master":{"type":"object","additionalProperties":{"type":"number","minimum":0}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":["master"],"additionalProperties":false,"properties":{"master":{"description":"known master features only; integers within 2^53","type":"object","additionalProperties":{"type":"number","minimum":0}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

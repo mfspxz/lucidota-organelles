@@ -13,6 +13,7 @@
         "additionalProperties": false,
         "properties": {
           "pairs": {
+            "description": "canonical pair keys; unique pair keys; 1000000 total pair text",
             "items": {
               "items": {
                 "maxLength": 4096,
@@ -31,6 +32,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "canonical_id"
     },
     {
@@ -39,6 +41,7 @@
         "additionalProperties": false,
         "properties": {
           "month": {
+            "description": "YYYY-MM with month 01-12",
             "maxLength": 7,
             "minLength": 7,
             "type": "string"
@@ -49,6 +52,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "month_to_quarter"
     },
     {
@@ -57,11 +61,13 @@
         "additionalProperties": false,
         "properties": {
           "max": {
+            "description": "YYYY-MM with month 01-12; month_range span at most 12000",
             "maxLength": 7,
             "minLength": 7,
             "type": "string"
           },
           "min": {
+            "description": "YYYY-MM with month 01-12; month_range span at most 12000",
             "maxLength": 7,
             "minLength": 7,
             "type": "string"
@@ -73,6 +79,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "month_range"
     },
     {
@@ -81,7 +88,9 @@
         "additionalProperties": false,
         "properties": {
           "edges": {
+            "description": "canonical subject/object/predicate; 10000000 total identity text",
             "items": {
+              "description": "extra edge fields pass through",
               "properties": {
                 "object": {
                   "maxLength": 4096,
@@ -99,6 +108,7 @@
                   "type": "string"
                 },
                 "timestamp": {
+                  "description": "canonical identity; string or null",
                   "maxLength": 4096,
                   "minLength": 1,
                   "type": "string"
@@ -115,7 +125,9 @@
             "type": "array"
           },
           "nodes": {
+            "description": "canonical node ids, unique; 10000000 total identity text",
             "items": {
+              "description": "extra node fields pass through",
               "properties": {
                 "id": {
                   "maxLength": 4096,
@@ -123,6 +135,7 @@
                   "type": "string"
                 },
                 "type": {
+                  "description": "canonical identity; string or null",
                   "maxLength": 4096,
                   "minLength": 1,
                   "type": "string"
@@ -143,6 +156,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "derive_stats"
     }
   ],

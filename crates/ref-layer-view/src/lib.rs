@@ -12,22 +12,65 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave104: bounded/masked error echo.
+/// Wave141: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave141: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 /// Wave104: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             // Bounded message: never echo an unbounded field name.
@@ -91,10 +134,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key}: expected string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn sha256_hex(b: &[u8]) -> String {
@@ -129,22 +172,40 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut pairs: Vec<(String, String)> = Vec::new();
             let mut payload_chars = 0usize;
             let mut seen = std::collections::HashSet::new();
-            let pair_list = input["pairs"]
+            let pairs_v = field(input, "pairs")?;
+            let pair_list = pairs_v
                 .as_array()
-                .ok_or_else(|| err("pairs array"))?;
+                .ok_or_else(|| err(format!("pairs: expected array, got {}", shape(pairs_v))))?;
             if pair_list.len() > 100_000 {
                 return Err(err("pairs exceeds 100000"));
             }
-            for p in pair_list {
-                let a = p.as_array().ok_or_else(|| err("pair [k,v]"))?;
+            for (pi, p) in pair_list.iter().enumerate() {
+                let a = p.as_array().ok_or_else(|| {
+                    err(format!(
+                        "pairs[{pi}]: expected [k,v] array, got {}",
+                        shape(p)
+                    ))
+                })?;
                 if a.len() != 2 {
-                    return Err(err("pair [k,v]"));
+                    return Err(err(format!("pairs[{pi}]: [k,v] pair required")));
                 }
-                let k = a[0].as_str().ok_or_else(|| err("pair [k,v] strings"))?;
+                let k = a[0].as_str().ok_or_else(|| {
+                    err(format!(
+                        "pairs[{pi}][0]: expected string, got {}",
+                        shape(&a[0])
+                    ))
+                })?;
                 if !ident(k) {
-                    return Err(err("canonical key must be non-blank unpadded"));
+                    return Err(err(format!(
+                        "pairs[{pi}][0] must be canonical pair keys identity"
+                    )));
                 }
-                let v = a[1].as_str().ok_or_else(|| err("pair [k,v] strings"))?;
+                let v = a[1].as_str().ok_or_else(|| {
+                    err(format!(
+                        "pairs[{pi}][1]: expected string, got {}",
+                        shape(&a[1])
+                    ))
+                })?;
                 if v.chars().count() > 4096 {
                     return Err(err("canonical value exceeds 4096 chars"));
                 }
@@ -206,12 +267,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "derive_stats" => {
             check_fields(input, &["nodes", "edges"])?;
-            let nodes = input["nodes"]
+            let nodes_v = field(input, "nodes")?;
+            let nodes = nodes_v
                 .as_array()
-                .ok_or_else(|| err("nodes array"))?;
-            let edges = input["edges"]
+                .ok_or_else(|| err(format!("nodes: expected array, got {}", shape(nodes_v))))?;
+            let edges_v = field(input, "edges")?;
+            let edges = edges_v
                 .as_array()
-                .ok_or_else(|| err("edges array"))?;
+                .ok_or_else(|| err(format!("edges: expected array, got {}", shape(edges_v))))?;
             if nodes.len() > 100_000 || edges.len() > 100_000 {
                 return Err(err("nodes/edges exceeds 100000"));
             }
@@ -225,14 +288,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .ok_or_else(|| err("total identity text exceeds 10000000 budget"))?;
                 Ok(())
             };
-            for n in nodes {
+            for (ni, n) in nodes.iter().enumerate() {
                 if !n.is_object() {
-                    return Err(err("node object required"));
+                    return Err(err(format!(
+                        "nodes[{ni}]: expected object, got {}",
+                        shape(n)
+                    )));
                 }
-                let id = n["id"]
-                    .as_str()
-                    .filter(|s| ident(s))
-                    .ok_or_else(|| err("node id required (string)"))?;
+                // Extra node fields pass through (caller graph data,
+                // pinned wave42); only id/type are interpreted.
+                let id_v = n
+                    .get("id")
+                    .ok_or_else(|| err(format!("nodes[{ni}].id: missing required field")))?;
+                let id = id_v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "nodes[{ni}].id: expected string, got {}",
+                        shape(id_v)
+                    ))
+                })?;
+                if !ident(id) {
+                    return Err(err(format!(
+                        "nodes[{ni}].id must be canonical node ids identity"
+                    )));
+                }
                 spend(id.len())?;
                 if !ids.insert(id.to_string()) {
                     return Err(err("duplicate node id"));
@@ -241,41 +319,85 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     None | Some(Value::Null) => {}
                     Some(Value::String(t)) => {
                         if !ident(t) {
-                            return Err(err("node type must be non-blank unpadded"));
+                            return Err(err(format!(
+                                "nodes[{ni}].type must be canonical identity"
+                            )));
                         }
                         if t == "document" || t == "message" {
                             entity += 1;
                         }
                     }
-                    Some(_) => return Err(err("node type must be a string")),
+                    Some(v) => {
+                        return Err(err(format!(
+                            "nodes[{ni}].type: expected string or null, got {}",
+                            shape(v)
+                        )))
+                    }
                 }
             }
             let mut ts = 0usize;
             let mut dang_s = 0usize;
             let mut dang_o = 0usize;
             let mut preds = std::collections::BTreeMap::new();
-            for e in edges {
+            for (ei, e) in edges.iter().enumerate() {
                 if !e.is_object() {
-                    return Err(err("edge object required"));
+                    return Err(err(format!(
+                        "edges[{ei}]: expected object, got {}",
+                        shape(e)
+                    )));
                 }
-                let subject = e["subject"]
-                    .as_str()
-                    .filter(|s| ident(s))
-                    .ok_or_else(|| err("edge subject required (string)"))?;
-                let object = e["object"]
-                    .as_str()
-                    .filter(|s| ident(s))
-                    .ok_or_else(|| err("edge object required (string)"))?;
-                let predicate = e["predicate"]
-                    .as_str()
-                    .filter(|s| ident(s))
-                    .ok_or_else(|| err("edge predicate required (string)"))?;
+                // Extra edge fields pass through (pinned wave42).
+                let subj_v = e
+                    .get("subject")
+                    .ok_or_else(|| err(format!("edges[{ei}].subject: missing required field")))?;
+                let subject = subj_v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "edges[{ei}].subject: expected string, got {}",
+                        shape(subj_v)
+                    ))
+                })?;
+                if !ident(subject) {
+                    return Err(err(format!(
+                        "edges[{ei}].subject must be canonical identity"
+                    )));
+                }
+                let obj_v = e
+                    .get("object")
+                    .ok_or_else(|| err(format!("edges[{ei}].object: missing required field")))?;
+                let object = obj_v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "edges[{ei}].object: expected string, got {}",
+                        shape(obj_v)
+                    ))
+                })?;
+                if !ident(object) {
+                    return Err(err(format!(
+                        "edges[{ei}].object must be canonical identity"
+                    )));
+                }
+                let pred_v = e
+                    .get("predicate")
+                    .ok_or_else(|| err(format!("edges[{ei}].predicate: missing required field")))?;
+                let predicate = pred_v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "edges[{ei}].predicate: expected string, got {}",
+                        shape(pred_v)
+                    ))
+                })?;
+                if !ident(predicate) {
+                    return Err(err(format!(
+                        "edges[{ei}].predicate must be canonical identity"
+                    )));
+                }
                 spend(subject.len() + object.len() + predicate.len())?;
                 match e.get("timestamp") {
                     None | Some(Value::Null) => {}
                     Some(Value::String(t)) if ident(t) => ts += 1,
-                    Some(_) => {
-                        return Err(err("edge timestamp must be a non-blank unpadded string"))
+                    Some(v) => {
+                        return Err(err(format!(
+                            "edges[{ei}].timestamp: expected canonical string or null, got {}",
+                            shape(v)
+                        )))
                     }
                 }
                 if !ids.contains(subject) {
@@ -311,29 +433,29 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "canonical_id".to_string(),
                 description: "Canonical sorted-key JSON sha256 id".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["pairs"],"additionalProperties":false,"properties":{"pairs":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","maxLength":4096}}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":["pairs"],"additionalProperties":false,"properties":{"pairs":{"description":"canonical pair keys; unique pair keys; 1000000 total pair text","type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","maxLength":4096}}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "month_to_quarter".to_string(),
                 description: "YYYY-MM to YYYY-Qn".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["month"],"additionalProperties":false,"properties":{"month":{"type":"string","minLength":7,"maxLength":7}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":["month"],"additionalProperties":false,"properties":{"month":{"description":"YYYY-MM with month 01-12","type":"string","minLength":7,"maxLength":7}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "month_range".to_string(),
                 description: "Inclusive month range".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["min","max"],"additionalProperties":false,"properties":{"min":{"type":"string","minLength":7,"maxLength":7},"max":{"type":"string","minLength":7,"maxLength":7}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":["min","max"],"additionalProperties":false,"properties":{"min":{"description":"YYYY-MM with month 01-12; month_range span at most 12000","type":"string","minLength":7,"maxLength":7},"max":{"description":"YYYY-MM with month 01-12; month_range span at most 12000","type":"string","minLength":7,"maxLength":7}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "derive_stats".to_string(),
                 description: "Layer view counts from caller-supplied nodes/edges".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["nodes","edges"],"additionalProperties":false,"properties":{"nodes":{"type":"array","maxItems":100000,"items":{"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"type":{"type":"string","minLength":1,"maxLength":4096}},"required":["id"]}},"edges":{"type":"array","maxItems":100000,"items":{"type":"object","properties":{"subject":{"type":"string","minLength":1,"maxLength":4096},"object":{"type":"string","minLength":1,"maxLength":4096},"predicate":{"type":"string","minLength":1,"maxLength":4096},"timestamp":{"type":"string","minLength":1,"maxLength":4096}},"required":["subject","object","predicate"]}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":["nodes","edges"],"additionalProperties":false,"properties":{"nodes":{"description":"canonical node ids, unique; 10000000 total identity text","type":"array","maxItems":100000,"items":{"description":"extra node fields pass through","type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"type":{"description":"canonical identity; string or null","type":"string","minLength":1,"maxLength":4096}},"required":["id"]}},"edges":{"description":"canonical subject/object/predicate; 10000000 total identity text","type":"array","maxItems":100000,"items":{"description":"extra edge fields pass through","type":"object","properties":{"subject":{"type":"string","minLength":1,"maxLength":4096},"object":{"type":"string","minLength":1,"maxLength":4096},"predicate":{"type":"string","minLength":1,"maxLength":4096},"timestamp":{"description":"canonical identity; string or null","type":"string","minLength":1,"maxLength":4096}},"required":["subject","object","predicate"]}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

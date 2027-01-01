@@ -22,6 +22,7 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "prompt"
   },
   {
@@ -30,6 +31,7 @@
     "additionalProperties": false,
     "properties": {
      "content": {
+      "description": "duplicate keys in content rejected; unknown result fields rejected",
       "maxLength": 1000000,
       "type": "string"
      }
@@ -39,6 +41,7 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "parse_response"
   },
   {
@@ -47,9 +50,13 @@
     "additionalProperties": false,
     "properties": {
      "result": {
+      "additionalProperties": false,
+      "description": "unknown result fields rejected; is_survivor must equal score>=6; gen and safe file stem name required for survivors",
       "properties": {
        "bright_spot": {
-        "maxLength": 4096
+        "description": "string or null",
+        "maxLength": 4096,
+        "type": "string"
        },
        "correctness": {
         "maximum": 10,
@@ -69,6 +76,7 @@
         "type": "boolean"
        },
        "name": {
+        "description": "safe file stem",
         "maxLength": 4096,
         "type": "string"
        },
@@ -88,7 +96,9 @@
         "type": "integer"
        },
        "verdict": {
-        "maxLength": 4096
+        "description": "string or null",
+        "maxLength": 4096,
+        "type": "string"
        }
       },
       "type": "object"
@@ -99,6 +109,7 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "decision"
   },
   {
@@ -107,23 +118,63 @@
     "additionalProperties": false,
     "properties": {
      "generated_at": {
+      "description": "canonical generated_at",
       "maxLength": 4096,
       "minLength": 1,
       "type": "string"
      },
      "results": {
+      "description": "10000000 total results payload; unknown result fields rejected",
       "items": {
+       "additionalProperties": false,
        "properties": {
         "bright_spot": {
-         "maxLength": 4096
+         "description": "string or null",
+         "maxLength": 4096,
+         "type": "string"
+        },
+        "correctness": {
+         "maximum": 10,
+         "minimum": 1,
+         "type": "integer"
+        },
+        "fusion": {
+         "maximum": 10,
+         "minimum": 1,
+         "type": "integer"
+        },
+        "gen": {
+         "minimum": 0,
+         "type": "integer"
+        },
+        "is_survivor": {
+         "description": "is_survivor must equal score>=6",
+         "type": "boolean"
+        },
+        "name": {
+         "description": "safe file stem",
+         "maxLength": 4096,
+         "type": "string"
+        },
+        "novelty": {
+         "maximum": 10,
+         "minimum": 1,
+         "type": "integer"
         },
         "score": {
          "maximum": 10,
          "minimum": 1,
          "type": "integer"
         },
+        "utility": {
+         "maximum": 10,
+         "minimum": 1,
+         "type": "integer"
+        },
         "verdict": {
-         "maxLength": 4096
+         "description": "string or null",
+         "maxLength": 4096,
+         "type": "string"
         }
        },
        "type": "object"
@@ -137,6 +188,7 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "leaderboard"
   }
  ],

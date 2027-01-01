@@ -18,13 +18,60 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
+/// Wave141: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave141: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -32,12 +79,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
 fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
     // Wave109: control-only check let bidi/invisible lookalikes rank as
     // distinct nodes.
-    if s.chars().count() > 4096
-        || s.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-        })
-    {
+    if s.chars().count() > 4096 || s.chars().any(|c| c.is_control() || is_invisible(c)) {
         return Err(err(format!(
             "{what} exceeds 4096 chars or contains control characters"
         )));
@@ -70,9 +112,10 @@ pub struct Graph {
     pub dupes: usize,
 }
 pub fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
-    let raw = input["edges"]
+    let raw_v = field(input, "edges")?;
+    let raw = raw_v
         .as_array()
-        .ok_or_else(|| err("edges: array required"))?;
+        .ok_or_else(|| err(format!("edges: expected array, got {}", shape(raw_v))))?;
     if raw.is_empty() {
         return Err(err("edges: non-empty required"));
     }
@@ -114,19 +157,23 @@ pub fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     }
     let mut declared: Option<BTreeSet<String>> = None;
     if let Some(ns) = input.get("nodes") {
-        let arr = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
+        let arr = ns
+            .as_array()
+            .ok_or_else(|| err(format!("nodes: expected array, got {}", shape(ns))))?;
         if arr.len() > 100_000 {
             return Err(err("nodes: exceeds 100000 entries"));
         }
         let mut set = BTreeSet::new();
-        for n in arr {
-            let n = n.as_str().ok_or_else(|| err("nodes[]: string required"))?;
+        for (ni, n) in arr.iter().enumerate() {
+            let n = n
+                .as_str()
+                .ok_or_else(|| err(format!("nodes[{ni}]: expected string, got {}", shape(n))))?;
             if n.trim().is_empty() || padded(n) {
-                return Err(err("nodes[]: non-blank unpadded id required"));
+                return Err(err(format!("nodes[{ni}]: non-blank unpadded id required")));
             }
-            cap_str(n, "nodes[]")?;
+            cap_str(n, &format!("nodes[{ni}]"))?;
             if !set.insert(n.to_string()) {
-                return Err(err("nodes[]: duplicate node id"));
+                return Err(err(format!("nodes[{ni}]: duplicate node id")));
             }
         }
         if set.is_empty() {
@@ -136,32 +183,52 @@ pub fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     }
     let mut node_set: BTreeSet<String> = declared.clone().unwrap_or_default();
     let mut pairs: Vec<(String, String)> = Vec::new();
-    for e in raw {
+    for (ei, e) in raw.iter().enumerate() {
         let (f, t) = if let Some(a) = e.as_array() {
             if a.len() != 2 {
-                return Err(err("edges[]: [from,to] pair required"));
+                return Err(err(format!("edges[{ei}]: [from,to] pair required")));
             }
-            (a[0].as_str(), a[1].as_str())
+            (Some(&a[0]), Some(&a[1]))
         } else if e.is_object() {
-            check_fields(e, &["from", "to"])?;
-            (e["from"].as_str(), e["to"].as_str())
+            check_fields(e, &["from", "to"])
+                .map_err(|er| err(format!("edges[{ei}]: {}", er.message)))?;
+            (e.get("from"), e.get("to"))
         } else {
-            return Err(err("edges[]: [from,to] pair or {from,to} object required"));
+            return Err(err(format!(
+                "edges[{ei}]: expected [from,to] pair or {{from,to}} object, got {}",
+                shape(e)
+            )));
         };
-        let f = f
-            .ok_or_else(|| err("edges[]: from string required"))?
+        let f_v = f.ok_or_else(|| err(format!("edges[{ei}].from: missing required field")))?;
+        let t_v = t.ok_or_else(|| err(format!("edges[{ei}].to: missing required field")))?;
+        let f = f_v
+            .as_str()
+            .ok_or_else(|| {
+                err(format!(
+                    "edges[{ei}].from: expected string, got {}",
+                    shape(f_v)
+                ))
+            })?
             .to_string();
-        let t = t
-            .ok_or_else(|| err("edges[]: to string required"))?
+        let t = t_v
+            .as_str()
+            .ok_or_else(|| {
+                err(format!(
+                    "edges[{ei}].to: expected string, got {}",
+                    shape(t_v)
+                ))
+            })?
             .to_string();
         if f.trim().is_empty() || t.trim().is_empty() || padded(&f) || padded(&t) {
-            return Err(err("edges[]: non-blank unpadded node id required"));
+            return Err(err(format!(
+                "edges[{ei}]: non-blank unpadded node id required"
+            )));
         }
-        cap_str(&f, "edges[]")?;
-        cap_str(&t, "edges[]")?;
+        cap_str(&f, &format!("edges[{ei}]"))?;
+        cap_str(&t, &format!("edges[{ei}]"))?;
         if let Some(d) = &declared {
             if !d.contains(&f) || !d.contains(&t) {
-                return Err(err("edges[]: endpoint not in nodes"));
+                return Err(err(format!("edges[{ei}]: endpoint not in nodes")));
             }
         }
         node_set.insert(f.clone());
@@ -263,16 +330,24 @@ pub fn rank(input: &Value) -> Result<Value, OrganelleError> {
     // optionals validated before the graph
     let tol = match input.get("tol") {
         None => 1e-12,
-        Some(v) => exact(v).ok_or_else(|| err("tol: number required"))?,
+        Some(v) => exact(v).ok_or_else(|| {
+            err(format!(
+                "tol: expected number (integers within 2^53), got {}",
+                shape(v)
+            ))
+        })?,
     };
     if !(tol > 0.0 && tol < 1.0) {
         return Err(err("tol: (0,1) required"));
     }
     let max_iter = match input.get("max_iter") {
         None => 1000,
-        Some(v) => v
-            .as_u64()
-            .ok_or_else(|| err("max_iter: non-negative integer required"))?,
+        Some(v) => v.as_u64().ok_or_else(|| {
+            err(format!(
+                "max_iter: expected non-negative integer, got {}",
+                shape(v)
+            ))
+        })?,
     };
     if max_iter == 0 || max_iter > 1_000_000 {
         return Err(err("max_iter: 1..=1000000 required"));
@@ -324,16 +399,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "step" => {
             check_fields(input, &["edges", "nodes", "hub"])?;
             // hub shape/weights validated before the graph
-            let hub_map = input["hub"]
-                .as_object()
-                .ok_or_else(|| err("hub: object node->weight required"))?;
+            let hub_v = field(input, "hub")?;
+            let hub_map = hub_v.as_object().ok_or_else(|| {
+                err(format!(
+                    "hub: expected object node->weight, got {}",
+                    shape(hub_v)
+                ))
+            })?;
             if hub_map.len() > 100_000 {
                 return Err(err("hub: exceeds 100000 entries"));
             }
-            for v in hub_map.values() {
-                let w = exact(v).ok_or_else(|| err("hub[]: numeric (integers <=2^53) required"))?;
+            for (k, v) in hub_map {
+                let w = exact(v).ok_or_else(|| {
+                    err(format!(
+                        "hub.{}: expected numeric (integers within 2^53), got {}",
+                        echo(k),
+                        shape(v)
+                    ))
+                })?;
                 if !w.is_finite() || w < 0.0 {
-                    return Err(err("hub[]: finite >=0 required"));
+                    return Err(err(format!("hub.{}: finite >=0 required", echo(k))));
                 }
             }
             let g = parse_graph(input)?;
@@ -347,7 +432,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for (k, v) in hub_map {
                 let i = *idx
                     .get(k.as_str())
-                    .ok_or_else(|| err("hub: unknown node"))?;
+                    .ok_or_else(|| err(format!("hub: unknown node {}", echo(k))))?;
                 hub[i] = exact(v).unwrap();
             }
             let (a, h) = step(&g, &hub)?;
@@ -361,7 +446,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             Ok(serde_json::json!({"authority": to_map(&a), "hub": to_map(&h)}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
@@ -375,15 +463,15 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "rank".to_string(),
                 description: "Converged hub/authority scores for a directed graph".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000},"nodes":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"tol":{"type":"number","minimum":0,"maximum":1,"default":1e-12},"max_iter":{"type":"integer","minimum":1,"maximum":1000000,"default":1000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"description":"[from,to] pairs or {from,to} objects; canonical node ids; duplicate edges deduplicated and counted; 10000000 total node id text","type":"array","minItems":1,"maxItems":100000,"items":{"description":"[from,to] pair or {from,to} object with canonical node ids"}},"nodes":{"description":"canonical node ids, unique","type":"array","minItems":1,"maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"tol":{"description":"tol in (0,1) exclusive; integers within 2^53","type":"number","minimum":0,"maximum":1,"default":1e-12},"max_iter":{"description":"work cap max_iter*(edges+nodes) at most 10000000","type":"integer","minimum":1,"maximum":1000000,"default":1000}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "step".to_string(),
                 description: "One HITS sweep from given hub weights".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges","hub"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000},"nodes":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"hub":{"type":"object","additionalProperties":{"type":"number","minimum":0}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges","hub"],"properties":{"edges":{"description":"[from,to] pairs or {from,to} objects; canonical node ids; duplicate edges deduplicated and counted; 10000000 total node id text","type":"array","minItems":1,"maxItems":100000,"items":{"description":"[from,to] pair or {from,to} object with canonical node ids"}},"nodes":{"description":"canonical node ids, unique","type":"array","minItems":1,"maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"hub":{"description":"hub keys must be graph nodes; finite weights >=0, integers within 2^53","type":"object","additionalProperties":{"type":"number","minimum":0}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

@@ -12,16 +12,59 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave104: bounded/masked error echo.
+/// Wave141: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave141: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 /// Wave104: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -73,10 +116,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key}: expected string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn sha256_hex(b: &[u8]) -> String {
@@ -116,14 +159,17 @@ fn opt_string(input: &Value, key: &str) -> Result<Value, OrganelleError> {
             Ok(Value::String(s.clone()))
         }
         Some(Value::String(_)) => Err(err(format!("{key} must be non-blank"))),
-        Some(_) => Err(err(format!("{key} must be a string"))),
+        Some(v) => Err(err(format!(
+            "{key}: expected string or null, got {}",
+            shape(v)
+        ))),
     }
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -143,6 +189,28 @@ fn cap_chars(s: &str, what: &str) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
+fn lens_list(r: &Value, key: &str, ri: usize) -> Result<Vec<String>, OrganelleError> {
+    let v = r
+        .get(key)
+        .ok_or_else(|| err(format!("rows[{ri}].{key}: missing required field")))?;
+    let a = v.as_array().ok_or_else(|| {
+        err(format!(
+            "rows[{ri}].{key}: expected array, got {}",
+            shape(v)
+        ))
+    })?;
+    a.iter()
+        .enumerate()
+        .map(|(li, x)| {
+            x.as_str().map(String::from).ok_or_else(|| {
+                err(format!(
+                    "rows[{ri}].{key}[{li}]: expected string, got {}",
+                    shape(x)
+                ))
+            })
+        })
+        .collect()
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "audit" => {
@@ -153,7 +221,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let exists = match input.get("exists") {
                 None | Some(Value::Null) => true,
                 Some(Value::Bool(b)) => *b,
-                Some(_) => return Err(err("exists must be a boolean")),
+                Some(v) => {
+                    return Err(err(format!(
+                        "exists: expected boolean or null, got {}",
+                        shape(v)
+                    )))
+                }
             };
             let text = text_of(input, "text")?;
             cap_chars(&text, "text")?;
@@ -190,20 +263,30 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["rows", "expected_count"])?;
             let expected = match input.get("expected_count") {
                 None | Some(Value::Null) => 20usize,
-                Some(v) => v
-                    .as_u64()
-                    .filter(|n| *n <= 100_000)
-                    .ok_or_else(|| err("expected_count must be an integer in 0..=100000"))?
-                    as usize,
+                Some(v) => v.as_u64().filter(|n| *n <= 100_000).ok_or_else(|| {
+                    err(format!(
+                        "expected_count: expected integer or null in 0..=100000, got {}",
+                        shape(v)
+                    ))
+                })? as usize,
             };
-            let rows = input["rows"].as_array().ok_or_else(|| err("rows array"))?;
+            let rows_v = field(input, "rows")?;
+            let rows = rows_v
+                .as_array()
+                .ok_or_else(|| err(format!("rows: expected array, got {}", shape(rows_v))))?;
             cap_len(rows.len(), "rows")?;
             let known: Vec<&str> = LENSES.iter().map(|(n, _)| *n).collect();
             let mut seen_paths = std::collections::HashSet::new();
             let mut errors = Vec::new();
             // Wave104: total row-path text budget (borrowed).
             let mut budget = 10_000_000usize;
-            for r in rows {
+            for (ri, r) in rows.iter().enumerate() {
+                if !r.is_object() {
+                    return Err(err(format!(
+                        "rows[{ri}]: expected object, got {}",
+                        shape(r)
+                    )));
+                }
                 check_fields(
                     r,
                     &[
@@ -216,13 +299,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         "exists",
                         "present_lenses",
                     ],
-                )?;
+                )
+                .map_err(|e| err(format!("rows[{ri}]: {}", e.message)))?;
                 // Wave104: paths were silently trimmed, aliasing
                 // padded forms; canonical identity required.
-                let path = r["path"]
-                    .as_str()
-                    .filter(|s| canonical(s))
-                    .ok_or_else(|| err("row path required (canonical string)"))?;
+                let path_v = r
+                    .get("path")
+                    .ok_or_else(|| err(format!("rows[{ri}].path: missing required field")))?;
+                let path = path_v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "rows[{ri}].path: expected string, got {}",
+                        shape(path_v)
+                    ))
+                })?;
+                if !canonical(path) {
+                    return Err(err(format!("rows[{ri}].path must be canonical identity")));
+                }
                 budget = budget
                     .checked_sub(path.len())
                     .ok_or_else(|| err("total row path text exceeds 10000000 budget"))?;
@@ -231,18 +323,43 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 opt_string(r, "title")?;
                 match r.get("exists") {
                     None | Some(Value::Null) | Some(Value::Bool(_)) => {}
-                    Some(_) => return Err(err("exists must be a boolean")),
+                    Some(v) => {
+                        return Err(err(format!(
+                            "rows[{ri}].exists: expected boolean or null, got {}",
+                            shape(v)
+                        )))
+                    }
                 }
                 if !seen_paths.insert(path.to_string()) {
                     return Err(err("duplicate row path"));
                 }
-                let has_section = r["has_claim_discipline_section"]
-                    .as_bool()
-                    .ok_or_else(|| err("has_claim_discipline_section required (boolean)"))?;
-                let declares = r["declares_abba3_5_local"]
-                    .as_bool()
-                    .ok_or_else(|| err("declares_abba3_5_local required (boolean)"))?;
-                let missing = str_list(&r["missing_lenses"])?;
+                let has_section = match r.get("has_claim_discipline_section") {
+                    None => {
+                        return Err(err(format!(
+                            "rows[{ri}].has_claim_discipline_section: missing required field"
+                        )))
+                    }
+                    Some(v) => v.as_bool().ok_or_else(|| {
+                        err(format!(
+                            "rows[{ri}].has_claim_discipline_section: expected boolean, got {}",
+                            shape(v)
+                        ))
+                    })?,
+                };
+                let declares = match r.get("declares_abba3_5_local") {
+                    None => {
+                        return Err(err(format!(
+                            "rows[{ri}].declares_abba3_5_local: missing required field"
+                        )))
+                    }
+                    Some(v) => v.as_bool().ok_or_else(|| {
+                        err(format!(
+                            "rows[{ri}].declares_abba3_5_local: expected boolean, got {}",
+                            shape(v)
+                        ))
+                    })?,
+                };
+                let missing = lens_list(r, "missing_lenses", ri)?;
                 let mut seen_lenses = std::collections::HashSet::new();
                 for lens in &missing {
                     if !known.contains(&lens.as_str()) {
@@ -254,7 +371,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 if let Some(present) = r.get("present_lenses") {
                     if !present.is_null() {
-                        let present = str_list(present)?;
+                        let present = lens_list(r, "present_lenses", ri)?;
                         let mut seen_present = std::collections::HashSet::new();
                         for lens in &present {
                             if !known.contains(&lens.as_str()) {
@@ -313,15 +430,15 @@ pub fn manifest() -> OrganelleManifest {
                 op: "audit".to_string(),
                 description: "Audit one RFC text for five lenses + section + local label"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000},"id":{"type":"string","minLength":1,"maxLength":4096},"title":{"type":"string","minLength":1,"maxLength":4096},"path":{"type":"string","minLength":1,"maxLength":4096},"exists":{"type":"boolean"}},"required":["text"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000},"id":{"description":"canonical identity; string or null","type":"string","minLength":1,"maxLength":4096},"title":{"description":"string or null, non-blank","type":"string","minLength":1,"maxLength":4096},"path":{"description":"canonical identity; string or null in audit, required canonical in rows; unique row paths; 10000000 total row path text","type":"string","minLength":1,"maxLength":4096},"exists":{"description":"boolean or null","type":"boolean"}},"required":["text"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "report".to_string(),
                 description: "Build discipline report from caller-supplied rows".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"has_claim_discipline_section":{"type":"boolean"},"declares_abba3_5_local":{"type":"boolean"},"missing_lenses":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"present_lenses":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"subject_id":{"type":"string","minLength":1,"maxLength":4096},"title":{"type":"string","minLength":1,"maxLength":4096},"exists":{"type":"boolean"}},"required":["path","has_claim_discipline_section","declares_abba3_5_local","missing_lenses"]}},"expected_count":{"type":"integer","minimum":0,"maximum":100000,"default":20}},"required":["rows"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"properties":{"path":{"description":"canonical identity; string or null in audit, required canonical in rows; unique row paths; 10000000 total row path text","type":"string","minLength":1,"maxLength":4096},"has_claim_discipline_section":{"type":"boolean"},"declares_abba3_5_local":{"type":"boolean"},"missing_lenses":{"description":"known lens names, unique; present and missing disjoint","type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"present_lenses":{"description":"known lens names, unique; present and missing disjoint; array or null","type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"subject_id":{"description":"canonical identity; string or null","type":"string","minLength":1,"maxLength":4096},"title":{"description":"string or null, non-blank","type":"string","minLength":1,"maxLength":4096},"exists":{"description":"boolean or null","type":"boolean"}},"required":["path","has_claim_discipline_section","declares_abba3_5_local","missing_lenses"]}},"expected_count":{"description":"integer or null","type":"integer","minimum":0,"maximum":100000,"default":20}},"required":["rows"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

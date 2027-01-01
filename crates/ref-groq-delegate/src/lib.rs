@@ -62,10 +62,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key}: expected string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -175,22 +175,66 @@ fn check_depth(v: &Value) -> Result<(), OrganelleError> {
     Ok(())
 }
 
+/// Wave141: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave141: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 /// Wave107: canonical identity (non-blank unpadded, <=4096 chars, no
 /// control/invisible/bidi lookalikes).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -210,6 +254,75 @@ fn cap_chars(s: &str, what: &str) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
+/// Wave141: duplicate object keys in caller-supplied JSON text were
+/// silently last-wins; reject them at any depth.
+struct StrictValue(Value);
+impl<'de> serde::Deserialize<'de> for StrictValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = StrictValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value without duplicate object keys")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<StrictValue, E> {
+                Ok(StrictValue(Value::Bool(v)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::json!(v)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::json!(v)))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<StrictValue, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| StrictValue(Value::Number(n)))
+                    .ok_or_else(|| E::custom("non-finite number"))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<StrictValue, E> {
+                Ok(StrictValue(Value::String(v.to_string())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<StrictValue, E> {
+                Ok(StrictValue(Value::String(v)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<StrictValue, E> {
+                Ok(StrictValue(Value::Null))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<StrictValue, A::Error> {
+                let mut out = Vec::new();
+                while let Some(StrictValue(v)) = seq.next_element()? {
+                    out.push(v);
+                }
+                Ok(StrictValue(Value::Array(out)))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<StrictValue, A::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some((k, StrictValue(v))) = map.next_entry::<String, StrictValue>()? {
+                    if out.insert(k.clone(), v).is_some() {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON object key {}",
+                            echo(&k)
+                        )));
+                    }
+                }
+                Ok(StrictValue(Value::Object(out)))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+fn parse_strict(s: &str) -> Result<Value, serde_json::Error> {
+    serde_json::from_str::<StrictValue>(s).map(|StrictValue(v)| v)
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "prompt" => {
@@ -220,19 +333,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let files: Vec<String> = match input.get("files") {
                 None => Vec::new(),
                 Some(v) => {
-                    let a = v
-                        .as_array()
-                        .ok_or_else(|| err("files must be a string array"))?;
+                    let a = v.as_array().ok_or_else(|| {
+                        err(format!("files: expected string array, got {}", shape(v)))
+                    })?;
                     cap_len(a.len(), "files")?;
                     let mut seen = std::collections::HashSet::new();
                     let mut out = Vec::new();
-                    for f in a {
-                        let f = f
-                            .as_str()
-                            .filter(|f| canonical(f) && !f.contains(','))
-                            .ok_or_else(|| err("files must be non-blank and unpadded"))?;
+                    for (fi, f) in a.iter().enumerate() {
+                        let f = f.as_str().ok_or_else(|| {
+                            err(format!("files[{fi}]: expected string, got {}", shape(f)))
+                        })?;
+                        if !canonical(f) || f.contains(',') {
+                            return Err(err(format!(
+                                "files[{fi}] must be canonical comma-free file paths identity"
+                            )));
+                        }
                         if !seen.insert(f.to_string()) {
-                            return Err(err("files must not contain duplicates"));
+                            return Err(err(format!(
+                                "files[{fi}] duplicate; unique files required"
+                            )));
                         }
                         out.push(f.to_string());
                     }
@@ -251,22 +370,36 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if task.trim().is_empty() {
                 return Err(err("task must be non-blank"));
             }
-            let onto = match &input["ontology"] {
+            let onto_v = field(input, "ontology")?;
+            let onto = match onto_v {
                 Value::String(s) => {
                     cap_chars(s, "ontology")?;
-                    let parsed: Value = serde_json::from_str(s)
-                        .map_err(|_| err("ontology string must be JSON object"))?;
+                    let parsed: Value = parse_strict(s).map_err(|e| {
+                        if e.to_string().contains("duplicate") {
+                            err("ontology: duplicate keys in ontology string rejected")
+                        } else {
+                            err("ontology string must be JSON object")
+                        }
+                    })?;
                     if !parsed.is_object() {
-                        return Err(err("ontology string must be JSON object"));
+                        return Err(err(format!(
+                            "ontology: expected JSON object string, got {} in string",
+                            shape(&parsed)
+                        )));
                     }
                     check_depth(&parsed)?;
                     s.clone()
                 }
                 Value::Object(_) => {
-                    check_depth(&input["ontology"])?;
-                    py_json_compact(&input["ontology"])
+                    check_depth(onto_v)?;
+                    py_json_compact(onto_v)
                 }
-                _ => return Err(err("ontology required (object or JSON-object string)")),
+                v => {
+                    return Err(err(format!(
+                        "ontology: expected object or JSON-object string, got {}",
+                        shape(v)
+                    )))
+                }
             };
             cap_chars(&onto, "ontology")?;
             let files_s = if files.is_empty() {
@@ -293,7 +426,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // missing stdout; payload bounded before cloning into output.
             if let Some(sd) = input.get("subreceipt") {
                 if !sd.is_object() {
-                    return Err(err("subreceipt must be object"));
+                    return Err(err(format!(
+                        "subreceipt: expected object, got {}",
+                        shape(sd)
+                    )));
                 }
                 if serde_json::to_string(sd)
                     .map(|s| s.len())
@@ -319,7 +455,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .rev()
                 {
                     if line.starts_with('{') {
-                        if let Ok(v) = serde_json::from_str::<Value>(line) {
+                        if let Ok(v) = parse_strict(line) {
                             data = v;
                             break;
                         }
@@ -365,9 +501,9 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "groq-delegate".to_string(), codon: "dg".to_string(),
         version: "1.0.0".to_string(), description: "Reference Groq goal delegate prompt/receipt kernel (scripts/groq_goal_delegate.py port)".to_string(),
-        contracts: vec![Contract { op: "prompt".to_string(), description: "Bounded worker prompt construction".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"task":{"type":"string","minLength":1,"maxLength":1000000},"kind":{"type":"string","minLength":1,"maxLength":4096},"ontology":{},"files":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["task", "kind", "ontology"]}), mutation_class: None, required_capability: None },
-Contract { op: "sha".to_string(), description: "sha256 hex of text".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000}},"required":["text"]}), mutation_class: None, required_capability: None },
-Contract { op: "parse_result".to_string(), description: "model_runner_result stdout/subreceipt parsing".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"stdout":{"type":"string","maxLength":1000000},"subreceipt":{"type":"object"}},"required":["stdout"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "prompt".to_string(), description: "Bounded worker prompt construction".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"task":{"type":"string","minLength":1,"maxLength":1000000},"kind":{"description":"canonical kind identity","type":"string","minLength":1,"maxLength":4096},"ontology":{"description":"ontology object or JSON-object string; duplicate keys in ontology string rejected; depth at most 128 and nodes at most 100000"},"files":{"description":"canonical comma-free file paths; unique files; 1000000 total file text","type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["task", "kind", "ontology"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "sha".to_string(), description: "sha256 hex of text".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000}},"required":["text"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "parse_result".to_string(), description: "model_runner_result stdout/subreceipt parsing".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"stdout":{"type":"string","maxLength":1000000},"subreceipt":{"description":"subreceipt object payload at most 4096; receipt path canonical identity","type":"object"}},"required":["stdout"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },
