@@ -154,10 +154,16 @@ impl fmt::Display for ContractError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SyntheticCannotBeAuthorized => {
-                write!(f, "synthetic profile cannot hold Authorized")
+                write!(
+                    f,
+                    "synthetic profile cannot hold Authorized/Established/Proven"
+                )
             }
             Self::FieldProbeCannotPromote => {
-                write!(f, "FieldProbe cannot promote to Established/Proven")
+                write!(
+                    f,
+                    "FieldProbe cannot promote to Authorized/Established/Proven"
+                )
             }
             Self::QuarantineActive(r) => write!(f, "fork quarantined: {:?}", r),
             Self::HashMismatch => write!(f, "receipt or fork hash mismatch"),
@@ -249,13 +255,21 @@ pub fn validate_reconciliation(
     // Wave91: bind to the divergence that actually exists, not a
     // possibly mislabelled hash-class reason field. Hard reasons
     // (lease/seal) remain authoritative as labelled.
-    let actual_reason = match frame.reason {
-        QuarantineReason::LeaseConflict | QuarantineReason::UnverifiedSeal => frame.reason,
-        _ if frame.expected_prev != frame.observed_prev => QuarantineReason::PrevHashMismatch,
-        _ if frame.local_head != frame.remote_head => QuarantineReason::DivergentMerkleRoot,
-        _ => frame.reason,
+    // Wave126: when both divergences exist either names a real
+    // divergence; reconciliation must land in a later epoch than
+    // the fork it resolves.
+    let reason_ok = match frame.reason {
+        QuarantineReason::LeaseConflict | QuarantineReason::UnverifiedSeal => {
+            rec.reason == frame.reason
+        }
+        _ => {
+            (rec.reason == QuarantineReason::PrevHashMismatch
+                && frame.expected_prev != frame.observed_prev)
+                || (rec.reason == QuarantineReason::DivergentMerkleRoot
+                    && frame.local_head != frame.remote_head)
+        }
     };
-    if rec.epoch.0 < frame.epoch.0 || rec.reason != actual_reason {
+    if rec.epoch.0 <= frame.epoch.0 || !reason_ok {
         return Err(ContractError::HashMismatch);
     }
     if rec.prev_hash != frame.local_head
@@ -286,17 +300,34 @@ pub fn validate_merge(
     // ExhibitAnchor class at any state is a downgrade.
     // Wave91: Authorized ranked 0, so Authorized -> Claimed/Unknown/
     // Disproven merges escaped the downgrade guard.
+    // Wave126: Claimed/Unknown/Disproven also collapsed to 0, so a
+    // Disproven record merged back to Claimed/Unknown/Proven
+    // (resurrection) and Claimed -> Unknown lost the claim silently.
+    // Disproven is terminal: only Disproven may follow it. Moving
+    // TO Disproven from a live state remains allowed (adjudication).
     fn rank(s: EpistemicState) -> u8 {
         match s {
-            EpistemicState::Proven => 3,
-            EpistemicState::Established => 2,
-            EpistemicState::Authorized => 1,
-            _ => 0,
+            EpistemicState::Proven => 4,
+            EpistemicState::Established => 3,
+            EpistemicState::Authorized => 2,
+            EpistemicState::Claimed => 1,
+            EpistemicState::Unknown => 0,
+            EpistemicState::Disproven => 0,
         }
     }
-    if existing.evidence_class == EvidenceClass::ExhibitAnchor
-        && (incoming.evidence_class == EvidenceClass::FieldProbe
-            || rank(incoming.epistemic_state) < rank(existing.epistemic_state))
+    if existing.epistemic_state == EpistemicState::Disproven
+        && incoming.epistemic_state != EpistemicState::Disproven
+    {
+        return Err(ContractError::DowngradeForbidden);
+    }
+    if (existing.evidence_class == EvidenceClass::ExhibitAnchor
+        && incoming.evidence_class == EvidenceClass::FieldProbe)
+        // Adjudication to Disproven is allowed from Claimed/Unknown;
+        // from Authorized and above it is a downgrade (wave91 pin).
+        || (incoming.epistemic_state == EpistemicState::Disproven
+            && rank(existing.epistemic_state) > rank(EpistemicState::Claimed))
+        || (incoming.epistemic_state != EpistemicState::Disproven
+            && rank(incoming.epistemic_state) < rank(existing.epistemic_state))
     {
         return Err(ContractError::DowngradeForbidden);
     }
@@ -315,6 +346,11 @@ pub fn validate_merge(
     let scratch = incoming.epoch.0 == existing.epoch.0
         && incoming.evidence_class == EvidenceClass::FieldProbe
         && existing.evidence_class == EvidenceClass::FieldProbe;
+    // Wave126: same-epoch non-scratch merge is a silent branch —
+    // two receipts claiming one epoch. Epoch must advance.
+    if incoming.epoch.0 == existing.epoch.0 && !scratch {
+        return Err(ContractError::HashMismatch);
+    }
     if incoming.prev_hash != existing.payload_hash && !scratch {
         return Err(ContractError::HashMismatch);
     }

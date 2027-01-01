@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 
 /// Metadata declared by every pluggable Layer 4 capability (native Rust or WASMI).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapabilityManifest {
     pub id: String,
     pub version: String,
@@ -26,6 +27,7 @@ pub struct CapabilityManifest {
 
 /// Result returned by a capability execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapabilityOutput {
     pub verdict: TernaryVerdict,
     pub output_digest: ContentDigest,

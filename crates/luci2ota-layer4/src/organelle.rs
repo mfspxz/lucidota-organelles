@@ -22,7 +22,7 @@ fn bounded(s: &str) -> String {
         .chars()
         .take(64)
         .map(|c| {
-            if c.is_control() || crate::docforge::is_format_char(c) {
+            if c.is_control() || crate::docforge::is_identity_format_char(c) {
                 '?'
             } else {
                 c
@@ -34,10 +34,17 @@ fn bounded(s: &str) -> String {
     }
     out
 }
+fn req_str<'a>(input: &'a Value, k: &str) -> Result<&'a str, OrganelleError> {
+    // Wave126: missing vs mistyped kept distinct.
+    match input.get(k) {
+        None => Err(err(format!("{k} missing"))),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| err(format!("{k} must be a string"))),
+    }
+}
 fn compile(input: &Value) -> Result<CompiledManual, OrganelleError> {
-    let markdown = input["markdown"]
-        .as_str()
-        .ok_or_else(|| err("markdown required"))?;
+    let markdown = req_str(input, "markdown")?;
     if markdown.len() > 1_048_576 {
         return Err(err("markdown capped at 1MiB"));
     }
@@ -99,7 +106,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "lookup" => {
             let m = compile(input)?;
-            let id = input["id"].as_str().ok_or_else(|| err("id required"))?;
+            let id = req_str(input, "id")?;
+            // Wave126: malformed id is a rejection, not not_found.
+            if id.is_empty()
+                || id.len() > 64
+                || id.trim() != id
+                || !id.split('.').all(|c| {
+                    !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()) && !c.starts_with('0')
+                })
+            {
+                return Err(err("id must be a canonical numbered section id"));
+            }
             match m.lookup(id) {
                 Some(s) => Ok(serde_json::to_value(s).map_err(|e| err(e.to_string()))?),
                 None => Err(OrganelleError::not_found(format!(
@@ -110,9 +127,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "search" => {
             let m = compile(input)?;
-            let query = input["query"]
-                .as_str()
-                .ok_or_else(|| err("query required"))?;
+            let query = req_str(input, "query")?;
+            // Wave126: empty/padded/invisible queries were silently
+            // trimmed into a different search.
+            if query.trim().is_empty()
+                || query.trim() != query
+                || query
+                    .chars()
+                    .any(|c| c.is_control() || crate::docforge::is_format_char(c))
+            {
+                return Err(err("query must be canonical, non-blank, unpadded"));
+            }
             if query.chars().count() > 4096 {
                 return Err(err("query capped at 4096 chars"));
             }
@@ -159,9 +184,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             !s.is_empty()
                                 && s.len() <= 4096
                                 && s.trim() == *s
-                                && !s
-                                    .chars()
-                                    .any(|c| c.is_control() || crate::docforge::is_format_char(c))
+                                && !s.chars().any(|c| {
+                                    c.is_control() || crate::docforge::is_identity_format_char(c)
+                                })
                         });
                         match s {
                             Some(s) => {
@@ -191,26 +216,30 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 fn contract(op: &str, description: &str) -> Contract {
     // Wave58: schemas were bare {"type":"object"} — no required fields,
     // no properties, unknown fields accepted at the host gate.
+    // Wave126: schema bounds match handler caps (host gate admitted
+    // what the handler then rejected).
+    let md = json!({"type": "string", "maxLength": 1048576});
+    let title = json!({"type": "string", "minLength": 1, "maxLength": 4096});
     let (required, properties): (Vec<&str>, Value) = match op {
         "compile_manual" => (
             vec!["markdown"],
-            json!({"markdown": {"type": "string"}, "title": {"type": "string"}, "version": {"type": "string"}}),
+            json!({"markdown": md, "title": title, "version": title}),
         ),
         "lookup" => (
             vec!["markdown", "id"],
-            json!({"markdown": {"type": "string"}, "title": {"type": "string"}, "version": {"type": "string"}, "id": {"type": "string"}}),
+            json!({"markdown": md, "title": title, "version": title, "id": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[1-9][0-9]*(\\.[1-9][0-9]*)*$"}}),
         ),
         "search" => (
             vec!["markdown", "query"],
-            json!({"markdown": {"type": "string"}, "title": {"type": "string"}, "version": {"type": "string"}, "query": {"type": "string"}}),
+            json!({"markdown": md, "title": title, "version": title, "query": {"type": "string", "minLength": 1, "maxLength": 4096}}),
         ),
         "render" => (
             vec!["markdown"],
-            json!({"markdown": {"type": "string"}, "title": {"type": "string"}, "version": {"type": "string"}, "format": {"type": "string"}}),
+            json!({"markdown": md, "title": title, "version": title, "format": {"type": "string", "enum": ["llms_txt", "machine_graph_json", "human_html"]}}),
         ),
         _ => (
             vec!["before", "after"],
-            json!({"before": {"type": "array"}, "after": {"type": "array"}}),
+            json!({"before": {"type": "array", "maxItems": 4096, "items": {"type": "string", "minLength": 1, "maxLength": 4096}}, "after": {"type": "array", "maxItems": 4096, "items": {"type": "string", "minLength": 1, "maxLength": 4096}}}),
         ),
     };
     Contract {

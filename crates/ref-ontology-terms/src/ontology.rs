@@ -74,8 +74,7 @@ where
 }
 use serde::Deserialize as _;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct OntologyTerm {
     pub term: String,
     pub definition: String,
@@ -83,8 +82,81 @@ pub struct OntologyTerm {
     pub parents: Vec<String>,
     pub term_type: TermType,
     /// Default ternary valence: -1 (Tainted), 0 (Candidate), or +1 (Proven).
-    #[serde(deserialize_with = "de_valence")]
     pub default_valence: i8,
+}
+
+/// Wave126: extended invisible set. Identity fields also bar ZWJ /
+/// variation selectors; prose definitions allow them.
+pub(crate) fn prose_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+        | '\u{200b}' | '\u{200c}' | '\u{200e}' | '\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{feff}' | '\u{ffa0}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+pub(crate) fn identity_format_char(c: char) -> bool {
+    prose_format_char(c) || c == '\u{200d}' || matches!(c, '\u{fe00}'..='\u{fe0f}')
+}
+pub(crate) fn canonical_identity(s: &str, max: usize) -> bool {
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= max
+        && !s.chars().any(|c| c.is_control() || identity_format_char(c))
+}
+pub(crate) fn canonical_definition(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || prose_format_char(c))
+}
+
+impl<'de> serde::Deserialize<'de> for OntologyTerm {
+    fn deserialize<D>(d: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Wave126: direct Deserialize enforced only valence +
+        // unknown fields; padded/blank/oversize identities,
+        // padded definitions and duplicate parents loaded.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            term: String,
+            definition: String,
+            parents: Vec<String>,
+            term_type: TermType,
+            #[serde(deserialize_with = "de_valence")]
+            default_valence: i8,
+        }
+        let raw = Raw::deserialize(d)?;
+        let bad = |m: &str| serde::de::Error::custom(m.to_string());
+        if !canonical_identity(&raw.term, 256) {
+            return Err(bad("term must be canonical, <=256 chars"));
+        }
+        if !canonical_definition(&raw.definition) {
+            return Err(bad(
+                "definition must be non-blank, unpadded, <=4096 chars, no control/format",
+            ));
+        }
+        if raw.parents.len() > 64 {
+            return Err(bad("parents capped at 64"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for parent in &raw.parents {
+            if !canonical_identity(parent, 256) || !seen.insert(parent) {
+                return Err(bad("parents must be canonical and unique"));
+            }
+        }
+        Ok(OntologyTerm {
+            term: raw.term,
+            definition: raw.definition,
+            parents: raw.parents,
+            term_type: raw.term_type,
+            default_valence: raw.default_valence,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -138,15 +210,8 @@ impl InMemoryOntology {
             use serde::de::Error as _;
             serde_json::Error::custom(msg.to_string())
         }
-        fn format_char(c: char) -> bool {
-            matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-        }
         fn canonical(s: &str, max: usize) -> bool {
-            !s.trim().is_empty()
-                && s.trim() == s
-                && s.chars().count() <= max
-                && !s.chars().any(|c| c.is_control() || format_char(c))
+            canonical_identity(s, max)
         }
         if json_bytes.len() > 4_194_304 {
             return Err(bad("ontology JSON capped at 4MiB"));
@@ -156,16 +221,12 @@ impl InMemoryOntology {
             return Err(bad("ontology capped at 10000 terms"));
         }
         let mut o = Self::new();
+        let mut seen_folded = std::collections::HashSet::new();
         for t in raw {
             if !canonical(&t.term, 256) {
                 return Err(bad("term must be canonical, <=256 chars"));
             }
-            if t.definition.trim().is_empty()
-                || t.definition.chars().count() > 4096
-                || t.definition
-                    .chars()
-                    .any(|c| c.is_control() || format_char(c))
-            {
+            if !canonical_definition(&t.definition) {
                 return Err(bad(
                     "definition must be non-blank, <=4096 chars, no control/format",
                 ));
@@ -178,6 +239,10 @@ impl InMemoryOntology {
                 if !canonical(parent, 256) || !seen_parents.insert(parent) {
                     return Err(bad("parents must be canonical and unique"));
                 }
+            }
+            // Wave126: "A" and "a" are lookalike identities.
+            if !seen_folded.insert(t.term.to_ascii_lowercase()) {
+                return Err(bad("duplicate term (case-insensitive)"));
             }
             if o.terms.insert(t.term.clone(), t).is_some() {
                 return Err(bad("duplicate term"));

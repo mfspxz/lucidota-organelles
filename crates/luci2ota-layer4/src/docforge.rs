@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DocSection {
     pub id: String,
     pub title: String,
@@ -28,6 +29,7 @@ pub struct DocSection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompiledManual {
     pub title: String,
     pub version: String,
@@ -55,12 +57,22 @@ const MAX_SECTION_DEPTH: usize = 6;
 /// Wave58: section count was unbounded within the markdown byte cap.
 pub const MAX_SECTIONS: usize = 10_000;
 
-/// Wave92: format/bidi/separator chars are not char::is_control but
-/// render as invisible identity padding in llms.txt/HTML.
+/// Wave92/126: format/bidi/separator chars are not char::is_control
+/// but render as invisible padding in llms.txt/HTML. Prose set:
+/// legitimate emoji ZWJ / variation selectors stay allowed; tag
+/// chars, Hangul fillers, U+206A.. and friends do not.
 pub(crate) fn is_format_char(c: char) -> bool {
     matches!(c,
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}'
-        | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+        | '\u{200b}' | '\u{200c}' | '\u{200e}' | '\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{feff}' | '\u{ffa0}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+/// Identity set: prose set plus ZWJ and variation selectors.
+pub(crate) fn is_identity_format_char(c: char) -> bool {
+    is_format_char(c) || c == '\u{200d}' || matches!(c, '\u{fe00}'..='\u{fe0f}')
 }
 
 /// Fence state: (marker byte, run length). Wave92: a ~~~ line inside a
@@ -119,7 +131,9 @@ pub fn compile_manual(
     for (name, v) in [("title", title), ("version", version)] {
         if v.trim().is_empty()
             || v.trim() != v
-            || v.chars().count() > MAX_TITLE_BYTES
+            // Wave126: cap is bytes (name + message); chars let a
+            // 4096-char multibyte title reach 16KiB.
+            || v.len() > MAX_TITLE_BYTES
             || v.chars().any(|c| c.is_control() || is_format_char(c))
         {
             return Err(DocError::InvalidInput(format!(
@@ -147,6 +161,13 @@ pub fn compile_manual(
                     raw_sections.push(prev);
                 }
                 current = Some((id, heading, level, String::new()));
+                // Wave126: cap during parse, not after materializing
+                // every section of a 16MiB manual.
+                if raw_sections.len() >= MAX_SECTIONS {
+                    return Err(DocError::InvalidInput(format!(
+                        "manual exceeds {MAX_SECTIONS} sections"
+                    )));
+                }
                 continue;
             }
         }
@@ -397,6 +418,9 @@ fn extract_xrefs(body: &str) -> Vec<String> {
             kept.push('\n');
         }
     }
+    // Wave126: inline code spans are examples, like fenced blocks:
+    // `→ 9.9` in backticks minted a dangling reference.
+    let kept = strip_inline_code(&kept);
     let chars: Vec<char> = kept.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -429,6 +453,41 @@ fn extract_xrefs(body: &str) -> Vec<String> {
         }
     }
     out.into_iter().collect()
+}
+
+fn strip_inline_code(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find('`') {
+        let ticks = rest[start..].bytes().take_while(|&b| b == b'`').count();
+        let after = &rest[start + ticks..];
+        // Find a closing run of exactly the same length.
+        let mut close = None;
+        let mut i = 0;
+        let bytes = after.as_bytes();
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                if run == ticks {
+                    close = Some((i, run));
+                    break;
+                }
+                i += run;
+            } else {
+                i += 1;
+            }
+        }
+        match close {
+            Some((i, run)) => {
+                out.push_str(&rest[..start]);
+                out.push(' ');
+                rest = &after[i + run..];
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn escape_html(s: &str) -> String {

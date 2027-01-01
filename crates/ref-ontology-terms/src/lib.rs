@@ -43,7 +43,7 @@ mod organelle_impl {
             .map(|k| {
                 (
                     k.to_string(),
-                    serde_json::json!({"type": "string", "minLength": 1, "maxLength": 256}),
+                    serde_json::json!({"type": "string", "minLength": 1, "maxLength": 256, "description": "canonical term identity: 1..=256 chars, unpadded, no control/format/invisible chars"}),
                 )
             })
             .collect();
@@ -127,10 +127,7 @@ mod organelle_impl {
                     .chars()
                     .take(64)
                     .map(|c| {
-                        if c.is_control()
-                            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                                | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-                        {
+                        if c.is_control() || super::ontology::identity_format_char(c) {
                             '?'
                         } else {
                             c
@@ -165,13 +162,31 @@ mod organelle_impl {
                 }
             }
             let s = |k: &str| -> Result<String, OrganelleError> {
-                let v = input[k].as_str().ok_or_else(|| {
-                    OrganelleError::new("rejected", format!("{k} must be a string"))
-                })?;
-                if v.is_empty()
-                    || v.chars().count() > 256
-                    || v.trim() != v
-                    || v.chars().any(char::is_control)
+                // Wave126: missing/mistyped/empty/oversize distinct;
+                // extended invisibles are non-canonical identities.
+                let v = match input.get(k) {
+                    None => {
+                        return Err(OrganelleError::new("rejected", format!("{k} missing")));
+                    }
+                    Some(v) => v.as_str().ok_or_else(|| {
+                        OrganelleError::new("rejected", format!("{k} must be a string"))
+                    })?,
+                };
+                if v.is_empty() {
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("{k} must not be empty"),
+                    ));
+                }
+                if v.chars().count() > 256 {
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("{k} exceeds 256 chars"),
+                    ));
+                }
+                if v.trim() != v
+                    || v.chars()
+                        .any(|c| c.is_control() || super::ontology::identity_format_char(c))
                 {
                     return Err(OrganelleError::new(
                         "rejected",

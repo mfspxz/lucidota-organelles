@@ -15,7 +15,7 @@ use organelle_host::Host;
 use organelle_typed::{InvocationEnvelope, TypedDispatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -49,6 +49,7 @@ pub struct WireRequest {
 /// to `None` on deserialization, so old wire responses (and untyped
 /// calls) parse unchanged.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireResponse {
     pub id: u64,
     pub ok: bool,
@@ -62,39 +63,158 @@ pub struct WireResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireError {
     pub verdict: String,
     pub reason: String,
 }
 
+/// Wave126: one wire line is capped at 16MiB. `read_line` was
+/// unbounded — one connection could force arbitrary buffering
+/// before any validation (server and client alike).
+pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_GRANT_BYTES: usize = 16 * 1024;
+
+enum LineRead {
+    Eof,
+    Line,
+    TooLarge,
+}
+
+fn read_line_capped(reader: &mut BufReader<UnixStream>, line: &mut String) -> LineRead {
+    line.clear();
+    let n = {
+        let mut limited = reader.by_ref().take(MAX_LINE_BYTES as u64 + 2);
+        match limited.read_line(line) {
+            Ok(n) => n,
+            Err(_) => return LineRead::Eof,
+        }
+    };
+    if n == 0 {
+        return LineRead::Eof;
+    }
+    if line.len() > MAX_LINE_BYTES + 1 {
+        // Drain the rest of the oversize line (bounded discard, no
+        // buffering) so the next line on this connection parses.
+        let mut drained = 0usize;
+        loop {
+            match reader.fill_buf() {
+                Ok(buf) if !buf.is_empty() => {
+                    let take = buf
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(buf.len(), |i| i + 1);
+                    let done = buf[take - 1] == b'\n';
+                    reader.consume(take);
+                    drained += take;
+                    if done || drained > 256 * 1024 * 1024 {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        return LineRead::TooLarge;
+    }
+    LineRead::Line
+}
+
+fn rejected(id: u64, reason: String) -> WireResponse {
+    WireResponse {
+        id,
+        ok: false,
+        output: None,
+        error: Some(WireError {
+            verdict: "rejected".to_string(),
+            reason,
+        }),
+        receipt: String::new(),
+        truth: None,
+        provenance: None,
+    }
+}
+
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
+            | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+
+/// Wave126: wire-level field validation. Padded/invisible/empty
+/// caller/codon/op and oversize grants reached the host instead of
+/// a rejection naming the field. Empty grant still passes through:
+/// the host denies it with a receipt (pinned).
+fn validate_request(req: &WireRequest) -> Result<(), String> {
+    for (name, v, cap) in [
+        ("caller", &req.caller, 256usize),
+        ("codon", &req.codon, 64),
+        ("op", &req.op, 64),
+    ] {
+        if v.is_empty() || v.chars().count() > cap || v.trim() != v || v.chars().any(is_invisible) {
+            return Err(format!("{name} must be canonical, 1..={cap} chars"));
+        }
+    }
+    if req.grant.len() > MAX_GRANT_BYTES {
+        return Err(format!("grant exceeds {MAX_GRANT_BYTES} bytes cap"));
+    }
+    Ok(())
+}
+
+fn write_response(writer: &mut UnixStream, resp: &WireResponse) -> bool {
+    // Wave126: no unwrap on the wire path.
+    let mut out = match serde_json::to_string(resp) {
+        Ok(s) => s,
+        Err(_) => {
+            "{\"id\":0,\"ok\":false,\"output\":null,\"error\":{\"verdict\":\"failed\",\"reason\":\"response encode\"},\"receipt\":\"\"}"
+                .to_string()
+        }
+    };
+    out.push('\n');
+    writer.write_all(out.as_bytes()).is_ok()
+}
+
 fn handle_conn(host: Arc<Host>, stream: UnixStream) {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+    let Ok(cloned) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(cloned);
     let mut writer = stream;
     let mut line = String::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Ok(_) => {}
-            Err(_) => break,
+        match read_line_capped(&mut reader, &mut line) {
+            LineRead::Eof => break,
+            LineRead::TooLarge => {
+                let resp = rejected(
+                    0,
+                    format!("request line too large (cap {MAX_LINE_BYTES} bytes)"),
+                );
+                if !write_response(&mut writer, &resp) {
+                    break;
+                }
+                continue;
+            }
+            LineRead::Line => {}
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<WireRequest>(trimmed) {
-            Err(e) => WireResponse {
-                id: 0,
-                ok: false,
-                output: None,
-                error: Some(WireError {
-                    verdict: "rejected".to_string(),
-                    reason: format!("malformed request: {e}"),
-                }),
-                receipt: String::new(),
-                truth: None,
-                provenance: None,
-            },
+        let parsed = serde_json::from_str::<WireRequest>(trimmed)
+            .map_err(|e| format!("malformed request: {e}"))
+            .and_then(|req| validate_request(&req).map(|()| req));
+        let resp = match parsed {
+            Err(reason) => {
+                // Preserve the id when the line carried one.
+                let id = serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .and_then(|v| v.get("id").and_then(Value::as_u64))
+                    .unwrap_or(0);
+                rejected(id, reason)
+            }
             Ok(req) => {
                 // Authority comes ONLY from the grant. The claimed caller
                 // identity is bound to the grant's subject inside
@@ -135,9 +255,7 @@ fn handle_conn(host: Arc<Host>, stream: UnixStream) {
                 }
             }
         };
-        let mut out = serde_json::to_string(&resp).unwrap();
-        out.push('\n');
-        if writer.write_all(out.as_bytes()).is_err() {
+        if !write_response(&mut writer, &resp) {
             break;
         }
     }
@@ -150,33 +268,44 @@ fn handle_conn(host: Arc<Host>, stream: UnixStream) {
 /// (even empty, so a missing grant is denied by the host's grant
 /// verification, never default-allowed onto the native path).
 fn handle_conn_typed(dispatcher: Arc<TypedDispatcher>, stream: UnixStream) {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+    let Ok(cloned) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(cloned);
     let mut writer = stream;
     let mut line = String::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Ok(_) => {}
-            Err(_) => break,
+        match read_line_capped(&mut reader, &mut line) {
+            LineRead::Eof => break,
+            LineRead::TooLarge => {
+                let resp = rejected(
+                    0,
+                    format!("request line too large (cap {MAX_LINE_BYTES} bytes)"),
+                );
+                if !write_response(&mut writer, &resp) {
+                    break;
+                }
+                continue;
+            }
+            LineRead::Line => {}
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<WireRequest>(trimmed) {
-            Err(e) => WireResponse {
-                id: 0,
-                ok: false,
-                output: None,
-                error: Some(WireError {
-                    verdict: "rejected".to_string(),
-                    reason: format!("malformed request: {e}"),
-                }),
-                receipt: String::new(),
-                truth: None,
-                provenance: None,
-            },
+        let parsed = serde_json::from_str::<WireRequest>(trimmed)
+            .map_err(|e| format!("malformed request: {e}"))
+            .and_then(|req| validate_request(&req).map(|()| req));
+        let resp = match parsed {
+            Err(reason) => {
+                // Preserve the id when the line carried one.
+                let id = serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .and_then(|v| v.get("id").and_then(Value::as_u64))
+                    .unwrap_or(0);
+                rejected(id, reason)
+            }
             Ok(req) => {
                 let envelope = InvocationEnvelope {
                     caller: req.caller,
@@ -213,9 +342,7 @@ fn handle_conn_typed(dispatcher: Arc<TypedDispatcher>, stream: UnixStream) {
                 }
             }
         };
-        let mut out = serde_json::to_string(&resp).unwrap();
-        out.push('\n');
-        if writer.write_all(out.as_bytes()).is_err() {
+        if !write_response(&mut writer, &resp) {
             break;
         }
     }
@@ -225,6 +352,14 @@ pub struct UnixServerHandle {
     path: PathBuf,
     shutdown: mpsc::Sender<()>,
     thread: Option<thread::JoinHandle<()>>,
+    /// (dev, ino) of the socket this server bound (wave126).
+    identity: Option<(u64, u64)>,
+}
+
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::symlink_metadata(path).ok()?;
+    md.file_type().is_socket().then(|| (md.dev(), md.ino()))
 }
 
 impl UnixServerHandle {
@@ -238,7 +373,11 @@ impl UnixServerHandle {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        let _ = std::fs::remove_file(&self.path);
+        // Wave126: only unlink the socket this server bound — a
+        // replaced foreign file at the path is not ours to delete.
+        if self.identity.is_some() && socket_identity(&self.path) == self.identity {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -317,10 +456,12 @@ pub fn spawn_server(host: Arc<Host>, path: &Path) -> std::io::Result<UnixServerH
             Err(_) => break,
         }
     });
+    let identity = socket_identity(path);
     Ok(UnixServerHandle {
         path: path_buf,
         shutdown: tx,
         thread: Some(thread),
+        identity,
     })
 }
 
@@ -350,10 +491,12 @@ pub fn spawn_server_typed(
             Err(_) => break,
         }
     });
+    let identity = socket_identity(path);
     Ok(UnixServerHandle {
         path: path_buf,
         shutdown: tx,
         thread: Some(thread),
+        identity,
     })
 }
 
@@ -364,14 +507,44 @@ impl UnixClient {
     pub fn call(path: &Path, req: &WireRequest) -> std::io::Result<WireResponse> {
         let mut stream = UnixStream::connect(path)?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        let mut out = serde_json::to_string(req).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let mut out = serde_json::to_string(req)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         out.push('\n');
         stream.write_all(out.as_bytes())?;
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
-        reader.read_line(&mut line)?;
-        serde_json::from_str(line.trim())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+        // Wave126: capped response line; inconsistent/mismatched
+        // responses are protocol errors, not results.
+        match read_line_capped(&mut reader, &mut line) {
+            LineRead::Line => {}
+            LineRead::TooLarge => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("response line too large (cap {MAX_LINE_BYTES} bytes)"),
+                ));
+            }
+            LineRead::Eof => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "no response line",
+                ));
+            }
+        }
+        let resp: WireResponse = serde_json::from_str(line.trim())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        // Receipt required on success; typed pre-host refusals
+        // legitimately carry an empty receipt id.
+        let consistent = resp.id == req.id
+            && ((resp.ok && resp.error.is_none() && !resp.receipt.is_empty())
+                || (!resp.ok && resp.error.is_some() && resp.output.is_none()));
+        if !consistent {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "inconsistent or mismatched wire response",
+            ));
+        }
+        Ok(resp)
     }
 }
 

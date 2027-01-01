@@ -41,7 +41,8 @@ fn manifest() -> OrganelleManifest {
                     "additionalProperties": false,
                     "properties": {"id": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"}}
                 }),
-                mutation_class: None,
+                // Wave126: get is ReadOnly (module doc); null drifted.
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
@@ -60,23 +61,26 @@ fn manifest() -> OrganelleManifest {
     }
 }
 
-/// Wave91: error echoes of caller-controlled op/field names are
-/// bounded and masked (control/format/bidi chars become '?').
+/// Wave91/126: error echoes of caller-controlled op/field names are
+/// bounded, masked (extended invisible set) and truncation-marked.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
+            | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
 fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
-        .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}' | '\u{feff}')
-            {
-                '?'
-            } else {
-                c
-            }
-        })
-        .collect()
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
 }
 
 pub struct FileCas {
@@ -96,11 +100,15 @@ pub fn organelle_with_dir(dir: String) -> Arc<dyn Organelle> {
 }
 
 pub fn default_dir() -> String {
-    std::env::var("FILE_CAS_DIR").unwrap_or_else(|_| {
-        let mut p = std::env::temp_dir();
-        p.push("organelle-file-cas");
-        p.to_string_lossy().into_owned()
-    })
+    // Wave126: empty/blank FILE_CAS_DIR is unset, not the cwd.
+    std::env::var("FILE_CAS_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| {
+            let mut p = std::env::temp_dir();
+            p.push("organelle-file-cas");
+            p.to_string_lossy().into_owned()
+        })
 }
 
 fn valid_id(id: &str) -> bool {
@@ -116,6 +124,12 @@ fn valid_id(id: &str) -> bool {
 // bounds stored-entry reads.
 const MAX_CONTENT_CHARS: usize = 1_000_000;
 const MAX_CONTENT_BYTES: usize = 4_000_000;
+
+#[cfg(unix)]
+fn libc_nofollow() -> i32 {
+    // O_NOFOLLOW on Linux; no libc dependency in this crate.
+    0o400000
+}
 
 impl Organelle for FileCas {
     fn manifest(&self) -> OrganelleManifest {
@@ -141,6 +155,13 @@ impl Organelle for FileCas {
                 )))
             }
         };
+        // Wave126: a blank store dir silently meant the process cwd.
+        if self.dir.trim().is_empty() {
+            return Err(OrganelleError::new(
+                "rejected",
+                "store dir is blank (misconfiguration)",
+            ));
+        }
         // Wave91: non-object input fell through to field errors.
         let Some(obj) = input.as_object() else {
             return Err(OrganelleError::new("rejected", "input must be an object"));
@@ -157,10 +178,15 @@ impl Organelle for FileCas {
             "put" => {
                 // Wave28: validate before touching disk — missing/mistyped
                 // content previously stored "" under the empty hash.
-                let content = input
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| OrganelleError::new("rejected", "content required string"))?;
+                // Wave126: missing vs mistyped kept distinct.
+                let content = match input.get("content") {
+                    None => {
+                        return Err(OrganelleError::new("rejected", "content missing"));
+                    }
+                    Some(v) => v.as_str().ok_or_else(|| {
+                        OrganelleError::new("rejected", "content must be a string")
+                    })?,
+                };
                 if content.chars().count() > MAX_CONTENT_CHARS {
                     return Err(OrganelleError::new(
                         "rejected",
@@ -199,9 +225,13 @@ impl Organelle for FileCas {
                 // the write (rename replaces the link itself, and a
                 // pre-existing link was denied above).
                 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let tmp = dir.join(format!(".tmp-{}-{seq}", std::process::id()));
-                let write_tmp = || -> Result<(), OrganelleError> {
+                // Wave126: a stale temp from a crashed process with a
+                // recycled pid collided forever; retry fresh names.
+                let mut tmp = dir.join(".tmp-unset");
+                let mut tmp_file = None;
+                for _ in 0..16 {
+                    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tmp = dir.join(format!(".tmp-{}-{seq}", std::process::id()));
                     let mut opts = std::fs::OpenOptions::new();
                     opts.write(true).create_new(true);
                     #[cfg(unix)]
@@ -209,14 +239,27 @@ impl Organelle for FileCas {
                         use std::os::unix::fs::OpenOptionsExt;
                         opts.mode(0o600);
                     }
-                    let mut f = opts
-                        .open(&tmp)
-                        .map_err(|e| OrganelleError::failed(format!("write: {e}")))?;
+                    match opts.open(&tmp) {
+                        Ok(f) => {
+                            tmp_file = Some(f);
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => {
+                            return Err(OrganelleError::failed(format!("write: {e}")));
+                        }
+                    }
+                }
+                let Some(mut tmp_file) = tmp_file else {
+                    return Err(OrganelleError::failed("write: temp name collisions"));
+                };
+                let mut write_tmp = || -> Result<(), OrganelleError> {
+                    let f = &mut tmp_file;
                     use std::io::Write;
                     f.write_all(content.as_bytes())
                         .and_then(|()| f.sync_all())
                         .map_err(|e| OrganelleError::failed(format!("write: {e}")))?;
-                    drop(f);
+                    // rename while open is fine on unix; tmp_file drops after.
                     std::fs::rename(&tmp, &path)
                         .map_err(|e| OrganelleError::failed(format!("write: {e}")))
                 };
@@ -227,12 +270,32 @@ impl Organelle for FileCas {
                 Ok(serde_json::json!({"id": id, "bytes": content.len()}))
             }
             "get" => {
-                let id = input
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| OrganelleError::new("rejected", "id required string"))?;
+                let id = match input.get("id") {
+                    None => return Err(OrganelleError::new("rejected", "id missing")),
+                    Some(v) => v
+                        .as_str()
+                        .ok_or_else(|| OrganelleError::new("rejected", "id must be a string"))?,
+                };
                 if !valid_id(id) {
-                    return Err(OrganelleError::denied("malformed content id"));
+                    // Wave126: caller validation, not an authority denial.
+                    return Err(OrganelleError::new("rejected", "malformed content id"));
+                }
+                // Wave126: get joined the raw dir while put approves
+                // it against write roots — a symlinked store dir read
+                // entries from outside the approved roots.
+                match std::fs::symlink_metadata(&self.dir) {
+                    Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
+                        return Err(OrganelleError::denied(
+                            "cas store dir is not a real directory",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(serde_json::json!({"found": false, "id": id}));
+                    }
+                    Err(e) => {
+                        return Err(OrganelleError::failed(format!("cas stat: {e}")));
+                    }
                 }
                 let path = std::path::Path::new(&self.dir).join(id);
                 let md = match std::fs::symlink_metadata(&path) {
@@ -254,7 +317,17 @@ impl Organelle for FileCas {
                 // metadata check and the read cannot exceed the cap.
                 let bytes = {
                     use std::io::Read;
-                    let f = std::fs::File::open(&path)
+                    // Wave126: O_NOFOLLOW closes the metadata->open
+                    // symlink-swap window on unix.
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.read(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.custom_flags(libc_nofollow());
+                    }
+                    let f = opts
+                        .open(&path)
                         .map_err(|e| OrganelleError::failed(format!("cas read: {e}")))?;
                     let mut buf = Vec::new();
                     f.take(MAX_CONTENT_BYTES as u64 + 1)

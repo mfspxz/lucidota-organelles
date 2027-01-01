@@ -27,7 +27,7 @@ fn manifest() -> OrganelleManifest {
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["key", "value"],
                     "additionalProperties": false,
-                    "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 1024}, "value": {}}
+                    "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 1024, "description": "canonical key: 1..=1024 chars, unpadded, no control/format/invisible chars"}, "value": {"description": "any JSON value, serialized <=100000 bytes, depth <=64, nodes <=100000"}}
                 }),
                 mutation_class: Some(MutationClass::Write),
                 required_capability: Some("kv.write".to_string()),
@@ -38,9 +38,9 @@ fn manifest() -> OrganelleManifest {
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["key"],
                     "additionalProperties": false,
-                    "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 1024}}
+                    "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 1024, "description": "canonical key: 1..=1024 chars, unpadded, no control/format/invisible chars"}}
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -49,7 +49,7 @@ fn manifest() -> OrganelleManifest {
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["key"],
                     "additionalProperties": false,
-                    "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 1024}}
+                    "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 1024, "description": "canonical key: 1..=1024 chars, unpadded, no control/format/invisible chars"}}
                 }),
                 mutation_class: Some(MutationClass::Write),
                 required_capability: Some("kv.write".to_string()),
@@ -60,7 +60,7 @@ fn manifest() -> OrganelleManifest {
                 input_schema: serde_json::json!({
                     "type": "object", "additionalProperties": false, "properties": {}
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
@@ -79,29 +79,30 @@ fn manifest() -> OrganelleManifest {
     }
 }
 
-/// Wave91: error echoes of caller-controlled op/field names are
-/// bounded and masked (control/format/bidi chars become '?').
+/// Wave91/126: error echoes bounded/masked (extended invisible
+/// set), truncation marked; same set bars lookalike keys.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
+            | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
 fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
-        .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}' | '\u{feff}')
-            {
-                '?'
-            } else {
-                c
-            }
-        })
-        .collect()
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
 }
 
 fn is_format_char(c: char) -> bool {
-    matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    is_invisible(c) && !c.is_control()
 }
 
 pub struct KvStore {
@@ -137,14 +138,20 @@ const MAX_VALUE_DEPTH: usize = 64;
 const MAX_VALUE_NODES: usize = 100_000;
 
 fn checked_key(input: &Value) -> Result<String, OrganelleError> {
-    let key = input
-        .get("key")
-        .and_then(Value::as_str)
-        .ok_or_else(|| OrganelleError::new("rejected", "key required string"))?;
-    if key.is_empty() || key.chars().count() > MAX_KEY_CHARS {
+    // Wave126: missing vs mistyped, empty vs oversize, distinct.
+    let key = match input.get("key") {
+        None => return Err(OrganelleError::new("rejected", "key missing")),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| OrganelleError::new("rejected", "key must be a string"))?,
+    };
+    if key.is_empty() {
+        return Err(OrganelleError::new("rejected", "key must not be empty"));
+    }
+    if key.chars().count() > MAX_KEY_CHARS {
         return Err(OrganelleError::new(
             "rejected",
-            format!("key length must be 1..={MAX_KEY_CHARS} chars"),
+            format!("key exceeds {MAX_KEY_CHARS} chars"),
         ));
     }
     // Wave91: padded/invisible/control keys minted lookalike
@@ -276,7 +283,7 @@ impl Organelle for KvStore {
                 let key = checked_key(&input)?;
                 let value = input
                     .get("value")
-                    .ok_or_else(|| OrganelleError::new("rejected", "value required"))?;
+                    .ok_or_else(|| OrganelleError::new("rejected", "value missing"))?;
                 let entry_bytes = escaped_len(&key) + checked_value(value)?;
                 if !data.entries.contains_key(&key) && data.entries.len() >= MAX_ENTRIES {
                     return Err(OrganelleError::new(
