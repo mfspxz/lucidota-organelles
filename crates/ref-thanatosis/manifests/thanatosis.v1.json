@@ -26,6 +26,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "acceptance"
     },
     {
@@ -34,6 +35,7 @@
         "additionalProperties": false,
         "properties": {
           "alpha": {
+            "default": 0.95,
             "maximum": 1,
             "minimum": 0,
             "type": "number"
@@ -44,6 +46,7 @@
             "type": "integer"
           },
           "t0": {
+            "default": 1.0,
             "minimum": 0,
             "type": "number"
           }
@@ -53,6 +56,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "cooling"
     },
     {
@@ -61,6 +65,7 @@
         "additionalProperties": false,
         "properties": {
           "alpha": {
+            "default": 0.95,
             "maximum": 1,
             "minimum": 0,
             "type": "number"
@@ -69,6 +74,7 @@
             "type": "number"
           },
           "dormancy_floor": {
+            "default": 0.05,
             "minimum": 0,
             "type": "number"
           },
@@ -83,6 +89,7 @@
             "type": "integer"
           },
           "t0": {
+            "default": 1.0,
             "minimum": 0,
             "type": "number"
           }
@@ -94,6 +101,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "decide"
     }
   ],

@@ -14,17 +14,62 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave102: bounded/masked error echo.
+/// Wave137: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave137: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave137: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 /// Wave102: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -40,17 +85,17 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    if input[key].as_u64().is_some_and(|u| u > (1u64 << 53))
-        || input[key]
-            .as_i64()
-            .is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    // Wave137: missing vs null vs mistyped distinct; integers beyond
+    // 2^53 in magnitude would round silently through as_f64.
+    let v = field(input, key)?;
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
     {
-        return Err(err("integer beyond exact f64 range"));
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
     }
-    input[key]
-        .as_f64()
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -159,7 +204,7 @@ impl PyRandom {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -222,13 +267,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "prune_edges" => {
             // Seed and probability range before edges: edges shape/cap
             // errors must not mask them (wave68).
-            let seed = input["seed"]
-                .as_i64()
-                .ok_or_else(|| err("seed required (integer; Python str/None seeds rejected)"))?;
+            let seed_v = field(input, "seed")?;
+            let seed = seed_v.as_i64().ok_or_else(|| {
+                err(format!(
+                    "seed: expected integer (Python str/None seeds rejected), got {}",
+                    shape(seed_v)
+                ))
+            })?;
             let p = prune_probability(t, lam, alpha)?;
-            let edges = input["edges"]
+            let edges_v = field(input, "edges")?;
+            let edges = edges_v
                 .as_array()
-                .ok_or_else(|| err("edges array required"))?;
+                .ok_or_else(|| err(format!("edges: expected array, got {}", shape(edges_v))))?;
             cap_len(edges.len(), "edges")?;
             // Wave102: passthrough total-size budget before cloning
             // kept edges into the output.
@@ -282,15 +332,15 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "probability".to_string(),
                 description: "min(1, lam*exp(-alpha*t))".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["t"],"properties":{"t":{"type":"number","minimum":0},"lam":{"type":"number","minimum":0},"alpha":{"type":"number","minimum":0}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["t"],"properties":{"t":{"type":"number","minimum":0},"lam":{"type":"number","minimum":0,"default":1.0},"alpha":{"type":"number","minimum":0,"default":0.2}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "prune_edges".to_string(),
                 description: "Keep edges where CPython Random(seed).random() >= p".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges","t","seed"],"properties":{"t":{"type":"number","minimum":0},"lam":{"type":"number","minimum":0},"alpha":{"type":"number","minimum":0},"edges":{"type":"array","maxItems":100000},"seed":{"type":"integer","minimum":-9223372036854775808i64,"maximum":9223372036854775807i64}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges","t","seed"],"properties":{"t":{"type":"number","minimum":0},"lam":{"type":"number","minimum":0,"default":1.0},"alpha":{"type":"number","minimum":0,"default":0.2},"edges":{"type":"array","maxItems":100000,"description":"passthrough values preserved; at most 100000 items and 10000000 total size budget (handler-enforced)"},"seed":{"type":"integer","minimum":-9223372036854775808i64,"maximum":9223372036854775807i64}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

@@ -13,11 +13,13 @@
         "additionalProperties": false,
         "properties": {
           "deterministic_target_pct": {
+            "default": 90.0,
             "maximum": 100,
             "minimum": 0,
             "type": "number"
           },
           "groups": {
+            "description": "canonical colon-free unique group names, total text at most 10000000 bytes; absent defaults to codex/groq/cohere/local_models (handler-enforced)",
             "items": {
               "maxLength": 4096,
               "minLength": 1,
@@ -27,6 +29,7 @@
             "type": "array"
           },
           "total_units": {
+            "description": "positive, exclusive of 0; integers beyond 2^53 rejected (handler-enforced)",
             "minimum": 0,
             "type": "number"
           }
@@ -36,6 +39,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "allocate"
     },
     {
@@ -44,11 +48,13 @@
         "additionalProperties": false,
         "properties": {
           "deterministic_target_pct": {
+            "default": 90.0,
             "maximum": 100,
             "minimum": 0,
             "type": "number"
           },
           "groups": {
+            "description": "canonical colon-free unique group names, total text at most 10000000 bytes; absent defaults to codex/groq/cohere/local_models (handler-enforced)",
             "items": {
               "maxLength": 4096,
               "minLength": 1,
@@ -58,6 +64,7 @@
             "type": "array"
           },
           "total_units": {
+            "description": "positive, exclusive of 0; integers beyond 2^53 rejected (handler-enforced)",
             "minimum": 0,
             "type": "number"
           }
@@ -67,6 +74,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "savings"
     }
   ],

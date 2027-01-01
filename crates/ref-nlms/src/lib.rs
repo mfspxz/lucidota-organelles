@@ -14,13 +14,32 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+fn f64_list(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    // Wave137: field name + element index+type in errors.
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name}: expected number array, got {}", shape(v))))?;
     if a.len() > 1_000_000 {
         return Err(err("dimension capped at 1000000"));
     }
     a.iter()
-        .map(|x| exact_f64(x).ok_or_else(|| err("finite numbers required")))
+        .enumerate()
+        .map(|(i, x)| {
+            exact_f64(x).ok_or_else(|| {
+                if x.as_u64().is_some_and(|u| u > (1u64 << 53))
+                    || x.as_i64().is_some_and(|n| n.unsigned_abs() > (1u64 << 53))
+                {
+                    err(format!(
+                        "{name}[{i}]: integer beyond exact f64 range (2^53)"
+                    ))
+                } else {
+                    err(format!(
+                        "{name}[{i}]: expected finite number, got {}",
+                        shape(x)
+                    ))
+                }
+            })
+        })
         .collect()
 }
 fn exact_f64(x: &Value) -> Option<f64> {
@@ -41,7 +60,8 @@ fn exact_f64(x: &Value) -> Option<f64> {
 
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact_f64(v).ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -53,30 +73,75 @@ fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError>
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
-    let a = f64_list(v)?;
+    let a = f64_list(v, "point")?;
     if a.len() != 2 {
         return Err(err("point must be [x, y]"));
     }
     Ok((a[0], a[1]))
 }
 
-/// Wave105: bounded/masked error echo.
+/// Wave137: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave137: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave137: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 /// Wave105: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
@@ -269,27 +334,34 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "predict" => {
             check_keys(input, &["weights", "x"])?;
-            let weights = f64_list(&input["weights"])?;
+            let weights = f64_list(field(input, "weights")?, "weights")?;
             Ok(serde_json::json!({"prediction":
-                checked_predict(&weights, &f64_list(&input["x"])?)?}))
+                checked_predict(&weights, &f64_list(field(input, "x")?, "x")?)?}))
         }
         "update" => {
             check_keys(input, &["weights", "x", "target", "mu", "eps"])?;
             let mu = num_or(input, "mu", 0.5)?;
             let eps = num_or(input, "eps", 1e-9)?;
             let target = num(input, "target")?;
-            let weights = f64_list(&input["weights"])?;
-            let (w, e) = update(&weights, &f64_list(&input["x"])?, target, mu, eps)?;
+            let weights = f64_list(field(input, "weights")?, "weights")?;
+            let (w, e) = update(
+                &weights,
+                &f64_list(field(input, "x")?, "x")?,
+                target,
+                mu,
+                eps,
+            )?;
             Ok(serde_json::json!({"weights": w, "error": e}))
         }
         "train" => {
             check_keys(input, &["weights", "samples", "mu", "eps"])?;
             let mu = num_or(input, "mu", 0.5)?;
             let eps = num_or(input, "eps", 1e-9)?;
-            let weights = f64_list(&input["weights"])?;
-            let samples = input["samples"]
+            let weights = f64_list(field(input, "weights")?, "weights")?;
+            let samples_v = field(input, "samples")?;
+            let samples = samples_v
                 .as_array()
-                .ok_or_else(|| err("samples array required"))?;
+                .ok_or_else(|| err(format!("samples: expected array, got {}", shape(samples_v))))?;
             if samples.len() > 100_000 {
                 return Err(err("samples capped at 100000"));
             }
@@ -304,14 +376,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let _ = budget;
             let mut w = weights;
             let mut errors = Vec::new();
-            for s in samples {
-                let pair = s
-                    .as_array()
-                    .filter(|a| a.len() == 2)
-                    .ok_or_else(|| err("sample must be [x, target]"))?;
-                let target = exact_f64(&pair[1])
-                    .ok_or_else(|| err("sample target must be a finite number"))?;
-                let (nw, e) = update(&w, &f64_list(&pair[0])?, target, mu, eps)?;
+            for (i, s) in samples.iter().enumerate() {
+                let pair = s.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                    err(format!(
+                        "samples[{i}]: expected [x, target] pair, got {}",
+                        shape(s)
+                    ))
+                })?;
+                let target = exact_f64(&pair[1]).ok_or_else(|| {
+                    err(format!(
+                        "samples[{i}].target: expected finite number, got {}",
+                        shape(&pair[1])
+                    ))
+                })?;
+                let (nw, e) = update(
+                    &w,
+                    &f64_list(&pair[0], &format!("samples[{i}].x"))?,
+                    target,
+                    mu,
+                    eps,
+                )?;
                 w = nw;
                 errors.push(e);
             }
@@ -337,22 +421,22 @@ pub fn manifest() -> OrganelleManifest {
                 op: "predict".to_string(),
                 description: "Dot product weights . x (equal non-zero lengths required)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["weights","x"],"additionalProperties":false,"properties":{"weights":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}},"x":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":["weights","x"],"additionalProperties":false,"properties":{"weights":{"type":"array","minItems":1,"maxItems":1000000,"description":"equal non-zero length to x; integers beyond 2^53 rejected (handler-enforced)","items":{"type":"number"}},"x":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "update".to_string(),
                 description: "One NLMS update; returns next weights and error".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["weights","x","target"],"additionalProperties":false,"properties":{"weights":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}},"x":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}},"target":{"type":"number"},"mu":{"type":"number","minimum":0,"maximum":2,"default":0.5},"eps":{"type":"number","minimum":0,"default":1e-9}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":["weights","x","target"],"additionalProperties":false,"properties":{"weights":{"type":"array","minItems":1,"maxItems":1000000,"description":"equal non-zero length to x; integers beyond 2^53 rejected (handler-enforced)","items":{"type":"number"}},"x":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}},"target":{"type":"number"},"mu":{"type":"number","minimum":0,"maximum":2,"default":0.5,"description":"mu in (0, 2) exclusive (handler-enforced)"},"eps":{"type":"number","minimum":0,"default":1e-9,"description":"eps positive, exclusive of 0 (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "train".to_string(),
                 description: "Iterated update over samples [[x, target], ...]".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["weights","samples"],"additionalProperties":false,"properties":{"weights":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}},"samples":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2}},"mu":{"type":"number","minimum":0,"maximum":2,"default":0.5},"eps":{"type":"number","minimum":0,"default":1e-9}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":["weights","samples"],"additionalProperties":false,"properties":{"weights":{"type":"array","minItems":1,"maxItems":1000000,"description":"equal non-zero length to x; integers beyond 2^53 rejected (handler-enforced)","items":{"type":"number"}},"samples":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2}},"mu":{"type":"number","minimum":0,"maximum":2,"default":0.5,"description":"mu in (0, 2) exclusive (handler-enforced)"},"eps":{"type":"number","minimum":0,"default":1e-9,"description":"eps positive, exclusive of 0 (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

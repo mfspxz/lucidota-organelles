@@ -13,10 +13,12 @@
         "additionalProperties": false,
         "properties": {
           "alpha": {
+            "default": 0.2,
             "minimum": 0,
             "type": "number"
           },
           "lam": {
+            "default": 1.0,
             "minimum": 0,
             "type": "number"
           },
@@ -30,6 +32,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "probability"
     },
     {
@@ -38,14 +41,17 @@
         "additionalProperties": false,
         "properties": {
           "alpha": {
+            "default": 0.2,
             "minimum": 0,
             "type": "number"
           },
           "edges": {
+            "description": "passthrough values preserved; at most 100000 items and 10000000 total size budget (handler-enforced)",
             "maxItems": 100000,
             "type": "array"
           },
           "lam": {
+            "default": 1.0,
             "minimum": 0,
             "type": "number"
           },
@@ -66,6 +72,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "prune_edges"
     }
   ],

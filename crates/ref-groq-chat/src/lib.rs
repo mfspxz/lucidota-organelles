@@ -12,11 +12,54 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave100: bounded/masked error echo.
+/// Wave137: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave137: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave137: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -32,10 +75,17 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    // Wave137: missing vs null vs mistyped distinct; integers beyond
+    // 2^53 in magnitude would round silently through as_f64.
+    let v = field(input, key)?;
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
+    }
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -57,7 +107,7 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
@@ -78,10 +128,16 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key}: expected string, got {}", shape(v))))
+}
+/// Wave137: invisible-only text is blank (trim alone let extended
+/// invisibles pass as a non-blank prompt/system).
+fn nonblank(s: &str) -> bool {
+    s.chars()
+        .any(|c| !c.is_whitespace() && !c.is_control() && !is_invisible(c))
 }
 #[allow(dead_code)]
 fn sha256_hex(b: &[u8]) -> String {
@@ -95,8 +151,10 @@ fn sha256_hex(b: &[u8]) -> String {
 /// Wave100: canonical identity (non-blank, unpadded, <=4096 chars, no
 /// control/invisible/bidi characters minting lookalikes).
 fn canonical_id(s: &str) -> bool {
-    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 /// Wave100: iterative passthrough size accounting with early cap exit
 /// (strings/keys/numbers; structure counted per node).
@@ -123,9 +181,10 @@ fn value_size_capped(v: &Value, cap: usize) -> Option<usize> {
     Some(total)
 }
 fn messages_of(input: &Value) -> Result<Vec<Value>, OrganelleError> {
-    let msgs = input["messages"]
+    let msgs_v = field(input, "messages")?;
+    let msgs = msgs_v
         .as_array()
-        .ok_or_else(|| err("messages required (array)"))?;
+        .ok_or_else(|| err(format!("messages: expected array, got {}", shape(msgs_v))))?;
     if msgs.is_empty() {
         return Err(err("messages must be non-empty"));
     }
@@ -134,18 +193,36 @@ fn messages_of(input: &Value) -> Result<Vec<Value>, OrganelleError> {
     }
     let mut total_chars = 0usize;
     let mut total_extra = 0usize;
-    for m in msgs {
-        let role = m["role"]
-            .as_str()
-            .ok_or_else(|| err("message role required (string)"))?;
+    for (i, m) in msgs.iter().enumerate() {
+        if !m.is_object() {
+            return Err(err(format!(
+                "messages[{i}]: expected object, got {}",
+                shape(m)
+            )));
+        }
+        let role_v = m
+            .get("role")
+            .ok_or_else(|| err(format!("messages[{i}].role: missing required field")))?;
+        let role = role_v.as_str().ok_or_else(|| {
+            err(format!(
+                "messages[{i}].role: expected string, got {}",
+                shape(role_v)
+            ))
+        })?;
         // Wave100: invisible/bidi/unbounded roles mint lookalikes
         // beside the plain role (padded already refused wave66).
         if !canonical_id(role) {
             return Err(err("message role must be canonical identity"));
         }
-        let content = m["content"]
-            .as_str()
-            .ok_or_else(|| err("message content required (string)"))?;
+        let content_v = m
+            .get("content")
+            .ok_or_else(|| err(format!("messages[{i}].content: missing required field")))?;
+        let content = content_v.as_str().ok_or_else(|| {
+            err(format!(
+                "messages[{i}].content: expected string, got {}",
+                shape(content_v)
+            ))
+        })?;
         let n = content.chars().count();
         if n > 1_000_000 {
             return Err(err("message content capped at 1000000 chars"));
@@ -182,14 +259,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // not silently become "".
             let system = text_of(input, "system")?;
             let prompt = text_of(input, "prompt")?;
-            if prompt.trim().is_empty() {
+            if !nonblank(&prompt) {
                 return Err(err("prompt must be non-blank"));
             }
             if system.chars().count() > 1_000_000 || prompt.chars().count() > 1_000_000 {
                 return Err(err("system/prompt capped at 1000000 chars"));
             }
             let mut msgs = Vec::new();
-            if !system.trim().is_empty() {
+            if nonblank(&system) {
                 msgs.push(serde_json::json!({"role":"system","content":system}));
             }
             msgs.push(serde_json::json!({"role":"user","content":prompt}));
@@ -199,7 +276,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_keys(input, &["messages", "log_prompts"])?;
             let log = match input.get("log_prompts") {
                 None => false,
-                Some(v) => v.as_bool().ok_or_else(|| err("log_prompts must be bool"))?,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| err(format!("log_prompts must be bool, got {}", shape(v))))?,
             };
             let rows: Vec<Value> = messages_of(input)?
                 .iter()
@@ -248,22 +327,22 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "build_messages".to_string(),
                 description: "Build system+user messages".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["system","prompt"],"properties":{"system":{"type":"string","maxLength":1000000},"prompt":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["system","prompt"],"properties":{"system":{"type":"string","maxLength":1000000},"prompt":{"type":"string","maxLength":1000000,"description":"non-blank (invisible-only is blank; handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "message_receipts".to_string(),
                 description: "Per-message char count + sha256 receipts".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["messages"],"properties":{"messages":{"type":"array","minItems":1,"items":{"type":"object","required":["role","content"],"properties":{"role":{"type":"string","minLength":1,"maxLength":4096},"content":{"type":"string","maxLength":1000000}}},"maxItems":100000},"log_prompts":{"type":"boolean"}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["messages"],"properties":{"messages":{"type":"array","minItems":1,"description":"canonical role identity, total content at most 10000000 chars and extra-field passthrough at most 10000000 bytes (handler-enforced)","items":{"type":"object","required":["role","content"],"properties":{"role":{"type":"string","minLength":1,"maxLength":4096},"content":{"type":"string","maxLength":1000000}}},"maxItems":100000},"log_prompts":{"type":"boolean","default":false}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "payload".to_string(),
                 description: "Chat completions payload shape (API caller-applied)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model","messages"],"properties":{"model":{"type":"string","minLength":1,"maxLength":1000},"messages":{"type":"array","minItems":1,"items":{"type":"object","required":["role","content"],"properties":{"role":{"type":"string","minLength":1,"maxLength":4096},"content":{"type":"string","maxLength":1000000}}},"maxItems":100000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model","messages"],"properties":{"model":{"type":"string","minLength":1,"maxLength":1000},"messages":{"type":"array","minItems":1,"description":"canonical role identity, total content at most 10000000 chars and extra-field passthrough at most 10000000 bytes (handler-enforced)","items":{"type":"object","required":["role","content"],"properties":{"role":{"type":"string","minLength":1,"maxLength":4096},"content":{"type":"string","maxLength":1000000}}},"maxItems":100000}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

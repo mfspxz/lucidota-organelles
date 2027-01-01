@@ -1,143 +1,153 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "nl",
- "contracts": [
-  {
-   "description": "Dot product weights . x (equal non-zero lengths required)",
-   "input_schema": {
-    "additionalProperties": false,
-    "properties": {
-     "weights": {
-      "items": {
-       "type": "number"
-      },
-      "maxItems": 1000000,
-      "minItems": 1,
-      "type": "array"
-     },
-     "x": {
-      "items": {
-       "type": "number"
-      },
-      "maxItems": 1000000,
-      "minItems": 1,
-      "type": "array"
-     }
-    },
-    "required": [
-     "weights",
-     "x"
-    ],
-    "type": "object"
-   },
-   "op": "predict"
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
   },
-  {
-   "description": "One NLMS update; returns next weights and error",
-   "input_schema": {
-    "additionalProperties": false,
-    "properties": {
-     "eps": {
-      "default": 1e-09,
-      "minimum": 0,
-      "type": "number"
-     },
-     "mu": {
-      "default": 0.5,
-      "maximum": 2,
-      "minimum": 0,
-      "type": "number"
-     },
-     "target": {
-      "type": "number"
-     },
-     "weights": {
-      "items": {
-       "type": "number"
+  "codon": "nl",
+  "contracts": [
+    {
+      "description": "Dot product weights . x (equal non-zero lengths required)",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "weights": {
+            "description": "equal non-zero length to x; integers beyond 2^53 rejected (handler-enforced)",
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1000000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1000000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "weights",
+          "x"
+        ],
+        "type": "object"
       },
-      "maxItems": 1000000,
-      "minItems": 1,
-      "type": "array"
-     },
-     "x": {
-      "items": {
-       "type": "number"
-      },
-      "maxItems": 1000000,
-      "minItems": 1,
-      "type": "array"
-     }
+      "mutation_class": "read_only",
+      "op": "predict"
     },
-    "required": [
-     "weights",
-     "x",
-     "target"
-    ],
-    "type": "object"
-   },
-   "op": "update"
+    {
+      "description": "One NLMS update; returns next weights and error",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "eps": {
+            "default": 1e-09,
+            "description": "eps positive, exclusive of 0 (handler-enforced)",
+            "minimum": 0,
+            "type": "number"
+          },
+          "mu": {
+            "default": 0.5,
+            "description": "mu in (0, 2) exclusive (handler-enforced)",
+            "maximum": 2,
+            "minimum": 0,
+            "type": "number"
+          },
+          "target": {
+            "type": "number"
+          },
+          "weights": {
+            "description": "equal non-zero length to x; integers beyond 2^53 rejected (handler-enforced)",
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1000000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1000000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "weights",
+          "x",
+          "target"
+        ],
+        "type": "object"
+      },
+      "mutation_class": "read_only",
+      "op": "update"
+    },
+    {
+      "description": "Iterated update over samples [[x, target], ...]",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "eps": {
+            "default": 1e-09,
+            "description": "eps positive, exclusive of 0 (handler-enforced)",
+            "minimum": 0,
+            "type": "number"
+          },
+          "mu": {
+            "default": 0.5,
+            "description": "mu in (0, 2) exclusive (handler-enforced)",
+            "maximum": 2,
+            "minimum": 0,
+            "type": "number"
+          },
+          "samples": {
+            "items": {
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "weights": {
+            "description": "equal non-zero length to x; integers beyond 2^53 rejected (handler-enforced)",
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1000000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "weights",
+          "samples"
+        ],
+        "type": "object"
+      },
+      "mutation_class": "read_only",
+      "op": "train"
+    }
+  ],
+  "description": "Reference NLMS adaptive filter organelle (ALGOS nlms.py port)",
+  "name": "nlms",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
-  {
-   "description": "Iterated update over samples [[x, target], ...]",
-   "input_schema": {
-    "additionalProperties": false,
-    "properties": {
-     "eps": {
-      "default": 1e-09,
-      "minimum": 0,
-      "type": "number"
-     },
-     "mu": {
-      "default": 0.5,
-      "maximum": 2,
-      "minimum": 0,
-      "type": "number"
-     },
-     "samples": {
-      "items": {
-       "maxItems": 2,
-       "minItems": 2,
-       "type": "array"
-      },
-      "maxItems": 100000,
-      "type": "array"
-     },
-     "weights": {
-      "items": {
-       "type": "number"
-      },
-      "maxItems": 1000000,
-      "minItems": 1,
-      "type": "array"
-     }
-    },
-    "required": [
-     "weights",
-     "samples"
-    ],
-    "type": "object"
-   },
-   "op": "train"
-  }
- ],
- "description": "Reference NLMS adaptive filter organelle (ALGOS nlms.py port)",
- "name": "nlms",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }

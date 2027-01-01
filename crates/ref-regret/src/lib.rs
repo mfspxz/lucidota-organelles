@@ -14,11 +14,54 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave101: bounded/masked error echo.
+/// Wave137: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave137: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave137: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -34,17 +77,17 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    if input[key].as_u64().is_some_and(|u| u > (1u64 << 53))
-        || input[key]
-            .as_i64()
-            .is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    // Wave137: missing vs null vs mistyped distinct; integers beyond
+    // 2^53 in magnitude would round silently through as_f64.
+    let v = field(input, key)?;
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
     {
-        return Err(err("integer beyond exact f64 range"));
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
     }
-    input[key]
-        .as_f64()
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -66,7 +109,7 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = v
         .as_object()
-        .ok_or_else(|| err(format!("{what} object required")))?;
+        .ok_or_else(|| err(format!("{what} object required, got {}", shape(v))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {} in {what}", echo(k))));
     }
@@ -76,17 +119,20 @@ fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), Organelle
 /// Wave101: canonical identity (non-blank, unpadded, <=4096 chars, no
 /// control/invisible/bidi characters minting lookalikes).
 fn canonical_id(s: &str) -> bool {
-    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 pub struct Action {
     pub id: String,
     pub value: f64,
 }
 fn actions(input: &Value) -> Result<Vec<Action>, OrganelleError> {
-    let raw = input["actions"]
+    let raw_v = field(input, "actions")?;
+    let raw = raw_v
         .as_array()
-        .ok_or_else(|| err("actions array required"))?;
+        .ok_or_else(|| err(format!("actions: expected array, got {}", shape(raw_v))))?;
     if raw.len() > 100_000 {
         return Err(err("actions exceeds 100000"));
     }
@@ -102,14 +148,24 @@ fn actions(input: &Value) -> Result<Vec<Action>, OrganelleError> {
     }
     let mut seen = std::collections::HashSet::new();
     raw.iter()
-        .map(|a| {
+        .enumerate()
+        .map(|(i, a)| {
             check_fields(a, &["id", "expected_value", "cost", "risk"], "action")?;
-            // Wave101: invisible/bidi/unbounded ids evaded duplicate
-            // detection beside the plain id.
-            let id = a["id"]
+            // Wave101/137: invisible/bidi/unbounded ids (extended set
+            // included) evaded duplicate detection beside the plain id;
+            // missing vs null vs mistyped id are distinct.
+            let id_v = a
+                .get("id")
+                .ok_or_else(|| err(format!("actions[{i}].id: missing required field")))?;
+            let id = id_v
                 .as_str()
                 .filter(|s| canonical_id(s))
-                .ok_or_else(|| err("action id required (canonical identity string)"))?
+                .ok_or_else(|| {
+                    err(format!(
+                        "actions[{i}].id: expected canonical identity string, got {}",
+                        shape(id_v)
+                    ))
+                })?
                 .to_string();
             if !seen.insert(id.clone()) {
                 return Err(err(format!("duplicate action id {}", echo(&id))));
@@ -132,23 +188,33 @@ fn counterfactuals(
     // malformed field must not be skipped by the empty path.
     let mut cf: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
     if let Some(raw_cf) = input.get("counterfactuals") {
-        let list = raw_cf
-            .as_array()
-            .ok_or_else(|| err("counterfactuals array required"))?;
+        let list = raw_cf.as_array().ok_or_else(|| {
+            err(format!(
+                "counterfactuals: expected array, got {}",
+                shape(raw_cf)
+            ))
+        })?;
         if list.len() > 100_000 {
             return Err(err("counterfactuals exceeds 100000"));
         }
         let act_ids: std::collections::HashSet<&str> = acts.iter().map(|a| a.id.as_str()).collect();
-        for c in list {
+        for (i, c) in list.iter().enumerate() {
             check_fields(
                 c,
                 &["action_id", "outcome_value", "probability"],
                 "counterfactual",
             )?;
-            let id = c["action_id"]
-                .as_str()
-                .filter(|s| canonical_id(s))
-                .ok_or_else(|| err("counterfactual action_id required"))?;
+            let id_v = c.get("action_id").ok_or_else(|| {
+                err(format!(
+                    "counterfactuals[{i}].action_id: missing required field"
+                ))
+            })?;
+            let id = id_v.as_str().filter(|s| canonical_id(s)).ok_or_else(|| {
+                err(format!(
+                    "counterfactuals[{i}].action_id: expected canonical identity string, got {}",
+                    shape(id_v)
+                ))
+            })?;
             if !act_ids.contains(id) {
                 return Err(err(format!(
                     "counterfactual for unknown action {}",
@@ -178,9 +244,12 @@ fn check_counterfactuals_shape(input: &Value) -> Result<(), OrganelleError> {
     // must not be masked by action errors (wave67). Full validation
     // still happens in counterfactuals() once action ids are known.
     if let Some(raw_cf) = input.get("counterfactuals") {
-        let list = raw_cf
-            .as_array()
-            .ok_or_else(|| err("counterfactuals array required"))?;
+        let list = raw_cf.as_array().ok_or_else(|| {
+            err(format!(
+                "counterfactuals: expected array, got {}",
+                shape(raw_cf)
+            ))
+        })?;
         if list.len() > 100_000 {
             return Err(err("counterfactuals exceeds 100000"));
         }
@@ -256,15 +325,15 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "strategy".to_string(),
                 description: "Softmax weights over EV-cost-risk+counterfactual".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","expected_value"],"properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"expected_value":{"type":"number"},"cost":{"type":"number"},"risk":{"type":"number"}}}},"counterfactuals":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["action_id","outcome_value"],"properties":{"action_id":{"type":"string","minLength":1,"maxLength":4096},"outcome_value":{"type":"number"},"probability":{"type":"number","minimum":0,"maximum":1}}}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"array","maxItems":100000,"description":"canonical unique action ids, total id text at most 10000000 bytes (handler-enforced)","items":{"type":"object","additionalProperties":false,"required":["id","expected_value"],"properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"expected_value":{"type":"number"},"cost":{"type":"number","default":0.0},"risk":{"type":"number","default":0.0}}}},"counterfactuals":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["action_id","outcome_value"],"properties":{"action_id":{"type":"string","minLength":1,"maxLength":4096},"outcome_value":{"type":"number"},"probability":{"type":"number","minimum":0,"maximum":1,"default":1.0}}}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "rank".to_string(),
                 description: "Actions ranked by EV-cost-risk desc, id asc on ties".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","expected_value"],"properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"expected_value":{"type":"number"},"cost":{"type":"number"},"risk":{"type":"number"}}}},"counterfactuals":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["action_id","outcome_value"],"properties":{"action_id":{"type":"string","minLength":1,"maxLength":4096},"outcome_value":{"type":"number"},"probability":{"type":"number","minimum":0,"maximum":1}}}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"array","maxItems":100000,"description":"canonical unique action ids, total id text at most 10000000 bytes (handler-enforced)","items":{"type":"object","additionalProperties":false,"required":["id","expected_value"],"properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"expected_value":{"type":"number"},"cost":{"type":"number","default":0.0},"risk":{"type":"number","default":0.0}}}},"counterfactuals":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["action_id","outcome_value"],"properties":{"action_id":{"type":"string","minLength":1,"maxLength":4096},"outcome_value":{"type":"number"},"probability":{"type":"number","minimum":0,"maximum":1,"default":1.0}}}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
