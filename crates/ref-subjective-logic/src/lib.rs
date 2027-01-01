@@ -17,16 +17,73 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
-/// Wave100: bounded/masked error echo.
+/// Wave135: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave135: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave135: missing vs null vs mistyped are distinct error classes.
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
+#[allow(dead_code)]
+fn req_array<'a>(input: &'a Value, key: &str) -> Result<&'a Vec<Value>, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_array()
+        .ok_or_else(|| err(format!("{key}: expected array, got {}", shape(v))))
+}
+#[allow(dead_code)]
+fn req_object<'a>(
+    input: &'a Value,
+    key: &str,
+) -> Result<&'a serde_json::Map<String, Value>, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_object()
+        .ok_or_else(|| err(format!("{key}: expected object, got {}", shape(v))))
 }
 fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = v
         .as_object()
-        .ok_or_else(|| err(format!("{what} object required")))?;
+        .ok_or_else(|| err(format!("{what} object required, got {}", shape(v))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {} in {what}", echo(k))));
     }
@@ -56,9 +113,16 @@ pub fn parse_opinion(v: &Value, what: &str) -> Result<Opinion, OrganelleError> {
         &["belief", "disbelief", "uncertainty", "base_rate"],
         what,
     )?;
-    let get = |k: &str| {
-        v[k].as_f64()
-            .ok_or_else(|| err(format!("{what}.{k}: numeric required")))
+    let get = |k: &str| -> Result<f64, OrganelleError> {
+        let x = v
+            .get(k)
+            .ok_or_else(|| err(format!("{what}.{k}: missing required field")))?;
+        x.as_f64().ok_or_else(|| {
+            err(format!(
+                "{what}.{k}: expected finite number, got {}",
+                shape(x)
+            ))
+        })
     };
     let o = Opinion {
         b: get("belief")?,
@@ -161,16 +225,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "fuse" => {
             check_fields(input, &["a", "b"], "input")?;
-            let x = parse_opinion(&input["a"], "a")?;
-            let y = parse_opinion(&input["b"], "b")?;
+            let x = parse_opinion(field(input, "a")?, "a")?;
+            let y = parse_opinion(field(input, "b")?, "b")?;
             let f = fuse(x, y)?;
             Ok(serde_json::json!({"fused": f.to_json(),
                 "conflict": (x.b * y.d + x.d * y.b)}))
         }
         "discount" => {
             check_fields(input, &["trust", "opinion"], "input")?;
-            let t = parse_opinion(&input["trust"], "trust")?;
-            let o = parse_opinion(&input["opinion"], "opinion")?;
+            let t = parse_opinion(field(input, "trust")?, "trust")?;
+            let o = parse_opinion(field(input, "opinion")?, "opinion")?;
             Ok(serde_json::json!({"discounted": discount(t, o)?.to_json()}))
         }
         _ => Err(OrganelleError::not_found(format!(
@@ -190,15 +254,15 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "fuse".to_string(),
                 description: "Cumulative fusion of two binomial opinions".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"object","additionalProperties":false,"required":["belief","disbelief","uncertainty","base_rate"],"properties":{"belief":{"type":"number","minimum":0,"maximum":1},"disbelief":{"type":"number","minimum":0,"maximum":1},"uncertainty":{"type":"number","minimum":0,"maximum":1},"base_rate":{"type":"number","minimum":0,"maximum":1}}},"b":{"type":"object","additionalProperties":false,"required":["belief","disbelief","uncertainty","base_rate"],"properties":{"belief":{"type":"number","minimum":0,"maximum":1},"disbelief":{"type":"number","minimum":0,"maximum":1},"uncertainty":{"type":"number","minimum":0,"maximum":1},"base_rate":{"type":"number","minimum":0,"maximum":1}}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"object","description":"belief+disbelief+uncertainty sum to 1 within 1e-9 (handler-enforced)","additionalProperties":false,"required":["belief","disbelief","uncertainty","base_rate"],"properties":{"belief":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"disbelief":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"uncertainty":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"base_rate":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"}}},"b":{"type":"object","description":"belief+disbelief+uncertainty sum to 1 within 1e-9 (handler-enforced)","additionalProperties":false,"required":["belief","disbelief","uncertainty","base_rate"],"properties":{"belief":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"disbelief":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"uncertainty":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"base_rate":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"}}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "discount".to_string(),
                 description: "Trust-discount an opinion".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["trust","opinion"],"properties":{"trust":{"type":"object","additionalProperties":false,"required":["belief","disbelief","uncertainty","base_rate"],"properties":{"belief":{"type":"number","minimum":0,"maximum":1},"disbelief":{"type":"number","minimum":0,"maximum":1},"uncertainty":{"type":"number","minimum":0,"maximum":1},"base_rate":{"type":"number","minimum":0,"maximum":1}}},"opinion":{"type":"object","additionalProperties":false,"required":["belief","disbelief","uncertainty","base_rate"],"properties":{"belief":{"type":"number","minimum":0,"maximum":1},"disbelief":{"type":"number","minimum":0,"maximum":1},"uncertainty":{"type":"number","minimum":0,"maximum":1},"base_rate":{"type":"number","minimum":0,"maximum":1}}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["trust","opinion"],"properties":{"trust":{"type":"object","description":"belief+disbelief+uncertainty sum to 1 within 1e-9 (handler-enforced)","additionalProperties":false,"required":["belief","disbelief","uncertainty","base_rate"],"properties":{"belief":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"disbelief":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"uncertainty":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"base_rate":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"}}},"opinion":{"type":"object","description":"belief+disbelief+uncertainty sum to 1 within 1e-9 (handler-enforced)","additionalProperties":false,"required":["belief","disbelief","uncertainty","base_rate"],"properties":{"belief":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"disbelief":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"uncertainty":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"base_rate":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"}}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

@@ -14,54 +14,109 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave99: bounded/masked error echo.
+/// Wave135: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave135: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave135: missing vs null vs mistyped are distinct error classes.
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let arr = v.as_array().ok_or_else(|| err("number array required"))?;
-    if arr.len() > 1_000_000 {
-        return Err(err("number array capped at 1000000"));
+fn req_array<'a>(input: &'a Value, key: &str) -> Result<&'a Vec<Value>, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_array()
+        .ok_or_else(|| err(format!("{key}: expected array, got {}", shape(v))))
+}
+#[allow(dead_code)]
+fn req_object<'a>(
+    input: &'a Value,
+    key: &str,
+) -> Result<&'a serde_json::Map<String, Value>, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_object()
+        .ok_or_else(|| err(format!("{key}: expected object, got {}", shape(v))))
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name}: expected array, got {}", shape(v))))?;
+    if arr.len() > 1000000 {
+        return Err(err(format!("{name} out of range (cap 1000000)")));
     }
     arr.iter()
-        .map(|x| {
-            // Integers beyond 2^53 round through f64; distinct values
-            // looked identical. Reject (wave65, as ssim/auc/gini).
-            if let Some(u) = x.as_u64() {
-                if u > (1u64 << 53) {
-                    return Err(err("integer beyond exact f64 range"));
-                }
+        .enumerate()
+        .map(|(i, x)| {
+            if x.as_u64().is_some_and(|u| u > (1u64 << 53))
+                || x.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+            {
+                return Err(err(format!(
+                    "{name}[{i}]: integer beyond exact f64 range (2^53)"
+                )));
             }
-            if let Some(i) = x.as_i64() {
-                if i.unsigned_abs() > (1u64 << 53) {
-                    return Err(err("integer beyond exact f64 range"));
-                }
-            }
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+            x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}]: expected finite number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    let v = field(input, key)?;
+    // Integers beyond 2^53 round through f64; reject rather than
+    // silently accept the rounded value.
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
+    }
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -73,7 +128,7 @@ fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError>
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
-    let a = f64_list(v)?;
+    let a = f64_list(v, "point")?;
     if a.len() != 2 {
         return Err(err("point must be [x, y]"));
     }
@@ -86,16 +141,12 @@ fn canonical_id(s: &str) -> bool {
     !s.is_empty()
         && s.trim() == s
         && s.chars().count() <= 4096
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-        })
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
@@ -142,20 +193,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // Optional eps parsed first (wave65): mistyped eps must not
             // be masked by probability conversion errors.
             let eps = num_or(input, "eps", 1e-12)?;
+            let _ = req_array(input, "probabilities")?;
             Ok(serde_json::json!({"entropy": entropy(
-            &f64_list(&input["probabilities"])?, eps)?}))
+            &f64_list(&input["probabilities"], "probabilities")?, eps)?}))
         }
         "expected" => {
             check_keys(input, &["p_hit", "hit_state", "miss_state"])?;
+            let _ = req_array(input, "hit_state")?;
+            let _ = req_array(input, "miss_state")?;
             Ok(serde_json::json!({"expected_entropy": expected(
-            num(input, "p_hit")?, &f64_list(&input["hit_state"])?,
-            &f64_list(&input["miss_state"])?)?}))
+            num(input, "p_hit")?, &f64_list(&input["hit_state"], "hit_state")?,
+            &f64_list(&input["miss_state"], "miss_state")?)?}))
         }
         "best_action" => {
             check_keys(input, &["actions"])?;
-            let actions = input["actions"]
-                .as_object()
-                .ok_or_else(|| err("actions required"))?;
+            let actions = req_object(input, "actions")?;
             if actions.is_empty() || actions.len() > 100_000 {
                 return Err(err("actions out of range"));
             }
@@ -181,11 +233,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         "best_action: work budget total state elements at most 1000000 exceeded",
                     ));
                 }
-                let p = a[0]
-                    .as_f64()
-                    .filter(|f| f.is_finite())
-                    .ok_or_else(|| err("p_hit number required"))?;
-                let e = expected(p, &f64_list(&a[1])?, &f64_list(&a[2])?)?;
+                let p = a[0].as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                    err(format!(
+                        "p_hit: expected finite number, got {}",
+                        shape(&a[0])
+                    ))
+                })?;
+                let e = expected(
+                    p,
+                    &f64_list(&a[1], "hit_state")?,
+                    &f64_list(&a[2], "miss_state")?,
+                )?;
                 let cand = (e, name.clone());
                 if best.as_ref().map(|b| cand < *b).unwrap_or(true) {
                     best = Some(cand);
@@ -212,22 +270,22 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "entropy".to_string(),
                 description: "Normalized Shannon entropy (nats)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["probabilities"],"properties":{"probabilities":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number","minimum":0}},"eps":{"type":"number","minimum":0,"maximum":1}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["probabilities"],"properties":{"probabilities":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number","minimum":0},"description":"finite non-negative with positive mass, integers within 2^53 exact range (handler-enforced)"},"eps":{"type":"number","minimum":0,"maximum":1,"description":"finite in (0,1), default 1e-12 (handler-enforced exclusive bounds)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "expected".to_string(),
                 description: "Expected entropy under hit/miss".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["p_hit","hit_state","miss_state"],"properties":{"p_hit":{"type":"number","minimum":0,"maximum":1},"hit_state":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number","minimum":0}},"miss_state":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number","minimum":0}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["p_hit","hit_state","miss_state"],"properties":{"p_hit":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"hit_state":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number","minimum":0},"description":"finite non-negative with positive mass, integers within 2^53 exact range (handler-enforced)"},"miss_state":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number","minimum":0},"description":"finite non-negative with positive mass, integers within 2^53 exact range (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "best_action".to_string(),
                 description: "Action minimizing expected entropy".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"object","additionalProperties":{"type":"array","minItems":3,"maxItems":3}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"object","description":"canonical action names to [p_hit, hit_state, miss_state], total state elements at most 1000000 (handler-enforced)","additionalProperties":{"type":"array","minItems":3,"maxItems":3}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

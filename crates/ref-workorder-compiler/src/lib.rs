@@ -13,30 +13,106 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave100: bounded/masked error echo.
+/// Wave135: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave135: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave135: missing vs null vs mistyped are distinct error classes.
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+fn req_array<'a>(input: &'a Value, key: &str) -> Result<&'a Vec<Value>, OrganelleError> {
+    let v = field(input, key)?;
     v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+        .ok_or_else(|| err(format!("{key}: expected array, got {}", shape(v))))
+}
+#[allow(dead_code)]
+fn req_object<'a>(
+    input: &'a Value,
+    key: &str,
+) -> Result<&'a serde_json::Map<String, Value>, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_object()
+        .ok_or_else(|| err(format!("{key}: expected object, got {}", shape(v))))
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name}: expected array, got {}", shape(v))))?;
+    arr.iter()
+        .enumerate()
+        .map(|(i, x)| {
+            if x.as_u64().is_some_and(|u| u > (1u64 << 53))
+                || x.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+            {
+                return Err(err(format!(
+                    "{name}[{i}]: integer beyond exact f64 range (2^53)"
+                )));
+            }
+            x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}]: expected finite number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    let v = field(input, key)?;
+    // Integers beyond 2^53 round through f64; reject rather than
+    // silently accept the rounded value.
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
+    }
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -48,7 +124,7 @@ fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError>
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
-    let a = f64_list(v)?;
+    let a = f64_list(v, "point")?;
     if a.len() != 2 {
         return Err(err("point must be [x, y]"));
     }
@@ -86,7 +162,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = v
         .as_object()
-        .ok_or_else(|| err(format!("{what} object required")))?;
+        .ok_or_else(|| err(format!("{what} object required, got {}", shape(v))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {} in {what}", echo(k))));
     }
@@ -96,8 +172,10 @@ fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), Organelle
 /// Wave100: canonical identity (non-blank, unpadded, <=4096 chars, no
 /// control/invisible/bidi characters minting lookalikes).
 fn canonical_id(s: &str) -> bool {
-    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 /// Wave100: iterative passthrough size accounting with early cap exit
 /// (strings/keys/numbers; structure counted per node).
@@ -136,25 +214,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // workflows shape/cap errors (wave67).
             let batch_size = match input.get("batch_size") {
                 None => 8usize,
-                Some(v) => v
-                    .as_u64()
-                    .filter(|n| *n >= 1)
-                    .ok_or_else(|| err("batch_size must be a positive integer"))?
-                    as usize,
+                Some(v) => v.as_u64().filter(|n| *n >= 1).ok_or_else(|| {
+                    err(format!(
+                        "batch_size must be a positive integer, got {}",
+                        shape(v)
+                    ))
+                })? as usize,
             };
             for key in ["generated_at", "source_path"] {
                 if let Some(v) = input.get(key) {
                     if !v.is_null() && v.as_str().is_none() {
-                        return Err(err(format!("{key} must be a string")));
+                        return Err(err(format!(
+                            "{key}: expected string or null, got {}",
+                            shape(v)
+                        )));
                     }
                     if v.as_str().is_some_and(|s| s.chars().count() > 1_000_000) {
                         return Err(err(format!("{key} exceeds 1000000 chars")));
                     }
                 }
             }
-            let workflows_ref = input["workflows"]
-                .as_array()
-                .ok_or_else(|| err("workflows array required"))?;
+            let workflows_ref = req_array(input, "workflows")?;
             // Wave100: caps before clone; total passthrough size was
             // unbounded (and duplicated into batches).
             if workflows_ref.len() > 100_000 {
@@ -180,14 +260,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "latest" => {
             check_fields(input, &["candidates", "source_dir"], "input")?;
             // sorted(candidates, key=mtime)[-1]; stable for equal mtimes.
-            let cands = input["candidates"]
-                .as_array()
-                .ok_or_else(|| err("candidates array required"))?;
+            let cands = req_array(input, "candidates")?;
             let source_dir = match input.get("source_dir") {
                 None => "",
                 Some(v) => v
                     .as_str()
-                    .ok_or_else(|| err("source_dir must be a string"))?,
+                    .ok_or_else(|| err(format!("source_dir: expected string, got {}", shape(v))))?,
             };
             if cands.len() > 100_000 {
                 return Err(err("candidates exceeds 100000"));
@@ -202,24 +280,34 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // a missing/mistyped field must not silently sort as
             // epoch or surface as a null path.
             let mut parsed: Vec<(&Value, f64)> = Vec::with_capacity(cands.len());
-            for c in cands {
+            for (i, c) in cands.iter().enumerate() {
                 check_fields(c, &["path", "mtime"], "candidate")?;
-                let path = c["path"]
-                    .as_str()
-                    .filter(|s| canonical_id(s))
-                    .ok_or_else(|| err("candidate path required (canonical identity string)"))?;
+                let path_v = field(c, "path")
+                    .map_err(|_| err(format!("candidates[{i}].path: missing required field")))?;
+                let path = path_v.as_str().filter(|s| canonical_id(s)).ok_or_else(|| {
+                    err(format!(
+                        "candidates[{i}].path: expected canonical identity string, got {}",
+                        shape(path_v)
+                    ))
+                })?;
                 let _ = path;
-                if c["mtime"].as_u64().is_some_and(|u| u > (1u64 << 53))
-                    || c["mtime"]
+                let mtime_v = field(c, "mtime")
+                    .map_err(|_| err(format!("candidates[{i}].mtime: missing required field")))?;
+                if mtime_v.as_u64().is_some_and(|u| u > (1u64 << 53))
+                    || mtime_v
                         .as_i64()
                         .is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
                 {
-                    return Err(err("integer beyond exact f64 range"));
+                    return Err(err(format!(
+                        "candidates[{i}].mtime: integer beyond exact f64 range (2^53)"
+                    )));
                 }
-                let mtime = c["mtime"]
-                    .as_f64()
-                    .filter(|f| f.is_finite())
-                    .ok_or_else(|| err("candidate mtime required (finite number)"))?;
+                let mtime = mtime_v.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                    err(format!(
+                        "candidates[{i}].mtime: expected finite number, got {}",
+                        shape(mtime_v)
+                    ))
+                })?;
                 parsed.push((c, mtime));
             }
             let mut best = parsed[0];
@@ -251,15 +339,15 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "compile".to_string(),
                 description: "Batch workflows into Groq-safe batches".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["workflows"],"properties":{"workflows":{"type":"array","maxItems":100000},"batch_size":{"type":"integer","minimum":1},"generated_at":{"maxLength":1000000},"source_path":{"maxLength":1000000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["workflows"],"properties":{"workflows":{"type":"array","maxItems":100000,"description":"passthrough, total size capped at 10000000 bytes (handler-enforced)"},"batch_size":{"type":"integer","minimum":1,"description":"default 8 (handler-enforced)"},"generated_at":{"maxLength":1000000,"description":"string or null passthrough, default null (handler-enforced)"},"source_path":{"maxLength":1000000,"description":"string or null passthrough, default null (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "latest".to_string(),
                 description: "Latest gap workflow by mtime".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["candidates"],"properties":{"candidates":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["path","mtime"],"properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"mtime":{"type":"number"}}}},"source_dir":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["candidates"],"properties":{"candidates":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["path","mtime"],"properties":{"path":{"type":"string","minLength":1,"maxLength":4096,"description":"canonical identity, no control/invisible characters (handler-enforced)"},"mtime":{"type":"number","description":"finite, integers within 2^53 exact range (handler-enforced)"}}}},"source_dir":{"type":"string","maxLength":1000000,"description":"default empty (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

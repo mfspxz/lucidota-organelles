@@ -13,11 +13,13 @@
                 "additionalProperties": false,
                 "properties": {
                     "eps": {
+                        "description": "finite in (0,1), default 1e-12 (handler-enforced exclusive bounds)",
                         "maximum": 1,
                         "minimum": 0,
                         "type": "number"
                     },
                     "probabilities": {
+                        "description": "finite non-negative with positive mass, integers within 2^53 exact range (handler-enforced)",
                         "items": {
                             "minimum": 0,
                             "type": "number"
@@ -32,6 +34,7 @@
                 ],
                 "type": "object"
             },
+            "mutation_class": "read_only",
             "op": "entropy"
         },
         {
@@ -40,6 +43,7 @@
                 "additionalProperties": false,
                 "properties": {
                     "hit_state": {
+                        "description": "finite non-negative with positive mass, integers within 2^53 exact range (handler-enforced)",
                         "items": {
                             "minimum": 0,
                             "type": "number"
@@ -49,6 +53,7 @@
                         "type": "array"
                     },
                     "miss_state": {
+                        "description": "finite non-negative with positive mass, integers within 2^53 exact range (handler-enforced)",
                         "items": {
                             "minimum": 0,
                             "type": "number"
@@ -58,6 +63,7 @@
                         "type": "array"
                     },
                     "p_hit": {
+                        "description": "finite probability in [0,1] (handler-enforced)",
                         "maximum": 1,
                         "minimum": 0,
                         "type": "number"
@@ -70,6 +76,7 @@
                 ],
                 "type": "object"
             },
+            "mutation_class": "read_only",
             "op": "expected"
         },
         {
@@ -83,6 +90,7 @@
                             "minItems": 3,
                             "type": "array"
                         },
+                        "description": "canonical action names to [p_hit, hit_state, miss_state], total state elements at most 1000000 (handler-enforced)",
                         "type": "object"
                     }
                 },
@@ -91,6 +99,7 @@
                 ],
                 "type": "object"
             },
+            "mutation_class": "read_only",
             "op": "best_action"
         }
     ],

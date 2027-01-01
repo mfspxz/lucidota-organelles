@@ -1,113 +1,128 @@
 {
-  "authority": {
-    "declared_valence": "proven",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
-    "required_capability": null
-  },
-  "codon": "hb",
-  "contracts": [
-    {
-      "description": "Common-store update + dance duration (labelled composition)",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "alpha": {
-            "minimum": 0,
-            "type": "number"
-          },
-          "base": {
-            "minimum": 0,
-            "type": "number"
-          },
-          "beta": {
-            "minimum": 0,
-            "type": "number"
-          },
-          "dt": {
-            "minimum": 0,
-            "type": "number"
-          },
-          "gain": {
-            "minimum": 0,
-            "type": "number"
-          },
-          "inflow": {
-            "items": {
-              "minimum": 0,
-              "type": "number"
-            },
-            "maxItems": 1000000,
-            "type": "array"
-          },
-          "limit": {
-            "minimum": 0,
-            "type": "number"
-          },
-          "outflow": {
-            "items": {
-              "minimum": 0,
-              "type": "number"
-            },
-            "maxItems": 1000000,
-            "type": "array"
-          },
-          "store": {
-            "minimum": 0,
-            "type": "number"
-          }
-        },
-        "required": [
-          "store",
-          "inflow",
-          "outflow"
-        ],
-        "type": "object"
-      },
-      "op": "update"
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
     },
-    {
-      "description": "Dance duration from store delta",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "base": {
-            "minimum": 0,
-            "type": "number"
-          },
-          "delta_store": {
-            "type": "number"
-          },
-          "gain": {
-            "minimum": 0,
-            "type": "number"
-          },
-          "limit": {
-            "minimum": 0,
-            "type": "number"
-          }
+    "codon": "hb",
+    "contracts": [
+        {
+            "description": "Common-store update + dance duration (labelled composition)",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "alpha": {
+                        "description": "finite >= 0, default 1 (handler-enforced)",
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "base": {
+                        "description": "finite >= 0, default 1 (handler-enforced)",
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "beta": {
+                        "description": "finite >= 0, default 1 (handler-enforced)",
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "dt": {
+                        "description": "finite >= 0, default 1 (handler-enforced)",
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "gain": {
+                        "description": "finite >= 0, default 1 (handler-enforced)",
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "inflow": {
+                        "description": "finite non-negative, integers within 2^53 exact range (handler-enforced)",
+                        "items": {
+                            "minimum": 0,
+                            "type": "number"
+                        },
+                        "maxItems": 1000000,
+                        "type": "array"
+                    },
+                    "limit": {
+                        "description": "finite >= 0, default 10 (handler-enforced)",
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "outflow": {
+                        "description": "finite non-negative, integers within 2^53 exact range (handler-enforced)",
+                        "items": {
+                            "minimum": 0,
+                            "type": "number"
+                        },
+                        "maxItems": 1000000,
+                        "type": "array"
+                    },
+                    "store": {
+                        "description": "finite >= 0 (handler-enforced)",
+                        "minimum": 0,
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "store",
+                    "inflow",
+                    "outflow"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "update"
         },
-        "required": [
-          "delta_store"
-        ],
-        "type": "object"
-      },
-      "op": "dance"
-    }
-  ],
-  "description": "Reference honeybee store organelle (ALGOS honeybee_store.py port)",
-  "name": "honeybee",
-  "receipt_policy": {
-    "algorithm": "sha256",
-    "chain": true,
-    "content_addressed": true
-  },
-  "schema_version": "1",
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "version": "1.0.0"
+        {
+            "description": "Dance duration from store delta",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "base": {
+                        "description": "finite >= 0, default 1 (handler-enforced)",
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "delta_store": {
+                        "description": "finite (handler-enforced)",
+                        "type": "number"
+                    },
+                    "gain": {
+                        "description": "finite >= 0, default 1 (handler-enforced)",
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "limit": {
+                        "description": "finite >= 0, default 10 (handler-enforced)",
+                        "minimum": 0,
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "delta_store"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "dance"
+        }
+    ],
+    "description": "Reference honeybee store organelle (ALGOS honeybee_store.py port)",
+    "name": "honeybee",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }

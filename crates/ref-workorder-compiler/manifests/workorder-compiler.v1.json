@@ -1,93 +1,102 @@
 {
-  "authority": {
-    "declared_valence": "proven",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
-    "required_capability": null
-  },
-  "codon": "wc",
-  "contracts": [
-    {
-      "description": "Batch workflows into Groq-safe batches",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "batch_size": {
-            "minimum": 1,
-            "type": "integer"
-          },
-          "generated_at": {
-            "maxLength": 1000000
-          },
-          "source_path": {
-            "maxLength": 1000000
-          },
-          "workflows": {
-            "maxItems": 100000,
-            "type": "array"
-          }
-        },
-        "required": [
-          "workflows"
-        ],
-        "type": "object"
-      },
-      "op": "compile"
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
     },
-    {
-      "description": "Latest gap workflow by mtime",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "candidates": {
-            "items": {
-              "additionalProperties": false,
-              "properties": {
-                "mtime": {
-                  "type": "number"
+    "codon": "wc",
+    "contracts": [
+        {
+            "description": "Batch workflows into Groq-safe batches",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "batch_size": {
+                        "description": "default 8 (handler-enforced)",
+                        "minimum": 1,
+                        "type": "integer"
+                    },
+                    "generated_at": {
+                        "description": "string or null passthrough, default null (handler-enforced)",
+                        "maxLength": 1000000
+                    },
+                    "source_path": {
+                        "description": "string or null passthrough, default null (handler-enforced)",
+                        "maxLength": 1000000
+                    },
+                    "workflows": {
+                        "description": "passthrough, total size capped at 10000000 bytes (handler-enforced)",
+                        "maxItems": 100000,
+                        "type": "array"
+                    }
                 },
-                "path": {
-                  "maxLength": 4096,
-                  "minLength": 1,
-                  "type": "string"
-                }
-              },
-              "required": [
-                "path",
-                "mtime"
-              ],
-              "type": "object"
+                "required": [
+                    "workflows"
+                ],
+                "type": "object"
             },
-            "maxItems": 100000,
-            "minItems": 1,
-            "type": "array"
-          },
-          "source_dir": {
-            "maxLength": 1000000,
-            "type": "string"
-          }
+            "mutation_class": "read_only",
+            "op": "compile"
         },
-        "required": [
-          "candidates"
-        ],
-        "type": "object"
-      },
-      "op": "latest"
-    }
-  ],
-  "description": "Reference Groq workorder batch compiler (scripts/groq_workorder_compiler.py port)",
-  "name": "workorder-compiler",
-  "receipt_policy": {
-    "algorithm": "sha256",
-    "chain": true,
-    "content_addressed": true
-  },
-  "schema_version": "1",
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "version": "1.0.0"
+        {
+            "description": "Latest gap workflow by mtime",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "candidates": {
+                        "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                                "mtime": {
+                                    "description": "finite, integers within 2^53 exact range (handler-enforced)",
+                                    "type": "number"
+                                },
+                                "path": {
+                                    "description": "canonical identity, no control/invisible characters (handler-enforced)",
+                                    "maxLength": 4096,
+                                    "minLength": 1,
+                                    "type": "string"
+                                }
+                            },
+                            "required": [
+                                "path",
+                                "mtime"
+                            ],
+                            "type": "object"
+                        },
+                        "maxItems": 100000,
+                        "minItems": 1,
+                        "type": "array"
+                    },
+                    "source_dir": {
+                        "description": "default empty (handler-enforced)",
+                        "maxLength": 1000000,
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "candidates"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "latest"
+        }
+    ],
+    "description": "Reference Groq workorder batch compiler (scripts/groq_workorder_compiler.py port)",
+    "name": "workorder-compiler",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }

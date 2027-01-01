@@ -1,182 +1,204 @@
 {
-  "authority": {
-    "declared_valence": "proven",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
-    "required_capability": null
-  },
-  "codon": "sj",
-  "contracts": [
-    {
-      "description": "Cumulative fusion of two binomial opinions",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "a": {
-            "additionalProperties": false,
-            "properties": {
-              "base_rate": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              },
-              "belief": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              },
-              "disbelief": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              },
-              "uncertainty": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              }
-            },
-            "required": [
-              "belief",
-              "disbelief",
-              "uncertainty",
-              "base_rate"
-            ],
-            "type": "object"
-          },
-          "b": {
-            "additionalProperties": false,
-            "properties": {
-              "base_rate": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              },
-              "belief": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              },
-              "disbelief": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              },
-              "uncertainty": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              }
-            },
-            "required": [
-              "belief",
-              "disbelief",
-              "uncertainty",
-              "base_rate"
-            ],
-            "type": "object"
-          }
-        },
-        "required": [
-          "a",
-          "b"
-        ],
-        "type": "object"
-      },
-      "op": "fuse"
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
     },
-    {
-      "description": "Trust-discount an opinion",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "opinion": {
-            "additionalProperties": false,
-            "properties": {
-              "base_rate": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              },
-              "belief": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              },
-              "disbelief": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              },
-              "uncertainty": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              }
+    "codon": "sj",
+    "contracts": [
+        {
+            "description": "Cumulative fusion of two binomial opinions",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "a": {
+                        "additionalProperties": false,
+                        "description": "belief+disbelief+uncertainty sum to 1 within 1e-9 (handler-enforced)",
+                        "properties": {
+                            "base_rate": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            },
+                            "belief": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            },
+                            "disbelief": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            },
+                            "uncertainty": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            }
+                        },
+                        "required": [
+                            "belief",
+                            "disbelief",
+                            "uncertainty",
+                            "base_rate"
+                        ],
+                        "type": "object"
+                    },
+                    "b": {
+                        "additionalProperties": false,
+                        "description": "belief+disbelief+uncertainty sum to 1 within 1e-9 (handler-enforced)",
+                        "properties": {
+                            "base_rate": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            },
+                            "belief": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            },
+                            "disbelief": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            },
+                            "uncertainty": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            }
+                        },
+                        "required": [
+                            "belief",
+                            "disbelief",
+                            "uncertainty",
+                            "base_rate"
+                        ],
+                        "type": "object"
+                    }
+                },
+                "required": [
+                    "a",
+                    "b"
+                ],
+                "type": "object"
             },
-            "required": [
-              "belief",
-              "disbelief",
-              "uncertainty",
-              "base_rate"
-            ],
-            "type": "object"
-          },
-          "trust": {
-            "additionalProperties": false,
-            "properties": {
-              "base_rate": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              },
-              "belief": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              },
-              "disbelief": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              },
-              "uncertainty": {
-                "maximum": 1,
-                "minimum": 0,
-                "type": "number"
-              }
-            },
-            "required": [
-              "belief",
-              "disbelief",
-              "uncertainty",
-              "base_rate"
-            ],
-            "type": "object"
-          }
+            "mutation_class": "read_only",
+            "op": "fuse"
         },
-        "required": [
-          "trust",
-          "opinion"
-        ],
-        "type": "object"
-      },
-      "op": "discount"
-    }
-  ],
-  "description": "Josang subjective logic: cumulative fusion, trust discounting",
-  "name": "subjective-logic",
-  "receipt_policy": {
-    "algorithm": "sha256",
-    "chain": true,
-    "content_addressed": true
-  },
-  "schema_version": "1",
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "version": "1.0.0"
+        {
+            "description": "Trust-discount an opinion",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "opinion": {
+                        "additionalProperties": false,
+                        "description": "belief+disbelief+uncertainty sum to 1 within 1e-9 (handler-enforced)",
+                        "properties": {
+                            "base_rate": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            },
+                            "belief": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            },
+                            "disbelief": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            },
+                            "uncertainty": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            }
+                        },
+                        "required": [
+                            "belief",
+                            "disbelief",
+                            "uncertainty",
+                            "base_rate"
+                        ],
+                        "type": "object"
+                    },
+                    "trust": {
+                        "additionalProperties": false,
+                        "description": "belief+disbelief+uncertainty sum to 1 within 1e-9 (handler-enforced)",
+                        "properties": {
+                            "base_rate": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            },
+                            "belief": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            },
+                            "disbelief": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            },
+                            "uncertainty": {
+                                "description": "finite probability in [0,1] (handler-enforced)",
+                                "maximum": 1,
+                                "minimum": 0,
+                                "type": "number"
+                            }
+                        },
+                        "required": [
+                            "belief",
+                            "disbelief",
+                            "uncertainty",
+                            "base_rate"
+                        ],
+                        "type": "object"
+                    }
+                },
+                "required": [
+                    "trust",
+                    "opinion"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "discount"
+        }
+    ],
+    "description": "Josang subjective logic: cumulative fusion, trust discounting",
+    "name": "subjective-logic",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }

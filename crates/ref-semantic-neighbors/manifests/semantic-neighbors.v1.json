@@ -13,6 +13,7 @@
                 "additionalProperties": false,
                 "properties": {
                     "doc_id": {
+                        "description": "non-blank, no control/invisible characters, must be in documents (handler-enforced)",
                         "minLength": 1,
                         "type": "string"
                     },
@@ -25,9 +26,11 @@
                             "minItems": 1,
                             "type": "array"
                         },
+                        "description": "at most 100000 documents, non-blank ids without invisibles, finite vectors within 2^53 exact range (handler-enforced)",
                         "type": "object"
                     },
                     "k": {
+                        "description": "default 5 (handler-enforced)",
                         "minimum": 1,
                         "type": "integer"
                     }
@@ -38,6 +41,7 @@
                 ],
                 "type": "object"
             },
+            "mutation_class": "read_only",
             "op": "neighbors"
         },
         {
@@ -46,6 +50,7 @@
                 "additionalProperties": false,
                 "properties": {
                     "a": {
+                        "description": "finite, same length as b, integers within 2^53 exact range (handler-enforced)",
                         "items": {
                             "type": "number"
                         },
@@ -54,6 +59,7 @@
                         "type": "array"
                     },
                     "b": {
+                        "description": "finite, same length as a, integers within 2^53 exact range (handler-enforced)",
                         "items": {
                             "type": "number"
                         },
@@ -68,6 +74,7 @@
                 ],
                 "type": "object"
             },
+            "mutation_class": "read_only",
             "op": "cosine"
         }
     ],

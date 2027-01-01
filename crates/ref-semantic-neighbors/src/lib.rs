@@ -14,52 +14,106 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave98: bounded/masked error echo.
+/// Wave135: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave135: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave135: missing vs null vs mistyped are distinct error classes.
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+fn req_array<'a>(input: &'a Value, key: &str) -> Result<&'a Vec<Value>, OrganelleError> {
+    let v = field(input, key)?;
     v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
-        .map(|x| {
-            // Integers beyond 2^53 round through f64; distinct values
-            // looked identical. Reject (wave65, as ssim/auc/gini).
-            if let Some(u) = x.as_u64() {
-                if u > (1u64 << 53) {
-                    return Err(err("integer beyond exact f64 range"));
-                }
+        .ok_or_else(|| err(format!("{key}: expected array, got {}", shape(v))))
+}
+#[allow(dead_code)]
+fn req_object<'a>(
+    input: &'a Value,
+    key: &str,
+) -> Result<&'a serde_json::Map<String, Value>, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_object()
+        .ok_or_else(|| err(format!("{key}: expected object, got {}", shape(v))))
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name}: expected array, got {}", shape(v))))?;
+    arr.iter()
+        .enumerate()
+        .map(|(i, x)| {
+            if x.as_u64().is_some_and(|u| u > (1u64 << 53))
+                || x.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+            {
+                return Err(err(format!(
+                    "{name}[{i}]: integer beyond exact f64 range (2^53)"
+                )));
             }
-            if let Some(i) = x.as_i64() {
-                if i.unsigned_abs() > (1u64 << 53) {
-                    return Err(err("integer beyond exact f64 range"));
-                }
-            }
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+            x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}]: expected finite number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    let v = field(input, key)?;
+    // Integers beyond 2^53 round through f64; reject rather than
+    // silently accept the rounded value.
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
+    }
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -71,7 +125,7 @@ fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError>
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
-    let a = f64_list(v)?;
+    let a = f64_list(v, "point")?;
     if a.len() != 2 {
         return Err(err("point must be [x, y]"));
     }
@@ -81,7 +135,7 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
@@ -122,43 +176,55 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "cosine" => {
             check_keys(input, &["a", "b"])?;
+            let _ = req_array(input, "a")?;
+            let _ = req_array(input, "b")?;
             Ok(serde_json::json!({"cosine":
-            cosine_checked(&f64_list(&input["a"])?, &f64_list(&input["b"])?)?}))
+            cosine_checked(&f64_list(&input["a"], "a")?, &f64_list(&input["b"], "b")?)?}))
         }
         "neighbors" => {
             check_keys(input, &["documents", "doc_id", "k"])?;
             // Optional k parsed first: mistyped k must not be masked by
             // document shape/id errors (wave65).
-            let k = match input.get("k") {
-                None => 5usize,
-                Some(v) => v
-                    .as_u64()
-                    .filter(|k| *k >= 1)
-                    .ok_or_else(|| err("k must be a positive integer"))?
-                    as usize,
-            };
-            let docs = input["documents"]
-                .as_object()
-                .ok_or_else(|| err("documents object required"))?;
-            let doc_id = input["doc_id"]
+            let k =
+                match input.get("k") {
+                    None => 5usize,
+                    Some(v) => v.as_u64().filter(|k| *k >= 1).ok_or_else(|| {
+                        err(format!("k must be a positive integer, got {}", shape(v)))
+                    })? as usize,
+                };
+            let docs = req_object(input, "documents")?;
+            // Wave135: missing/null/mistyped distinct; extended
+            // invisibles rejected (spaced ids are pinned semantics).
+            let doc_id_v = field(input, "doc_id")?;
+            let doc_id = doc_id_v
                 .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| err("doc_id required (non-blank)"))?;
+                .filter(|s| {
+                    !s.trim().is_empty() && !s.chars().any(|c| c.is_control() || is_invisible(c))
+                })
+                .ok_or_else(|| {
+                    err(format!(
+                        "doc_id: expected non-blank string without invisibles, got {}",
+                        shape(doc_id_v)
+                    ))
+                })?;
             if docs.len() > 100_000 {
                 return Err(err("documents out of range"));
             }
-            if docs.keys().any(|d| d.trim().is_empty()) {
-                return Err(err("document ids must be non-blank"));
+            if docs.keys().any(|d| {
+                d.trim().is_empty() || d.chars().any(|c| c.is_control() || is_invisible(c))
+            }) {
+                return Err(err("document ids must be non-blank without invisibles"));
             }
             let v = f64_list(
                 docs.get(doc_id)
                     .ok_or_else(|| err("doc_id not in documents"))?,
+                "documents",
             )?;
             cosine_checked(&v, &v)?;
             let mut scored: Vec<(String, f64)> = Vec::new();
             for (d, w) in docs {
                 if d != doc_id {
-                    scored.push((d.clone(), cosine_checked(&v, &f64_list(w)?)?));
+                    scored.push((d.clone(), cosine_checked(&v, &f64_list(w, "documents")?)?));
                 }
             }
             scored.sort_by(|a, b| {
@@ -190,16 +256,16 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "neighbors".to_string(),
                 description: "Top-k cosine neighbors of doc_id among documents".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["documents","doc_id"],"properties":{"documents":{"type":"object","additionalProperties":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}}},"doc_id":{"type":"string","minLength":1},"k":{"type":"integer","minimum":1}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["documents","doc_id"],"properties":{"documents":{"type":"object","description":"at most 100000 documents, non-blank ids without invisibles, finite vectors within 2^53 exact range (handler-enforced)","additionalProperties":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}}},"doc_id":{"type":"string","minLength":1,"description":"non-blank, no control/invisible characters, must be in documents (handler-enforced)"},"k":{"type":"integer","minimum":1,"description":"default 5 (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "cosine".to_string(),
                 description: "Cosine similarity (equal-length non-zero vectors, scaled)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}},"b":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"},"description":"finite, same length as b, integers within 2^53 exact range (handler-enforced)"},"b":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"},"description":"finite, same length as a, integers within 2^53 exact range (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

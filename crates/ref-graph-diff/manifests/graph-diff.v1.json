@@ -1,84 +1,89 @@
 {
-  "authority": {
-    "declared_valence": "proven",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
-    "required_capability": null
-  },
-  "codon": "gx",
-  "contracts": [
-    {
-      "description": "Added/removed/changed/multiplicity diff of caller-supplied partitions",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "new": {
-            "additionalProperties": {
-              "additionalProperties": {
-                "items": {
-                  "maxLength": 4096,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "type": "object"
-            },
-            "type": "object"
-          },
-          "old": {
-            "additionalProperties": {
-              "additionalProperties": {
-                "items": {
-                  "maxLength": 4096,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "type": "object"
-            },
-            "type": "object"
-          }
-        },
-        "required": [
-          "old",
-          "new"
-        ],
-        "type": "object"
-      },
-      "op": "diff"
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
     },
-    {
-      "description": "Diff exit code convention",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "identical": {
-            "type": "boolean"
-          }
+    "codon": "gx",
+    "contracts": [
+        {
+            "description": "Added/removed/changed/multiplicity diff of caller-supplied partitions",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "new": {
+                        "additionalProperties": {
+                            "additionalProperties": {
+                                "items": {
+                                    "maxLength": 4096,
+                                    "minLength": 1,
+                                    "type": "string"
+                                },
+                                "type": "array"
+                            },
+                            "type": "object"
+                        },
+                        "description": "canonical colon-free partition/id/attr names, 100000 entry and 10000000 total-text caps (handler-enforced)",
+                        "type": "object"
+                    },
+                    "old": {
+                        "additionalProperties": {
+                            "additionalProperties": {
+                                "items": {
+                                    "maxLength": 4096,
+                                    "minLength": 1,
+                                    "type": "string"
+                                },
+                                "type": "array"
+                            },
+                            "type": "object"
+                        },
+                        "description": "canonical colon-free partition/id/attr names, 100000 entry and 10000000 total-text caps (handler-enforced)",
+                        "type": "object"
+                    }
+                },
+                "required": [
+                    "old",
+                    "new"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "diff"
         },
-        "required": [
-          "identical"
-        ],
-        "type": "object"
-      },
-      "op": "exit_code"
-    }
-  ],
-  "description": "Reference graph snapshot content-hash diff (diff.rs A42 port)",
-  "name": "graph-diff",
-  "receipt_policy": {
-    "algorithm": "sha256",
-    "chain": true,
-    "content_addressed": true
-  },
-  "schema_version": "1",
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "version": "1.0.0"
+        {
+            "description": "Diff exit code convention",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "identical": {
+                        "description": "maps to exit_code 0 if true, 2 if false (handler-enforced)",
+                        "type": "boolean"
+                    }
+                },
+                "required": [
+                    "identical"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "exit_code"
+        }
+    ],
+    "description": "Reference graph snapshot content-hash diff (diff.rs A42 port)",
+    "name": "graph-diff",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }
