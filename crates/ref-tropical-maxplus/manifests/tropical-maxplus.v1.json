@@ -8,11 +8,12 @@
   "codon": "tp",
   "contracts": [
     {
-      "description": "t_add/t_mul/t_matmul/t_polyval (null=-inf)",
+      "description": "t_add/t_mul/t_matmul/t_polyval; null means -inf; A and B same shape; integers within 2^53; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
           "A": {
+            "description": "null means -inf; A and B same shape; integers within 2^53",
             "items": {
               "maxItems": 100000,
               "type": "array"
@@ -45,10 +46,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "t_ops"
     },
     {
-      "description": "Tropical ReLU network eval",
+      "description": "Tropical ReLU network eval; integers within 2^53; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -98,10 +100,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "network_eval"
     },
     {
-      "description": "Breakpoints of max of lines",
+      "description": "Breakpoints of max of lines; x_range lo <= hi; integers within 2^53; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -135,10 +138,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "linear_regions"
     },
     {
-      "description": "Output bound at candidates",
+      "description": "Output bound at candidates; integers within 2^53; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -192,6 +196,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "verify_bound"
     }
   ],

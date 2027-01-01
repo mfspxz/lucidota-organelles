@@ -135,13 +135,60 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     })
 }
 
+/// Wave146: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave146: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -156,14 +203,16 @@ fn nz(x: f64) -> f64 {
 }
 
 fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = input["series"]
+    let sv = field(input, "series")?;
+    let a = sv
         .as_array()
-        .ok_or_else(|| err("series required"))?;
+        .ok_or_else(|| err(format!("series must be an array, got {}", shape(sv))))?;
     if a.len() > 1_000_000 {
         return Err(err("series too long"));
     }
     a.iter()
-        .map(|v| {
+        .enumerate()
+        .map(|(i, v)| {
             // Integer magnitude compared before f64 conversion.
             let exact = if let Some(u) = v.as_u64() {
                 (u <= 9_007_199_254_740_992).then_some(u as f64)
@@ -172,9 +221,12 @@ fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
             } else {
                 v.as_f64()
             };
-            exact
-                .filter(|x| x.is_finite())
-                .ok_or_else(|| err("series must be finite numbers"))
+            exact.filter(|x| x.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "series[{i}] must be a finite number (integers within 2^53), got {}",
+                    shape(v)
+                ))
+            })
         })
         .collect()
 }
@@ -182,6 +234,11 @@ fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
 pub fn median(mut v: Vec<f64>) -> f64 {
     if v.is_empty() {
         return 0.0;
+    }
+    // Wave146: NaN/inf silently sorted as Equal and returned a
+    // plausible median.
+    if v.iter().any(|x| !x.is_finite()) {
+        return f64::NAN;
     }
     v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = v.len();
@@ -210,6 +267,9 @@ pub fn median(mut v: Vec<f64>) -> f64 {
 pub fn robust_sigma(y: &[f64]) -> f64 {
     if y.len() < 2 {
         return 1.0;
+    }
+    if y.iter().any(|x| !x.is_finite()) {
+        return f64::NAN;
     }
     // Scale huge series first: diffs/deviations overflowed although
     // sigma itself is finite. Result rescaled; genuine overflow
@@ -283,14 +343,91 @@ pub fn bic_penalty(y: &[f64]) -> f64 {
     2.0 * sigma * sigma * (y.len() as f64).ln()
 }
 
+/// Wave146: triple-double prefix sums. Plain f64 prefixes cancelled
+/// genuine segment cost when an outlier first point defeated centring
+/// (segment [1e16, 1e16+2] cost spurious ~3.6e16 instead of 2);
+/// double-double resolution at 1e32 was still only ~4.
+type Td = [f64; 3];
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bb = s - a;
+    (s, (a - (s - bb)) + (b - bb))
+}
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    (p, a.mul_add(b, -p))
+}
+fn td_renorm(comps: &[f64]) -> Td {
+    // Grow-expansion insertion, then keep the 3 largest components.
+    let mut sorted: Vec<f64> = comps.iter().copied().filter(|c| *c != 0.0).collect();
+    sorted.sort_by(|a, b| b.abs().partial_cmp(&a.abs()).unwrap());
+    let mut out: Vec<f64> = Vec::new();
+    for c in sorted {
+        let mut q = c;
+        let mut next: Vec<f64> = Vec::new();
+        for o in out {
+            let (sum, e) = two_sum(q, o);
+            next.push(e);
+            q = sum;
+        }
+        next.push(q);
+        out = next.into_iter().filter(|x| *x != 0.0).collect();
+    }
+    out.sort_by(|a, b| b.abs().partial_cmp(&a.abs()).unwrap());
+    let mut td = [0.0; 3];
+    for (i, v) in out.into_iter().take(3).enumerate() {
+        td[i] = v;
+    }
+    td
+}
+fn td_add(a: Td, b: Td) -> Td {
+    td_renorm(&[a[0], a[1], a[2], b[0], b[1], b[2]])
+}
+fn td_add_f64(a: Td, b: f64) -> Td {
+    td_renorm(&[a[0], a[1], a[2], b])
+}
+fn td_sub(a: Td, b: Td) -> Td {
+    td_renorm(&[a[0], a[1], a[2], -b[0], -b[1], -b[2]])
+}
+fn td_square(a: Td) -> Td {
+    let mut comps = Vec::with_capacity(18);
+    for x in a {
+        for y in a {
+            let (p, e) = two_prod(x, y);
+            comps.push(p);
+            comps.push(e);
+        }
+    }
+    td_renorm(&comps)
+}
+fn td_div_f64(a: Td, d: f64) -> Td {
+    let q = a[0] / d;
+    let (p, e) = two_prod(q, d);
+    let r = td_renorm(&[a[0], a[1], a[2], -p, -e]);
+    let q2 = r[0] / d;
+    let (p2, e2) = two_prod(q2, d);
+    let r2 = td_renorm(&[r[0], r[1], r[2], -p2, -e2]);
+    td_renorm(&[q, q2, r2[0] / d])
+}
+fn prefix_sums(y: &[f64]) -> (Vec<Td>, Vec<Td>) {
+    let mut s1 = vec![[0.0; 3]; y.len() + 1];
+    let mut s2 = vec![[0.0; 3]; y.len() + 1];
+    for i in 0..y.len() {
+        s1[i + 1] = td_add_f64(s1[i], y[i]);
+        let (p, e) = two_prod(y[i], y[i]);
+        s2[i + 1] = td_add(s2[i], [p, e, 0.0]);
+    }
+    (s1, s2)
+}
 /// Segment cost C(s,t) for y[s..t] from prefix sums. Clamped at 0
 /// (float error can make a constant segment's cost tiny-negative).
-fn cost(s1: &[f64], s2: &[f64], s: usize, t: usize) -> f64 {
+fn cost(s1: &[Td], s2: &[Td], s: usize, t: usize) -> f64 {
     debug_assert!(s < t);
     let n = (t - s) as f64;
-    let sum = s1[t] - s1[s];
-    let sq = s2[t] - s2[s];
-    (sq - sum * sum / n).max(0.0)
+    let sum = td_sub(s1[t], s1[s]);
+    let sq = td_sub(s2[t], s2[s]);
+    let c = td_sub(sq, td_div_f64(td_square(sum), n));
+    (c[0] + c[1] + c[2]).max(0.0)
 }
 
 fn scaled_series(y: &[f64], penalty: f64) -> (Vec<f64>, f64, f64) {
@@ -346,12 +483,7 @@ fn pelt_inner(y: &[f64], cfg: &PeltConfig, eval_cap: Option<u64>) -> Option<Vec<
         return Some(vec![]);
     }
     let beta = cfg.penalty;
-    let mut s1 = vec![0.0; n + 1];
-    let mut s2 = vec![0.0; n + 1];
-    for i in 0..n {
-        s1[i + 1] = s1[i] + y[i];
-        s2[i + 1] = s2[i] + y[i] * y[i];
-    }
+    let (s1, s2) = prefix_sums(y);
     let mut evals: u64 = 0;
     // F[t] = optimal penalised cost of segmenting y[..t]; prev[t] = last cp.
     let mut f = vec![f64::INFINITY; n + 1];
@@ -424,12 +556,7 @@ pub fn pelt_bruteforce(y: &[f64], cfg: &PeltConfig) -> Vec<usize> {
         return vec![];
     }
     let beta = cfg.penalty;
-    let mut s1 = vec![0.0; n + 1];
-    let mut s2 = vec![0.0; n + 1];
-    for i in 0..n {
-        s1[i + 1] = s1[i] + y[i];
-        s2[i + 1] = s2[i] + y[i] * y[i];
-    }
+    let (s1, s2) = prefix_sums(y);
     let mut f = vec![f64::INFINITY; n + 1];
     let mut prev = vec![0usize; n + 1];
     f[0] = -beta;
@@ -475,12 +602,7 @@ pub fn total_cost(y: &[f64], cps: &[usize], penalty: f64) -> f64 {
     let (y_owned, penalty, scale) = scaled_series(y, penalty);
     let y = &y_owned[..];
     let n = y.len();
-    let mut s1 = vec![0.0; n + 1];
-    let mut s2 = vec![0.0; n + 1];
-    for i in 0..n {
-        s1[i + 1] = s1[i] + y[i];
-        s2[i + 1] = s2[i] + y[i] * y[i];
-    }
+    let (s1, s2) = prefix_sums(y);
     let mut total = 0.0;
     let mut prev = 0;
     for &cp in cps.iter().chain(std::iter::once(&n)) {
@@ -492,7 +614,10 @@ pub fn total_cost(y: &[f64], cps: &[usize], penalty: f64) -> f64 {
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     if op != "pelt" && op != "bruteforce" {
-        return Err(OrganelleError::not_found("unknown op".to_string()));
+        return Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        )));
     }
     check_fields(input, &["series", "penalty", "min_seg"])?;
     // Optionals first: mistyped penalty/min_seg were masked by a
@@ -511,7 +636,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let p = exact
                 .filter(|p| p.is_finite() && *p >= 0.0)
-                .ok_or_else(|| err("penalty must be a finite number >= 0"))?;
+                .ok_or_else(|| {
+                    err(format!(
+                        "penalty must be a finite number >= 0 (integers within 2^53), got {}",
+                        shape(v)
+                    ))
+                })?;
             Some(nz(p))
         }
     };
@@ -520,7 +650,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         Some(v) => {
             let m = v
                 .as_u64()
-                .ok_or_else(|| err("min_seg must be an integer"))?;
+                .ok_or_else(|| err(format!("min_seg must be an integer, got {}", shape(v))))?;
             if m == 0 || m > 100_000 {
                 return Err(err("min_seg must be in [1, 100000]"));
             }
@@ -572,17 +702,17 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "pelt".to_string(),
                 description:
-                    "PELT exact segmentation, L2 cost; penalty/min_seg optional (BIC default)"
+                    "PELT exact segmentation, L2 cost; penalty/min_seg optional (BIC penalty default); penalty >= 0; finite series; integers within 2^53; 10000000 work cap"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"penalty":{"type":"number","minimum":0},"min_seg":{"type":"integer","minimum":1,"maximum":100000,"default":2}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","description":"finite series; integers within 2^53; 10000000 work cap","maxItems":1000000,"items":{"type":"number"}},"penalty":{"type":"number","description":"penalty >= 0; BIC penalty default when omitted; integers within 2^53","minimum":0},"min_seg":{"type":"integer","minimum":1,"maximum":100000,"default":2}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "bruteforce".to_string(),
-                description: "Unpruned DP oracle, same cost/penalty".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"penalty":{"type":"number","minimum":0},"min_seg":{"type":"integer","minimum":1,"maximum":100000,"default":2}}}),
-                mutation_class: None,
+                description: "Unpruned DP oracle, same cost/penalty; penalty >= 0; finite series; integers within 2^53; 10000000 work cap".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","description":"finite series; integers within 2^53; 10000000 work cap","maxItems":1000000,"items":{"type":"number"}},"penalty":{"type":"number","description":"penalty >= 0; BIC penalty default when omitted; integers within 2^53","minimum":0},"min_seg":{"type":"integer","minimum":1,"maximum":100000,"default":2}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

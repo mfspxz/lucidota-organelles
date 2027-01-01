@@ -8,11 +8,12 @@
   "codon": "ep",
   "contracts": [
     {
-      "description": "WINEPI episode mining over day windows; config optional",
+      "description": "WINEPI episode mining over day windows; config optional; canonical unique type_names identity; epoch_secs within 2^53; type_idx in range; event day span <=36600; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
           "events": {
+            "description": "epoch_secs within 2^53; type_idx in range; event day span <=36600; 10000000 work cap",
             "items": {
               "items": {
                 "type": "integer"
@@ -37,6 +38,7 @@
             "type": "integer"
           },
           "type_names": {
+            "description": "canonical unique type_names identity",
             "items": {
               "maxLength": 4096,
               "minLength": 1,
@@ -59,6 +61,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "mine"
     }
   ],

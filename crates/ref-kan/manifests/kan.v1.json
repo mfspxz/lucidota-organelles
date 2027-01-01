@@ -8,7 +8,7 @@
   "codon": "ka",
   "contracts": [
     {
-      "description": "B-spline basis (Cox-de Boor)",
+      "description": "B-spline basis (Cox-de Boor); grid strictly increasing; integers within 2^53; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -41,10 +41,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "basis"
     },
     {
-      "description": "One KAN layer",
+      "description": "One KAN layer; grid strictly increasing; spline_weights shape (n_out,n_in,grid_size+k-2); integers within 2^53; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -98,10 +99,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "layer"
     },
     {
-      "description": "Compose KAN layers",
+      "description": "Compose KAN layers; grid strictly increasing; spline_weights shape (n_out,n_in,grid_size+k-2); integers within 2^53; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -169,10 +171,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "forward"
     },
     {
-      "description": "Zero-weight layer + uniform grid",
+      "description": "Zero-weight layer + uniform grid; grid_range lo < hi exclusive; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -217,6 +220,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "init_layer"
     }
   ],

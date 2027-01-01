@@ -8,11 +8,12 @@
   "codon": "o4",
   "contracts": [
     {
-      "description": "Symbol -> 1-based index and block",
+      "description": "Symbol -> 1-based index and block; canonical symbol identity; NFC",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
           "symbol": {
+            "description": "canonical symbol identity; NFC",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
@@ -23,14 +24,16 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "lookup"
     },
     {
-      "description": "Block -> symbols",
+      "description": "Block -> symbols; canonical symbol identity; NFC",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
           "name": {
+            "description": "canonical symbol identity; NFC",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
@@ -41,21 +44,25 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "block"
     },
     {
-      "description": "Symbol slice by offset/limit",
+      "description": "Symbol slice by offset/limit; offset beyond total returns empty; limit at most 414; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
           "limit": {
             "default": 414,
+            "description": "limit at most 414; integers within 2^53",
             "maximum": 414,
             "minimum": 0,
             "type": "integer"
           },
           "offset": {
             "default": 0,
+            "description": "offset beyond total returns empty; integers within 2^53",
+            "maximum": 9007199254740992,
             "minimum": 0,
             "type": "integer"
           }
@@ -63,6 +70,7 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "symbols"
     },
     {
@@ -73,6 +81,7 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "count"
     }
   ],

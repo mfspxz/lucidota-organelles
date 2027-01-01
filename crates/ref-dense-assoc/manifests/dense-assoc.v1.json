@@ -8,7 +8,7 @@
   "codon": "da",
   "contracts": [
     {
-      "description": "Modern Hopfield energy",
+      "description": "Modern Hopfield energy; beta in (0,1000000] exclusive; xi length matches M row length; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -25,6 +25,7 @@
           },
           "beta": {
             "default": 1,
+            "description": "beta in (0,1000000] exclusive; integers within 2^53",
             "maximum": 1000000,
             "minimum": 0,
             "type": "number"
@@ -43,10 +44,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "energy"
     },
     {
-      "description": "One retrieval update",
+      "description": "One retrieval update; beta in (0,1000000] exclusive; xi length matches M row length; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -63,6 +65,7 @@
           },
           "beta": {
             "default": 1,
+            "description": "beta in (0,1000000] exclusive; integers within 2^53",
             "maximum": 1000000,
             "minimum": 0,
             "type": "number"
@@ -81,10 +84,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "update"
     },
     {
-      "description": "Iterate update to convergence",
+      "description": "Iterate update to convergence; beta in (0,1000000] exclusive; tol in (0,1000000] exclusive; xi length matches M row length; integers within 2^53; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -101,6 +105,7 @@
           },
           "beta": {
             "default": 1,
+            "description": "beta in (0,1000000] exclusive; integers within 2^53",
             "maximum": 1000000,
             "minimum": 0,
             "type": "number"
@@ -113,6 +118,7 @@
           },
           "tol": {
             "default": 1e-06,
+            "description": "tol in (0,1000000] exclusive",
             "maximum": 1000000,
             "minimum": 0,
             "type": "number"
@@ -131,6 +137,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "retrieve"
     },
     {
@@ -149,10 +156,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "capacity"
     },
     {
-      "description": "Attention as Hopfield",
+      "description": "Attention as Hopfield; beta in (0,1000000] exclusive; integers within 2^53; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -190,6 +198,7 @@
             "type": "array"
           },
           "beta": {
+            "description": "beta in (0,1000000] exclusive; integers within 2^53",
             "maximum": 1000000,
             "minimum": 0,
             "type": "number"
@@ -202,6 +211,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "attention"
     },
     {
@@ -238,6 +248,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "store_patterns"
     }
   ],

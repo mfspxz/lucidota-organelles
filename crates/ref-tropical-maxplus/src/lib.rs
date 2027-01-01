@@ -13,13 +13,61 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave146: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave146: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -59,24 +107,38 @@ fn no_pos_inf(v: &[f64], what: &str) -> Result<(), OrganelleError> {
 }
 
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+fn f64_list_named(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     if a.len() > 100_000 {
-        return Err(err("number array exceeds 100000 entries"));
+        return Err(err(format!("{name} exceeds 100000 entries")));
     }
     a.iter()
-        .map(|x| {
-            exact(x)
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+        .enumerate()
+        .map(|(i, x)| {
+            exact(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}] must be a finite number (integers within 2^53), got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    f64_list_named(v, "value")
+}
+#[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact(&input[key])
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key} must be a finite number (integers within 2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -97,20 +159,28 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let raw = v
-        .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
-    // Borrowed shape cap before converting any entry.
-    if raw.len() > 100_000
-        || raw
-            .iter()
-            .map(|r| r.as_array().map_or(0, |a| a.len()))
-            .sum::<usize>()
-            > 100_000
-    {
-        return Err(err("matrix exceeds 100000 elements"));
+    matrix_named(v, "matrix")
+}
+fn matrix_named(v: &Value, name: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    let raw = v.as_array().ok_or_else(|| {
+        err(format!(
+            "{name} must be a matrix (array of number arrays), got {}",
+            shape(v)
+        ))
+    })?;
+    // Borrowed shape cap before converting any entry (saturating:
+    // Wave146 plain sum could wrap on direct-API construction).
+    let total = raw
+        .iter()
+        .map(|r| r.as_array().map_or(0, |a| a.len()))
+        .fold(0usize, usize::saturating_add);
+    if raw.len() > 100_000 || total > 100_000 {
+        return Err(err(format!("{name} exceeds 100000 elements")));
     }
-    raw.iter().map(f64_list).collect()
+    raw.iter()
+        .enumerate()
+        .map(|(i, r)| f64_list_named(r, &format!("{name}[{i}]")))
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -162,35 +232,55 @@ fn norm(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
+#[allow(dead_code)]
 fn f64_list_inf(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = v
-        .as_array()
-        .ok_or_else(|| err("number/null array required"))?;
+    f64_list_inf_named(v, "value")
+}
+fn f64_list_inf_named(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v.as_array().ok_or_else(|| {
+        err(format!(
+            "{name} must be a number/null array, got {}",
+            shape(v)
+        ))
+    })?;
     if a.len() > 100_000 {
-        return Err(err("number/null array exceeds 100000 entries"));
+        return Err(err(format!("{name} exceeds 100000 entries")));
     }
     a.iter()
-        .map(|x| {
+        .enumerate()
+        .map(|(i, x)| {
             if x.is_null() {
                 Ok(f64::NEG_INFINITY)
             } else {
-                exact(x).ok_or_else(|| err("number/null required"))
+                exact(x).ok_or_else(|| {
+                    err(format!(
+                        "{name}[{i}] must be a number/null (integers within 2^53), got {}",
+                        shape(x)
+                    ))
+                })
             }
         })
         .collect()
 }
+#[allow(dead_code)]
 fn matrix_inf(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let raw = v.as_array().ok_or_else(|| err("matrix required"))?;
-    if raw.len() > 100_000
-        || raw
-            .iter()
-            .map(|r| r.as_array().map_or(0, |a| a.len()))
-            .sum::<usize>()
-            > 100_000
-    {
-        return Err(err("matrix exceeds 100000 elements"));
+    matrix_inf_named(v, "matrix")
+}
+fn matrix_inf_named(v: &Value, name: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    let raw = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be a matrix, got {}", shape(v))))?;
+    let total = raw
+        .iter()
+        .map(|r| r.as_array().map_or(0, |a| a.len()))
+        .fold(0usize, usize::saturating_add);
+    if raw.len() > 100_000 || total > 100_000 {
+        return Err(err(format!("{name} exceeds 100000 elements")));
     }
-    raw.iter().map(f64_list_inf).collect()
+    raw.iter()
+        .enumerate()
+        .map(|(i, r)| f64_list_inf_named(r, &format!("{name}[{i}]")))
+        .collect()
 }
 fn json_inf(v: &[f64]) -> Value {
     serde_json::json!(v
@@ -218,9 +308,10 @@ fn t_matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
 }
 type Layers = Vec<(Vec<Vec<f64>>, Vec<f64>)>;
 fn layers_of(input: &Value) -> Result<Layers, OrganelleError> {
-    let layers = input["layers"]
+    let layers_v = field(input, "layers")?;
+    let layers = layers_v
         .as_array()
-        .ok_or_else(|| err("layers required"))?;
+        .ok_or_else(|| err(format!("layers must be an array, got {}", shape(layers_v))))?;
     if layers.len() > 100_000 {
         return Err(err("layers exceeds 100000 entries"));
     }
@@ -231,19 +322,29 @@ fn layers_of(input: &Value) -> Result<Layers, OrganelleError> {
             let w: usize = l["W"].as_array().map_or(0, |rows| {
                 rows.iter()
                     .map(|r| r.as_array().map_or(0, |a| a.len()))
-                    .sum()
+                    .fold(0usize, usize::saturating_add)
             });
-            w + l["b"].as_array().map_or(0, |a| a.len())
+            w.saturating_add(l["b"].as_array().map_or(0, |a| a.len()))
         })
-        .sum();
+        .fold(0usize, usize::saturating_add);
     if total > 10_000_000 {
         return Err(err("network work exceeds cap"));
     }
     layers
         .iter()
-        .map(|l| {
+        .enumerate()
+        .map(|(i, l)| {
+            if !l.is_object() {
+                return Err(err(format!(
+                    "layers[{i}] must be an object, got {}",
+                    shape(l)
+                )));
+            }
             check_fields(l, &["W", "b"])?;
-            Ok((matrix(&l["W"])?, f64_list(&l["b"])?))
+            Ok((
+                matrix_named(field(l, "W")?, &format!("layers[{i}].W"))?,
+                f64_list_named(field(l, "b")?, &format!("layers[{i}].b"))?,
+            ))
         })
         .collect()
 }
@@ -255,7 +356,7 @@ fn rectangular(m: &[Vec<f64>], what: &str) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
-fn network_eval(
+fn network_eval_direct(
     x: &[f64],
     layers: &[(Vec<Vec<f64>>, Vec<f64>)],
 ) -> Result<Vec<f64>, OrganelleError> {
@@ -306,6 +407,74 @@ fn network_eval(
     }
     Ok(h)
 }
+/// Wave146: intermediate h overflowed to inf, then a later layer's
+/// negative weight cancelled it to a finite true output, which was
+/// rejected. Exponent-tracked fallback: h = mantissa * 2^e, each
+/// layer evaluated at a common exponent. Direct path unchanged when
+/// finite (pinned semantics preserved).
+fn scale_pow2(v: f64, e: i32) -> f64 {
+    let half = e / 2;
+    v * (2f64).powi(half) * (2f64).powi(e - half)
+}
+fn network_eval_scaled(
+    x: &[f64],
+    layers: &[(Vec<Vec<f64>>, Vec<f64>)],
+) -> Result<Vec<f64>, OrganelleError> {
+    fn normalize(mut m: Vec<f64>, e: i32) -> (Vec<f64>, i32) {
+        let mx = m.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        if mx == 0.0 || !mx.is_finite() {
+            return (m, e);
+        }
+        let k = mx.log2().floor() as i32;
+        for v in m.iter_mut() {
+            *v = scale_pow2(*v, -k);
+        }
+        (m, e + k)
+    }
+    let (mut m, mut e) = normalize(x.to_vec(), 0);
+    for (w, b) in layers {
+        let wmax = w
+            .iter()
+            .flatten()
+            .chain(b.iter())
+            .fold(0.0f64, |a, v| a.max(v.abs()));
+        let we = if wmax > 0.0 {
+            wmax.log2().floor() as i32
+        } else {
+            i32::MIN / 2
+        };
+        let big_e = e.max(we);
+        let h: Vec<f64> = m.iter().map(|v| scale_pow2(*v, e - big_e)).collect();
+        let z: Vec<f64> = w
+            .iter()
+            .zip(b)
+            .map(|(row, bi)| {
+                let t = row
+                    .iter()
+                    .zip(&h)
+                    .map(|(wij, hj)| scale_pow2(*wij, -big_e) + hj)
+                    .fold(f64::NEG_INFINITY, f64::max)
+                    + scale_pow2(*bi, -big_e);
+                t.max(0.0)
+            })
+            .collect();
+        let (m2, e2) = normalize(z, big_e);
+        m = m2;
+        e = e2;
+    }
+    Ok(m.iter().map(|v| scale_pow2(*v, e)).collect())
+}
+fn network_eval(
+    x: &[f64],
+    layers: &[(Vec<Vec<f64>>, Vec<f64>)],
+) -> Result<Vec<f64>, OrganelleError> {
+    let out = network_eval_direct(x, layers)?;
+    if out.iter().all(|v| v.is_finite()) {
+        Ok(out)
+    } else {
+        network_eval_scaled(x, layers)
+    }
+}
 fn linear_regions(w: &[f64], b: &[f64], x_min: f64, x_max: f64) -> Vec<f64> {
     let mut pts = Vec::new();
     for i in 0..w.len() {
@@ -343,8 +512,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "t_ops" => {
             check_fields(input, &["A", "B", "coeffs", "x"])?;
-            let a = matrix_inf(&input["A"])?;
-            let b = matrix_inf(&input["B"])?;
+            let a = matrix_inf_named(field(input, "A")?, "A")?;
+            let b = matrix_inf_named(field(input, "B")?, "B")?;
             rectangular(&a, "A")?;
             rectangular(&b, "B")?;
             if a.len() != b.len()
@@ -355,8 +524,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if a.first().map_or(0, |r| r.len()) != b.len() {
                 return Err(err("A columns must match B rows for t_matmul"));
             }
-            let coeffs = f64_list_inf(&input["coeffs"])?;
-            let xs = f64_list_inf(&input["x"])?;
+            let coeffs = f64_list_inf_named(field(input, "coeffs")?, "coeffs")?;
+            let xs = f64_list_inf_named(field(input, "x")?, "x")?;
             if a.is_empty() || a.iter().any(|r| r.is_empty()) || coeffs.is_empty() || xs.is_empty()
             {
                 return Err(err("A, coeffs and x must be non-empty"));
@@ -418,7 +587,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "network_eval" => {
             check_fields(input, &["x", "layers"])?;
-            let x = f64_list(&input["x"])?;
+            let x = f64_list_named(field(input, "x")?, "x")?;
             let layers = layers_of(input)?;
             if x.is_empty() || layers.is_empty() {
                 return Err(err("x and layers must be non-empty"));
@@ -432,11 +601,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "linear_regions" => {
             check_fields(input, &["W", "b", "x_range"])?;
-            let range = f64_list(&input["x_range"])?;
+            let w = f64_list_named(field(input, "W")?, "W")?;
+            let b = f64_list_named(field(input, "b")?, "b")?;
+            let range = f64_list_named(field(input, "x_range")?, "x_range")?;
             if range.len() != 2 || range[0] > range[1] {
                 return Err(err("x_range must be [lo, hi] with lo <= hi"));
             }
-            let (w, b) = (f64_list(&input["W"])?, f64_list(&input["b"])?);
             if w.len() != b.len() {
                 return Err(err("W and b must have the same length"));
             }
@@ -488,7 +658,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"within_bound": ok,
                 "candidates": candidates}))
         }
-        _ => Err(OrganelleError::not_found("unknown op".to_string())),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -503,30 +676,30 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "t_ops".to_string(),
-                description: "t_add/t_mul/t_matmul/t_polyval (null=-inf)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["A","B","coeffs","x"],"properties":{"A":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000}},"B":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000}},"coeffs":{"type":"array","maxItems":100000},"x":{"type":"array","maxItems":100000}}}),
-                mutation_class: None,
+                description: "t_add/t_mul/t_matmul/t_polyval; null means -inf; A and B same shape; integers within 2^53; 10000000 work cap".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["A","B","coeffs","x"],"properties":{"A":{"type":"array","description":"null means -inf; A and B same shape; integers within 2^53","maxItems":100000,"items":{"type":"array","maxItems":100000}},"B":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000}},"coeffs":{"type":"array","maxItems":100000},"x":{"type":"array","maxItems":100000}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "network_eval".to_string(),
-                description: "Tropical ReLU network eval".to_string(),
+                description: "Tropical ReLU network eval; integers within 2^53; 10000000 work cap".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","layers"],"properties":{"x":{"type":"array","maxItems":100000,"items":{"type":"number"}},"layers":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["W","b"],"properties":{"W":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"b":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "linear_regions".to_string(),
-                description: "Breakpoints of max of lines".to_string(),
+                description: "Breakpoints of max of lines; x_range lo <= hi; integers within 2^53; 10000000 work cap".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["W","b","x_range"],"properties":{"W":{"type":"array","maxItems":100000,"items":{"type":"number"}},"b":{"type":"array","maxItems":100000,"items":{"type":"number"}},"x_range":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "verify_bound".to_string(),
-                description: "Output bound at candidates".to_string(),
+                description: "Output bound at candidates; integers within 2^53; 10000000 work cap".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["layers","x_min","x_max","y_bound"],"properties":{"layers":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["W","b"],"properties":{"W":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"b":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}},"x_min":{"type":"number"},"x_max":{"type":"number"},"y_bound":{"type":"number"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

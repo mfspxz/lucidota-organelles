@@ -13,8 +13,7 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 fn bad_identity_char(c: char) -> bool {
     // Wave109: type names rejected only C0/DEL control, so C1 and
     // bidi/invisible lookalikes passed as distinct types.
-    c.is_control()
-        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    c.is_control() || is_invisible(c)
 }
 fn candidate_space(n_types: usize, max_len: usize) -> usize {
     let mut total: usize = 0;
@@ -26,14 +25,60 @@ fn candidate_space(n_types: usize, max_len: usize) -> usize {
     total
 }
 
+/// Wave146: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave146: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            let _ = k;
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -184,6 +229,24 @@ pub fn mine_episodes(
     if last_day - first_day > 36_600 {
         return (vec![], 0);
     }
+    // Wave146: duplicate/blank/invisible type names emitted
+    // duplicate-identity episodes via the direct API (handler already
+    // rejected them); window-entry work was unbounded direct.
+    {
+        let mut seen = std::collections::HashSet::new();
+        if type_names.iter().any(|t| {
+            t.trim().is_empty()
+                || *t != t.trim()
+                || t.chars().any(bad_identity_char)
+                || !seen.insert(t.clone())
+        }) {
+            return (vec![], 0);
+        }
+    }
+    let per_event = cfg.window_days.min(last_day - first_day + 1).max(0) as usize;
+    if events.len().saturating_mul(per_event) > 10_000_000 {
+        return (vec![], 0);
+    }
     let mut sorted = events.to_vec();
     sorted.sort_by_key(|e| e.epoch_secs);
     let (windows, _) = build_windows(&sorted, cfg.window_days);
@@ -315,7 +378,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     None => Ok(default),
                     Some(v) => v
                         .as_i64()
-                        .ok_or_else(|| err(format!("{key} must be an integer"))),
+                        .ok_or_else(|| err(format!("{key} must be an integer, got {}", shape(v)))),
                 }
             };
             let window_days = opt_i64("window_days", d.window_days)?;
@@ -331,15 +394,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("max_len must be 1..10"));
             }
             // Shape cap on borrowed input before cloning/validating entries.
-            let type_names_raw = input["type_names"]
-                .as_array()
-                .ok_or_else(|| err("type_names required"))?;
+            let type_names_v = field(input, "type_names")?;
+            let type_names_raw = type_names_v.as_array().ok_or_else(|| {
+                err(format!(
+                    "type_names must be an array, got {}",
+                    shape(type_names_v)
+                ))
+            })?;
             if type_names_raw.is_empty() || type_names_raw.len() > 32 {
                 return Err(err("type_names must have 1..32 entries (u32 mask)"));
             }
             let type_names: Vec<String> = type_names_raw
                 .iter()
-                .map(|v| {
+                .enumerate()
+                .map(|(i, v)| {
                     v.as_str()
                         .filter(|t| {
                             !t.trim().is_empty()
@@ -348,7 +416,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                                 && !t.chars().any(bad_identity_char)
                         })
                         .map(String::from)
-                        .ok_or_else(|| err("type_names must be non-blank strings <=4096 chars, no control characters"))
+                        .ok_or_else(|| {
+                            err(format!(
+                                "type_names[{i}] must be a non-blank canonical string <=4096 chars, got {}",
+                                shape(v)
+                            ))
+                        })
                 })
                 .collect::<Result<_, OrganelleError>>()?;
             {
@@ -357,22 +430,43 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("type_names entries must be unique"));
                 }
             }
-            let events_raw = input["events"]
+            let events_v = field(input, "events")?;
+            let events_raw = events_v
                 .as_array()
-                .ok_or_else(|| err("events required"))?;
+                .ok_or_else(|| err(format!("events must be an array, got {}", shape(events_v))))?;
             if events_raw.len() > 100_000 {
                 return Err(err("events exceeds 100000 entries"));
             }
             let events: Vec<Event> = events_raw
                 .iter()
-                .map(|e| {
-                    let a = e
-                        .as_array()
-                        .filter(|a| a.len() == 2)
-                        .ok_or_else(|| err("event must be [epoch_secs,type_idx]"))?;
+                .enumerate()
+                .map(|(i, e)| {
+                    let a = e.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                        err(format!(
+                            "events[{i}] must be [epoch_secs,type_idx], got {}",
+                            shape(e)
+                        ))
+                    })?;
+                    // Wave146: epoch_secs beyond 2^53 accepted (silent
+                    // rounding for JSON consumers).
+                    let epoch_secs = a[0]
+                        .as_i64()
+                        .filter(|v| v.unsigned_abs() <= 9_007_199_254_740_992)
+                        .ok_or_else(|| {
+                            err(format!(
+                                "events[{i}][0] epoch_secs within 2^53 integer required, got {}",
+                                shape(&a[0])
+                            ))
+                        })?;
+                    let type_idx = a[1].as_u64().ok_or_else(|| {
+                        err(format!(
+                            "events[{i}][1] type_idx integer required, got {}",
+                            shape(&a[1])
+                        ))
+                    })? as usize;
                     Ok(Event {
-                        epoch_secs: a[0].as_i64().ok_or_else(|| err("epoch_secs int"))?,
-                        type_idx: a[1].as_u64().ok_or_else(|| err("type_idx int"))? as usize,
+                        epoch_secs,
+                        type_idx,
                         tz_unknown: false,
                     })
                 })
@@ -437,7 +531,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "total_windows": total_windows, "n_events": events.len()}),
             )
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -450,9 +547,9 @@ pub fn manifest() -> OrganelleManifest {
         description: "Reference episode mining organelle (inventory A33)".to_string(),
         contracts: vec![Contract {
             op: "mine".to_string(),
-            description: "WINEPI episode mining over day windows; config optional".to_string(),
-            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events","type_names"],"properties":{"events":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer"}}},"type_names":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":4096}},"window_days":{"type":"integer","minimum":1,"maximum":3660,"default":7},"min_support":{"type":"integer","minimum":1,"maximum":9007199254740991u64,"default":20},"max_len":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
-            mutation_class: None,
+            description: "WINEPI episode mining over day windows; config optional; canonical unique type_names identity; epoch_secs within 2^53; type_idx in range; event day span <=36600; 10000000 work cap".to_string(),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events","type_names"],"properties":{"events":{"type":"array","description":"epoch_secs within 2^53; type_idx in range; event day span <=36600; 10000000 work cap","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer"}}},"type_names":{"type":"array","description":"canonical unique type_names identity","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":4096}},"window_days":{"type":"integer","minimum":1,"maximum":3660,"default":7},"min_support":{"type":"integer","minimum":1,"maximum":9007199254740991u64,"default":20},"max_len":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }],
         authority: Authority {

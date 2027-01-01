@@ -13,13 +13,61 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave146: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave146: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -69,24 +117,38 @@ fn nz_mat(m: &[Vec<f64>]) -> Vec<Vec<f64>> {
 }
 
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+fn f64_list_named(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     if a.len() > 100_000 {
-        return Err(err("number array exceeds 100000 entries"));
+        return Err(err(format!("{name} exceeds 100000 entries")));
     }
     a.iter()
-        .map(|x| {
-            exact(x)
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+        .enumerate()
+        .map(|(i, x)| {
+            exact(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}] must be a finite number (integers within 2^53), got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    f64_list_named(v, "value")
+}
+#[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact(&input[key])
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key} must be a finite number (integers within 2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -107,11 +169,17 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    matrix_named(v, "matrix")
+}
+fn matrix_named(v: &Value, name: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
     // Wave112: borrowed shape cap before converting any entry; a
     // mistyped entry in an oversized matrix masked the cap error.
-    let rows = v
-        .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    let rows = v.as_array().ok_or_else(|| {
+        err(format!(
+            "{name} must be a matrix (array of number arrays), got {}",
+            shape(v)
+        ))
+    })?;
     let total: usize = rows
         .iter()
         .map(|r| r.as_array().map_or(0, |a| a.len()))
@@ -119,7 +187,10 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     if rows.len() > 100_000 || total > 100_000 {
         return Err(err("matrix exceeds 100000 elements"));
     }
-    rows.iter().map(f64_list).collect()
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| f64_list_named(r, &format!("{name}[{i}]")))
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -163,8 +234,27 @@ fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
         .collect()
 }
 #[allow(dead_code)]
+fn neumaier(mut terms: Vec<f64>) -> f64 {
+    // Wave146: ascending plain sum lost [1, 1e16, -1e16] -> 0.
+    terms.sort_by(|a, b| {
+        a.abs()
+            .partial_cmp(&b.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let (mut sum, mut comp) = (0.0f64, 0.0f64);
+    for t in terms {
+        let next = sum + t;
+        if sum.abs() >= t.abs() {
+            comp += (sum - next) + t;
+        } else {
+            comp += (t - next) + sum;
+        }
+        sum = next;
+    }
+    sum + comp
+}
 fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    neumaier(a.iter().zip(b).map(|(x, y)| x * y).collect())
 }
 #[allow(dead_code)]
 fn norm(a: &[f64]) -> f64 {
@@ -187,7 +277,7 @@ fn parse_k(v: Option<&Value>) -> Result<usize, OrganelleError> {
             .as_i64()
             .filter(|k| (1..=16).contains(k))
             .map(|k| k as usize)
-            .ok_or_else(|| err("k must be an integer 1..=16")),
+            .ok_or_else(|| err(format!("k must be an integer 1..=16, got {}", shape(v)))),
     }
 }
 fn basis(x: &[f64], grid: &[f64], k: usize) -> Vec<Vec<f64>> {
@@ -284,13 +374,25 @@ fn layer(
     // weights: (n_out, n_in, n_basis)
     let w: Vec<Vec<Vec<f64>>> = weights
         .as_array()
-        .ok_or_else(|| err("spline_weights 3-D array required"))?
+        .ok_or_else(|| {
+            err(format!(
+                "spline_weights must be a 3-D array, got {}",
+                shape(weights)
+            ))
+        })?
         .iter()
-        .map(|o| {
+        .enumerate()
+        .map(|(oi, o)| {
             o.as_array()
-                .ok_or_else(|| err("spline_weights 3-D required"))?
+                .ok_or_else(|| {
+                    err(format!(
+                        "spline_weights[{oi}] must be an array, got {}",
+                        shape(o)
+                    ))
+                })?
                 .iter()
-                .map(f64_list)
+                .enumerate()
+                .map(|(ii, r)| f64_list_named(r, &format!("spline_weights[{oi}][{ii}]")))
                 .collect::<Result<_, _>>()
         })
         .collect::<Result<_, _>>()?;
@@ -333,18 +435,7 @@ fn layer(
     }
     Ok(contrib
         .into_iter()
-        .map(|row| {
-            row.into_iter()
-                .map(|mut terms| {
-                    terms.sort_by(|a, b| {
-                        a.abs()
-                            .partial_cmp(&b.abs())
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    terms.iter().sum()
-                })
-                .collect()
-        })
+        .map(|row| row.into_iter().map(neumaier).collect())
         .collect())
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -355,15 +446,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         // it was silently ignored/validated. Now unknown-field.
         "forward" => &["x", "layers"],
         "init_layer" => &["n_in", "n_out", "grid_size", "grid_range", "k"],
-        _ => return Err(OrganelleError::new("not_found", "unknown op".to_string())),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(op)
+            )))
+        }
     };
     check_fields(input, allowed)?;
     let k = parse_k(input.get("k"))?;
     match op {
         "basis" => {
-            let grid = f64_list(&input["grid"])?;
+            let grid = f64_list_named(field(input, "grid")?, "grid")?;
             check_grid_k(&grid, k)?;
-            let x = f64_list(&input["x"])?;
+            let x = f64_list_named(field(input, "x")?, "x")?;
             if x.is_empty() {
                 return Err(err("x must be non-empty"));
             }
@@ -377,38 +473,55 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "layer" => {
             let out = layer(
-                &matrix(&input["x"])?,
-                &input["spline_weights"],
-                &f64_list(&input["grid"])?,
+                &matrix_named(field(input, "x")?, "x")?,
+                field(input, "spline_weights")?,
+                &f64_list_named(field(input, "grid")?, "grid")?,
                 k,
             )?;
             finite_mat(&out, "output")?;
             Ok(serde_json::json!({"output": nz_mat(&out)}))
         }
         "forward" => {
-            let mut h = matrix(&input["x"])?;
-            let layers = input["layers"]
+            let mut h = matrix_named(field(input, "x")?, "x")?;
+            let layers_v = field(input, "layers")?;
+            let layers = layers_v
                 .as_array()
-                .ok_or_else(|| err("layers required"))?;
+                .ok_or_else(|| err(format!("layers must be an array, got {}", shape(layers_v))))?;
             // Wave112: 100000 layers had no total work bound.
             if layers.is_empty() || layers.len() > 1024 {
                 return Err(err("layers must be non-empty (<= 1024)"));
             }
-            for l in layers {
+            for (li, l) in layers.iter().enumerate() {
+                if !l.is_object() {
+                    return Err(err(format!(
+                        "layers[{li}] must be an object, got {}",
+                        shape(l)
+                    )));
+                }
                 check_fields(l, &["spline_weights", "grid", "k"])?;
                 // Optional k first: mistyped k masked by malformed grid.
                 let lk = parse_k(l.get("k"))?;
-                h = layer(&h, &l["spline_weights"], &f64_list(&l["grid"])?, lk)?;
+                h = layer(
+                    &h,
+                    field(l, "spline_weights")?,
+                    &f64_list_named(field(l, "grid")?, "grid")?,
+                    lk,
+                )?;
                 finite_mat(&h, "output")?;
             }
             Ok(serde_json::json!({"output": nz_mat(&h)}))
         }
         "init_layer" => {
             let dim = |key: &str| -> Result<i64, OrganelleError> {
-                input[key]
-                    .as_i64()
+                let v = field(input, key)?;
+                v.as_i64()
                     .filter(|n| (1..=4096).contains(n))
-                    .ok_or_else(|| err(format!("{key} must be an integer 1..=4096")))
+                    .ok_or_else(|| {
+                        err(format!(
+                            "{key} must be an integer 1..=4096, got {}",
+                            shape(v)
+                        ))
+                    })
             };
             // Optionals first: mistyped grid_size/grid_range were
             // masked by malformed n_in/n_out.
@@ -417,10 +530,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(v) => v
                     .as_i64()
                     .filter(|n| (2..=4096).contains(n))
-                    .ok_or_else(|| err("grid_size must be an integer 2..=4096"))?,
+                    .ok_or_else(|| {
+                        err(format!(
+                            "grid_size must be an integer 2..=4096, got {}",
+                            shape(v)
+                        ))
+                    })?,
             };
             let range = if input.get("grid_range").is_some() {
-                f64_list(&input["grid_range"])?
+                f64_list_named(&input["grid_range"], "grid_range")?
             } else {
                 vec![-1.0, 1.0]
             };
@@ -474,30 +592,30 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "basis".to_string(),
-                description: "B-spline basis (Cox-de Boor)".to_string(),
+                description: "B-spline basis (Cox-de Boor); grid strictly increasing; integers within 2^53; 10000000 work cap".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","grid"],"properties":{"x":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}},"grid":{"type":"array","maxItems":100000,"minItems":2,"items":{"type":"number"}},"k":{"type":"integer","minimum":1,"maximum":16,"default":3}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "layer".to_string(),
-                description: "One KAN layer".to_string(),
+                description: "One KAN layer; grid strictly increasing; spline_weights shape (n_out,n_in,grid_size+k-2); integers within 2^53; 10000000 work cap".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","spline_weights","grid"],"properties":{"x":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"spline_weights":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}}},"grid":{"type":"array","maxItems":100000,"minItems":2,"items":{"type":"number"}},"k":{"type":"integer","minimum":1,"maximum":16,"default":3}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "forward".to_string(),
-                description: "Compose KAN layers".to_string(),
+                description: "Compose KAN layers; grid strictly increasing; spline_weights shape (n_out,n_in,grid_size+k-2); integers within 2^53; 10000000 work cap".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","layers"],"properties":{"x":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"layers":{"type":"array","maxItems":1024,"minItems":1,"items":{"type":"object","additionalProperties":false,"required":["spline_weights","grid"],"properties":{"spline_weights":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}}},"grid":{"type":"array","maxItems":100000,"minItems":2,"items":{"type":"number"}},"k":{"type":"integer","minimum":1,"maximum":16,"default":3}}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "init_layer".to_string(),
-                description: "Zero-weight layer + uniform grid".to_string(),
+                description: "Zero-weight layer + uniform grid; grid_range lo < hi exclusive; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n_in","n_out"],"properties":{"n_in":{"type":"integer","minimum":1,"maximum":4096},"n_out":{"type":"integer","minimum":1,"maximum":4096},"grid_size":{"type":"integer","minimum":2,"maximum":4096,"default":5},"grid_range":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"default":[-1,1]},"k":{"type":"integer","minimum":1,"maximum":16,"default":3}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

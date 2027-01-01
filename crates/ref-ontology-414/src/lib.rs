@@ -62,10 +62,16 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
+}
+/// Wave146: NFD spelling of the table's non-ASCII symbol missed its
+/// NFC identity (combining acute U+0301 after E/e).
+fn canonical_identity(s: &str) -> String {
+    s.replace("E\u{301}", "\u{c9}")
+        .replace("e\u{301}", "\u{e9}")
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -526,22 +532,63 @@ const BLOCKS: [(&str, &[&str]); 6] = [
 ];
 
 fn invisible(c: char) -> bool {
-    // Wave116: bidi/invisible lookalikes passed the controls-only check.
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+    c.is_control() || is_invisible(c)
 }
 
+/// Wave146: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave146: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -550,7 +597,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "lookup" => {
             check_fields(input, &["symbol"])?;
-            let sym = text_of(input, "symbol")?;
+            let sym = canonical_identity(&text_of(input, "symbol")?);
             // Length in chars (schema maxLength), not bytes; bidi/
             // invisible lookalikes rejected, not only controls.
             if sym.trim().is_empty()
@@ -577,7 +624,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "block" => {
             check_fields(input, &["name"])?;
-            let name = text_of(input, "name")?;
+            let name = canonical_identity(&text_of(input, "name")?);
             if name.trim().is_empty()
                 || name.trim() != name
                 || name.chars().count() > 4096
@@ -588,7 +635,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             match BLOCKS.iter().find(|(n, _)| *n == name) {
                 Some((_, syms)) => Ok(serde_json::json!({"name": name,
                     "symbols": syms, "count": syms.len()})),
-                None => Err(err("unknown block")),
+                None => Err(err(format!("unknown block {}", echo(&name)))),
             }
         }
         "symbols" => {
@@ -599,8 +646,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     None => Ok(default as usize),
                     Some(v) => v
                         .as_u64()
+                        .filter(|n| *n <= 9_007_199_254_740_992)
                         .map(|n| n as usize)
-                        .ok_or_else(|| err(format!("{key} must be a non-negative integer"))),
+                        .ok_or_else(|| {
+                            err(format!(
+                                "{key} must be a non-negative integer within 2^53, got {}",
+                                shape(v)
+                            ))
+                        }),
                 }
             };
             let offset = opt_u64("offset", 0)?;
@@ -631,7 +684,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     serde_json::json!({"name": n, "count": s.len()}))
                     .collect::<Vec<_>>() }))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -640,10 +696,10 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "ontology-414".to_string(), codon: "o4".to_string(),
         version: "1.0.0".to_string(), description: "Reference 414 Primitive Cries ontology table (kernel/global_ontology.py port; distinct from GO-50)".to_string(),
-        contracts: vec![Contract { op: "lookup".to_string(), description: "Symbol -> 1-based index and block".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["symbol"],"properties":{"symbol":{"type":"string","minLength":1,"maxLength":4096}}}), mutation_class: None, required_capability: None },
-Contract { op: "block".to_string(), description: "Block -> symbols".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string","minLength":1,"maxLength":4096}}}), mutation_class: None, required_capability: None },
-Contract { op: "symbols".to_string(), description: "Symbol slice by offset/limit".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":0,"maximum":414,"default":414}}}), mutation_class: None, required_capability: None },
-Contract { op: "count".to_string(), description: "Symbol and block counts".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "lookup".to_string(), description: "Symbol -> 1-based index and block; canonical symbol identity; NFC".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["symbol"],"properties":{"symbol":{"type":"string","description":"canonical symbol identity; NFC","minLength":1,"maxLength":4096}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "block".to_string(), description: "Block -> symbols; canonical symbol identity; NFC".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string","description":"canonical symbol identity; NFC","minLength":1,"maxLength":4096}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "symbols".to_string(), description: "Symbol slice by offset/limit; offset beyond total returns empty; limit at most 414; integers within 2^53".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"offset":{"type":"integer","description":"offset beyond total returns empty; integers within 2^53","minimum":0,"maximum":9007199254740992u64,"default":0},"limit":{"type":"integer","description":"limit at most 414; integers within 2^53","minimum":0,"maximum":414,"default":414}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "count".to_string(), description: "Symbol and block counts".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },
