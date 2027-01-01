@@ -8,7 +8,7 @@
   "codon": "st",
   "contracts": [
     {
-      "description": "Whitespace normalize + token count",
+      "description": "Whitespace normalize + token count; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -22,10 +22,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "normalize"
     },
     {
-      "description": "Shannon entropy over chars (first 10000)",
+      "description": "Shannon entropy over chars; entropy first 10000 chars deterministic",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -39,10 +40,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "entropy"
     },
     {
-      "description": "Markdown/wikilink/bare-url extraction",
+      "description": "Markdown/wikilink/bare-url extraction; canonical URL host (case, trailing dot, default port)",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -56,10 +58,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "links"
     },
     {
-      "description": "Score value/full_scale to 0..10000",
+      "description": "Score value/full_scale to 0..10000; full_scale > 0 exclusive; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -77,10 +80,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "sticker_score"
     },
     {
-      "description": "Heuristic river label from features",
+      "description": "Heuristic river label from features; component_kind default empty; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -143,6 +147,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "river_label"
     }
   ],

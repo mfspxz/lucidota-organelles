@@ -27,11 +27,73 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         })
         .collect()
 }
+fn f64_list_named(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
+    if a.len() > 100_000 {
+        return Err(err(format!("{name} exceeds 100000 entries")));
+    }
+    a.iter()
+        .enumerate()
+        .map(|(i, x)| {
+            exact(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}] must be a finite number (integers within 2^53), got {}",
+                    shape(x)
+                ))
+            })
+        })
+        .collect()
+}
+fn matrix_named(v: &Value, name: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    let rows = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
+    let mut total = 0usize;
+    for r in rows {
+        let r = r
+            .as_array()
+            .ok_or_else(|| err(format!("{name} rows must be arrays, got {}", shape(r))))?;
+        total = total.saturating_add(r.len());
+        if total > 100_000 {
+            return Err(err(format!("{name} exceeds 100000 elements")));
+        }
+    }
+    if rows.len() > 100_000 {
+        return Err(err(format!("{name} exceeds 100000 rows")));
+    }
+    rows.iter()
+        .enumerate()
+        .map(|(ri, r)| f64_list_named(r, &format!("{name}[{ri}]")))
+        .collect()
+}
+
+/// Wave147: Neumaier compensated sum; plain sum lost cancelling
+/// terms ([1e16, 1, -1e16] gave 0 instead of 1).
+fn neumaier_sum(terms: &[f64]) -> f64 {
+    let mut sum = 0.0f64;
+    let mut comp = 0.0f64;
+    for &t in terms {
+        let next = sum + t;
+        if sum.abs() >= t.abs() {
+            comp += (sum - next) + t;
+        } else {
+            comp += (t - next) + sum;
+        }
+        sum = next;
+    }
+    sum + comp
+}
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact(&input[key])
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number, integers <=2^53)")))
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key} must be a finite number (integers within 2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -84,15 +146,18 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
     w.iter()
-        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .map(|row| {
+            let terms: Vec<f64> = row.iter().zip(x).map(|(a, b)| a * b).collect();
+            neumaier_sum(&terms)
+        })
         .collect()
 }
 #[allow(dead_code)]
@@ -120,14 +185,60 @@ fn norm(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
+/// Wave147: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave147: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            let _ = k;
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -185,7 +296,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "waic" => {
             check_fields(input, &["log_likelihoods"])?;
-            let ll = matrix(&input["log_likelihoods"])?;
+            let ll = matrix_named(field(input, "log_likelihoods")?, "log_likelihoods")?;
             if ll.is_empty()
                 || ll.iter().any(|r| r.is_empty())
                 || ll.iter().any(|r| r.len() != ll[0].len())
@@ -224,7 +335,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 p_sum += p;
                 terms.push(lppd - p);
             }
-            let mut waic = -2.0 * (lppd_sum - p_sum);
+            let _ = (lppd_sum, p_sum);
+            let mut waic = -2.0 * neumaier_sum(&terms);
             if !waic.is_finite() && terms.iter().all(|x| x.is_finite()) {
                 let s = terms.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
                 if s > 0.0 {
@@ -238,8 +350,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "estimate_rlct" => {
             check_fields(input, &["losses", "n_values"])?;
-            let losses = f64_list(&input["losses"])?;
-            let ns = f64_list(&input["n_values"])?;
+            let losses = f64_list_named(field(input, "losses")?, "losses")?;
+            let ns = f64_list_named(field(input, "n_values")?, "n_values")?;
             if ns.iter().any(|n| *n <= std::f64::consts::E) {
                 return Err(err(
                     "all n_values must be > e for log(log(n)) to be positive",
@@ -281,8 +393,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => None,
                 Some(v) => Some(
                     v.as_i64()
-                        .filter(|m| *m >= 1)
-                        .ok_or_else(|| err("m must be an integer >= 1"))?,
+                        .filter(|m| *m >= 1 && *m <= 9_007_199_254_740_992)
+                        .ok_or_else(|| {
+                            err(format!(
+                                "m must be an integer >= 1 within 2^53, got {}",
+                                shape(v)
+                            ))
+                        })?,
                 ),
             };
             let n = num(input, "n")?;
@@ -319,9 +436,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["lambda_memorize", "lambda_generalize", "n_train"])?;
             let lam_mem = num(input, "lambda_memorize")?;
             let lam_gen = num(input, "lambda_generalize")?;
-            let n_train = input["n_train"]
-                .as_i64()
-                .ok_or_else(|| err("n_train required"))?;
+            let n_train_v = field(input, "n_train")?;
+            let n_train = n_train_v.as_i64().ok_or_else(|| {
+                err(format!(
+                    "n_train must be an integer, got {}",
+                    shape(n_train_v)
+                ))
+            })?;
             if lam_mem < 0.0 || !(2..=10_000_000).contains(&n_train) {
                 return Err(err(
                     "lambda_memorize >= 0 and 2 <= n_train <= 10000000 required",
@@ -344,9 +465,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "activation_patterns" => {
             check_fields(input, &["W_layers", "x_samples"])?;
-            let layers_raw = input["W_layers"]
-                .as_array()
-                .ok_or_else(|| err("W_layers required"))?;
+            let layers_v = field(input, "W_layers")?;
+            let layers_raw = layers_v.as_array().ok_or_else(|| {
+                err(format!(
+                    "W_layers must be an array, got {}",
+                    shape(layers_v)
+                ))
+            })?;
             // Aggregate element cap from borrowed shape before converting
             // any layer (mistyped elements must not mask the cap).
             let mut agg = 0usize;
@@ -364,9 +489,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 }
             }
-            let layers: Vec<Vec<Vec<f64>>> =
-                layers_raw.iter().map(matrix).collect::<Result<_, _>>()?;
-            let samples = matrix(&input["x_samples"])?;
+            let layers: Vec<Vec<Vec<f64>>> = layers_raw
+                .iter()
+                .enumerate()
+                .map(|(i, l)| matrix_named(l, &format!("W_layers[{i}]")))
+                .collect::<Result<_, _>>()?;
+            let samples = matrix_named(field(input, "x_samples")?, "x_samples")?;
             if layers.is_empty()
                 || layers.iter().any(|w| {
                     w.is_empty() || w.iter().any(|r| r.is_empty() || r.len() != w[0].len())
@@ -424,7 +552,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"count": patterns.len()}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -438,44 +569,44 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "bic".to_string(),
-                description: "Bayesian information criterion".to_string(),
+                description: "Bayesian information criterion; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["log_likelihood","n_params","n_samples"],"properties":{"log_likelihood":{"type":"number"},"n_params":{"type":"integer","minimum":0},"n_samples":{"type":"integer","minimum":1}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "waic".to_string(),
-                description: "WAIC estimate".to_string(),
+                description: "WAIC estimate; integers within 2^53; 10000000 work cap".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["log_likelihoods"],"properties":{"log_likelihoods":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "estimate_rlct".to_string(),
-                description: "RLCT from losses vs n".to_string(),
+                description: "RLCT from losses vs n; losses > 0 exclusive; n_values > e exclusive".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["losses","n_values"],"properties":{"losses":{"type":"array","minItems":2,"maxItems":100000,"items":{"type":"number","minimum":0}},"n_values":{"type":"array","minItems":2,"maxItems":100000,"items":{"type":"number","minimum":std::f64::consts::E}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "free_energy".to_string(),
-                description: "Free energy asymptotic".to_string(),
+                description: "Free energy asymptotic; n > 1 exclusive; m default 1; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","L0","lambda_rlct"],"properties":{"n":{"type":"number","minimum":1},"L0":{"type":"number"},"lambda_rlct":{"type":"number","minimum":0},"m":{"type":"integer","minimum":1,"default":1}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "grokking_threshold".to_string(),
-                description: "First n where generalize wins".to_string(),
+                description: "First n where generalize wins; lambda_generalize > lambda_memorize; 10000000 work cap".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["lambda_memorize","lambda_generalize","n_train"],"properties":{"lambda_memorize":{"type":"number","minimum":0},"lambda_generalize":{"type":"number","minimum":0},"n_train":{"type":"integer","minimum":2,"maximum":10000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "activation_patterns".to_string(),
-                description: "Distinct ReLU patterns".to_string(),
+                description: "Distinct ReLU patterns; integers within 2^53; 10000000 work cap".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["W_layers","x_samples"],"properties":{"W_layers":{"type":"array","minItems":1,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}},"x_samples":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

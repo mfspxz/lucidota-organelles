@@ -8,7 +8,7 @@
   "codon": "rl",
   "contracts": [
     {
-      "description": "Bayesian information criterion",
+      "description": "Bayesian information criterion; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -31,10 +31,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "bic"
     },
     {
-      "description": "WAIC estimate",
+      "description": "WAIC estimate; integers within 2^53; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -57,10 +58,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "waic"
     },
     {
-      "description": "RLCT from losses vs n",
+      "description": "RLCT from losses vs n; losses > 0 exclusive; n_values > e exclusive",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -89,10 +91,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "estimate_rlct"
     },
     {
-      "description": "Free energy asymptotic",
+      "description": "Free energy asymptotic; n > 1 exclusive; m default 1; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -120,10 +123,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "free_energy"
     },
     {
-      "description": "First n where generalize wins",
+      "description": "First n where generalize wins; lambda_generalize > lambda_memorize; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -148,10 +152,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "grokking_threshold"
     },
     {
-      "description": "Distinct ReLU patterns",
+      "description": "Distinct ReLU patterns; integers within 2^53; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -192,6 +197,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "activation_patterns"
     }
   ],

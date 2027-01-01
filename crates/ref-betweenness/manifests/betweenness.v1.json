@@ -8,7 +8,7 @@
   "codon": "bw",
   "contracts": [
     {
-      "description": "RK-sampled Brandes betweenness, undirected; epsilon/delta/seed optional",
+      "description": "RK-sampled Brandes betweenness, undirected; epsilon > 0 exclusive; delta in (0,1) exclusive; seed default 24301; canonical unique node_ids identity; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -78,6 +78,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "betweenness"
     }
   ],

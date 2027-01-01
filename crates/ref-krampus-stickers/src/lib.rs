@@ -11,13 +11,61 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave147: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave147: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -42,19 +90,48 @@ fn exact(v: &Value) -> Option<f64> {
 fn lookalike(c: char) -> bool {
     // Wave111: bidi/invisible lookalikes were accepted as distinct
     // identities (only C0 controls were rejected in places).
-    c.is_control()
-        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    c.is_control() || is_invisible(c)
 }
 fn canonical_url(target: &str) -> String {
     // Wave111: scheme/host are case-insensitive; the same URL in two
     // cases was extracted twice. Path/query case is preserved.
+    // Wave147: host trailing dot and default port are the same
+    // identity too (example.com.:443 == example.com for https).
     match target.split_once("://") {
         Some((scheme, rest)) => {
+            let scheme = scheme.to_ascii_lowercase();
             let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let authority = &rest[..host_end];
+            let (userinfo, hostport) = match authority.rsplit_once('@') {
+                Some((u, h)) => (format!("{u}@"), h),
+                None => (String::new(), authority),
+            };
+            let (host, port) = if hostport.starts_with('[') {
+                match hostport.find(']') {
+                    Some(e) => (&hostport[..=e], hostport[e + 1..].strip_prefix(':')),
+                    None => (hostport, None),
+                }
+            } else {
+                match hostport.rsplit_once(':') {
+                    Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                        (h, Some(p))
+                    }
+                    _ => (hostport, None),
+                }
+            };
+            let host = host.to_ascii_lowercase();
+            let host = host.strip_suffix('.').unwrap_or(&host);
+            let default_port = match scheme.as_str() {
+                "http" => Some("80"),
+                "https" => Some("443"),
+                _ => None,
+            };
+            let port_part = match port {
+                Some(p) if Some(p) != default_port => format!(":{p}"),
+                _ => String::new(),
+            };
             format!(
-                "{}://{}{}",
-                scheme.to_ascii_lowercase(),
-                rest[..host_end].to_ascii_lowercase(),
+                "{scheme}://{userinfo}{host}{port_part}{}",
                 &rest[host_end..]
             )
         }
@@ -83,9 +160,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact(&input[key])
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key} must be a finite number (integers within 2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -118,9 +199,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    let s = input[key]
+    let v = field(input, key)?;
+    let s = v
         .as_str()
-        .ok_or_else(|| err(format!("{key} required (string)")))?;
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))?;
     if s.chars().count() > 1_000_000 {
         return Err(err(format!("{key} exceeds 1000000 chars")));
     }
@@ -140,7 +222,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "normalize" | "entropy" | "links" => &["text"],
         "sticker_score" => &["value", "full_scale"],
         "river_label" => &["features", "component_kind"],
-        _ => return Err(OrganelleError::new("not_found", "unknown op")),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(op)
+            )))
+        }
     };
     check_fields(input, allowed)?;
     match op {
@@ -154,7 +241,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "entropy" => {
             let text = text_of(input, "text")?;
             let chars: Vec<char> = text.chars().take(10000).collect();
-            let mut counts = std::collections::HashMap::new();
+            // Wave147: HashMap iteration order made the entropy sum
+            // vary in last bits between calls; BTreeMap + sorted
+            // counts make it deterministic.
+            let mut counts = std::collections::BTreeMap::new();
             for c in &chars {
                 *counts.entry(*c).or_insert(0usize) += 1;
             }
@@ -162,8 +252,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let h = if n == 0.0 {
                 0.0
             } else {
-                counts
-                    .values()
+                let mut cs: Vec<usize> = counts.values().copied().collect();
+                cs.sort_unstable();
+                cs.iter()
                     .map(|&c| {
                         let p = c as f64 / n;
                         -p * p.log2()
@@ -325,10 +416,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // was masked by malformed features.
             let kind = match input.get("component_kind") {
                 None => "".to_string(),
-                Some(v) => v
-                    .as_str()
-                    .map(String::from)
-                    .ok_or_else(|| err("component_kind must be a string"))?,
+                Some(v) => v.as_str().map(String::from).ok_or_else(|| {
+                    err(format!("component_kind must be a string, got {}", shape(v)))
+                })?,
             };
             if kind.trim() != kind.as_str() {
                 return Err(err("component_kind must be unpadded"));
@@ -336,9 +426,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if kind.chars().count() > 4096 || kind.chars().any(lookalike) {
                 return Err(err("component_kind exceeds 4096 chars or has controls"));
             }
-            let f = input["features"]
-                .as_object()
-                .ok_or_else(|| err("features object required"))?;
+            let features_v = field(input, "features")?;
+            let f = features_v.as_object().ok_or_else(|| {
+                err(format!(
+                    "features must be an object, got {}",
+                    shape(features_v)
+                ))
+            })?;
             for k in f.keys() {
                 if ![
                     "telemetry_manic_velocity",
@@ -358,7 +452,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 ]
                 .contains(&k.as_str())
                 {
-                    return Err(err("unknown feature"));
+                    return Err(err(format!("unknown feature {}", echo(k))));
                 }
             }
             for k in [
@@ -379,7 +473,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             ] {
                 if let Some(v) = f.get(k) {
                     if exact(v).filter(|x| x.is_finite()).is_none() {
-                        return Err(err(format!("feature {k} must be a finite number")));
+                        return Err(err(format!(
+                            "feature {k} must be a finite number (integers within 2^53), got {}",
+                            shape(v)
+                        )));
                     }
                 }
             }
@@ -445,37 +542,37 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "normalize".to_string(),
-                description: "Whitespace normalize + token count".to_string(),
+                description: "Whitespace normalize + token count; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "entropy".to_string(),
-                description: "Shannon entropy over chars (first 10000)".to_string(),
+                description: "Shannon entropy over chars; entropy first 10000 chars deterministic".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "links".to_string(),
-                description: "Markdown/wikilink/bare-url extraction".to_string(),
+                description: "Markdown/wikilink/bare-url extraction; canonical URL host (case, trailing dot, default port)".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "sticker_score".to_string(),
-                description: "Score value/full_scale to 0..10000".to_string(),
+                description: "Score value/full_scale to 0..10000; full_scale > 0 exclusive; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["value","full_scale"],"properties":{"value":{"type":"number"},"full_scale":{"type":"number","minimum":0}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "river_label".to_string(),
-                description: "Heuristic river label from features".to_string(),
+                description: "Heuristic river label from features; component_kind default empty; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["features"],"properties":{"features":{"type":"object","additionalProperties":false,"properties":{"telemetry_manic_velocity":{"type":"number"},"telemetry_protocol_discipline":{"type":"number"},"telemetry_agent_symmetry_ratio":{"type":"number"},"telemetry_collaborative_terms":{"type":"number"},"telemetry_command_terms":{"type":"number"},"rainmaker_corporate_grit_tension":{"type":"number"},"rainmaker_countdown_density":{"type":"number"},"rainmaker_asset_structuring_weight":{"type":"number"},"resilience_resource_exhaustion_metric":{"type":"number"},"resilience_bureaucratic_weaponization_index":{"type":"number"},"resilience_swarm_orchestration_density":{"type":"number"},"goal_signal":{"type":"number"},"friction_signal":{"type":"number"},"identity_signal":{"type":"number"}}},"component_kind":{"type":"string","maxLength":4096,"default":""}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

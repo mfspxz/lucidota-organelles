@@ -25,11 +25,34 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         })
         .collect()
 }
+fn f64_list_named(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
+    if a.len() > 100_000 {
+        return Err(err(format!("{name} exceeds 100000 entries")));
+    }
+    a.iter()
+        .enumerate()
+        .map(|(i, x)| {
+            exact(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}] must be a finite number (integers within 2^53), got {}",
+                    shape(x)
+                ))
+            })
+        })
+        .collect()
+}
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact(&input[key])
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number, integers <=2^53)")))
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key} must be a finite number (integers within 2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -70,10 +93,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
@@ -102,7 +125,11 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn gamma_lanczos(z0: f64) -> f64 {
+fn ln_gamma_lanczos(z0: f64) -> f64 {
+    // Log-form Lanczos (z >= 0.5): the direct form overflowed in
+    // t^(z+0.5) at z=170 although Gamma(170) is finite, and the
+    // reflection form divided by Gamma(101.5)=inf at z=-100.5,
+    // returning 0 for a finite tiny value.
     const C: [f64; 9] = [
         0.999_999_999_999_809_9,
         676.5203681218851,
@@ -114,27 +141,81 @@ fn gamma_lanczos(z0: f64) -> f64 {
         9.984_369_578_019_572e-6,
         1.5056327351493116e-7,
     ];
-    if z0 < 0.5 {
-        return std::f64::consts::PI
-            / ((std::f64::consts::PI * z0).sin() * gamma_lanczos(1.0 - z0));
-    }
     let z = z0 - 1.0;
     let mut x = C[0];
     for (i, c) in C.iter().enumerate().skip(1) {
         x += c / (z + i as f64);
     }
     let t = z + 7.5;
-    (2.0 * std::f64::consts::PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * x
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + x.ln()
+}
+fn gamma_lanczos(z0: f64) -> f64 {
+    if z0 < 0.5 {
+        // Reflection in log space: Gamma(z) = pi / (sin(pi z) Gamma(1-z)).
+        let sin = (std::f64::consts::PI * z0).sin();
+        if sin == 0.0 {
+            return f64::INFINITY;
+        }
+        let ln_abs = std::f64::consts::PI.ln() - sin.abs().ln() - ln_gamma_lanczos(1.0 - z0);
+        return sin.signum() * ln_abs.exp();
+    }
+    ln_gamma_lanczos(z0).exp()
 }
 
+/// Wave147: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave147: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            let _ = k;
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -161,7 +242,7 @@ fn ident_ok(s: &str) -> bool {
     !s.trim().is_empty()
         && !padded(s)
         && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -194,10 +275,17 @@ fn caputo_weights(num_steps: usize, alpha: f64) -> Result<Vec<f64>, OrganelleErr
     Ok(nz_vec(phi.iter().map(|v| v / sum).collect()))
 }
 fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> {
-    let nodes = input["nodes"]
+    let nodes_v = field(input, "nodes")?;
+    let nodes = nodes_v
         .as_object()
-        .ok_or_else(|| err("nodes required"))?;
-    let node_pt = |name: &str| -> Result<(f64, f64), OrganelleError> { point(&nodes[name]) };
+        .ok_or_else(|| err(format!("nodes must be an object, got {}", shape(nodes_v))))?;
+    let node_pt = |name: &str| -> Result<(f64, f64), OrganelleError> {
+        let a = f64_list_named(&nodes[name], &format!("nodes[{name:?}]"))?;
+        if a.len() != 2 {
+            return Err(err(format!("nodes[{name:?}] must be [x, y]")));
+        }
+        Ok((a[0], a[1]))
+    };
     let root = text_of(input, "root")?;
     if root.trim().is_empty() || !nodes.contains_key(&root) {
         return Err(err("root must name a node"));
@@ -221,15 +309,22 @@ fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> 
         if name_chars > 1_000_000 {
             return Err(err("node names exceed 1000000 total chars"));
         }
-        point(pt)?;
+        let a = f64_list_named(pt, &format!("nodes[{name:?}]"))?;
+        if a.len() != 2 {
+            return Err(err(format!("nodes[{name:?}] must be [x, y]")));
+        }
     }
     let path_weight = num_or(input, "path_weight", 0.2)?;
     if path_weight < 0.0 {
         return Err(err("path_weight must be >= 0"));
     }
-    let edges = input["edge_sequence"]
-        .as_array()
-        .ok_or_else(|| err("edge_sequence required"))?;
+    let edges_v = field(input, "edge_sequence")?;
+    let edges = edges_v.as_array().ok_or_else(|| {
+        err(format!(
+            "edge_sequence must be an array, got {}",
+            shape(edges_v)
+        ))
+    })?;
     if edges.len() > 10_000 {
         return Err(err("edge_sequence capped at 10000"));
     }
@@ -239,15 +334,22 @@ fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> 
     let mut adj: std::collections::BTreeMap<String, Vec<String>> =
         nodes.keys().map(|k| (k.clone(), Vec::new())).collect();
     let (mut material, mut path) = (Vec::new(), Vec::new());
-    for e in edges {
-        let pair = e
-            .as_array()
-            .filter(|a| a.len() == 2)
-            .ok_or_else(|| err("edge must be [a, b]"))?;
-        let (a, b) = (
-            pair[0].as_str().unwrap_or("").to_string(),
-            pair[1].as_str().unwrap_or("").to_string(),
-        );
+    for (ei, e) in edges.iter().enumerate() {
+        let pair = e.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+            err(format!(
+                "edge_sequence[{ei}] must be [a, b], got {}",
+                shape(e)
+            ))
+        })?;
+        let endpoint = |j: usize| -> Result<String, OrganelleError> {
+            pair[j].as_str().map(String::from).ok_or_else(|| {
+                err(format!(
+                    "edge_sequence[{ei}][{j}] must be a string, got {}",
+                    shape(&pair[j])
+                ))
+            })
+        };
+        let (a, b) = (endpoint(0)?, endpoint(1)?);
         if !ident_ok(&a)
             || !ident_ok(&b)
             || a == b
@@ -305,7 +407,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "contributions" => &["nodes", "edge_sequence", "root", "path_weight"],
         "cost" => &["nodes", "edge_sequence", "root", "path_weight", "alpha"],
         "derivative" => &["values", "alpha", "dt", "window_size"],
-        _ => return Err(OrganelleError::new("not_found", "unknown op")),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(op)
+            )))
+        }
     };
     check_fields(input, allowed)?;
     match op {
@@ -321,9 +428,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"gamma": nz(g)}))
         }
         "weights" => {
-            let n = input["num_steps"]
-                .as_u64()
-                .ok_or_else(|| err("num_steps required (non-negative integer)"))?;
+            let num_steps_v = field(input, "num_steps")?;
+            let n = num_steps_v.as_u64().ok_or_else(|| {
+                err(format!(
+                    "num_steps must be a non-negative integer, got {}",
+                    shape(num_steps_v)
+                ))
+            })?;
             if n > 100_000 {
                 return Err(err("num_steps capped at 100000"));
             }
@@ -378,20 +489,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let window = match input.get("window_size") {
                 None => None,
-                Some(v) => Some(
-                    v.as_i64()
-                        .filter(|w| *w >= 1)
-                        .ok_or_else(|| err("window_size must be a positive integer"))?,
-                ),
+                Some(v) => Some(v.as_i64().filter(|w| *w >= 1).ok_or_else(|| {
+                    err(format!(
+                        "window_size must be a positive integer, got {}",
+                        shape(v)
+                    ))
+                })?),
             };
             // Shape cap on borrowed input before converting values.
-            let values_raw = input["values"]
+            let values_v = field(input, "values")?;
+            let values_raw = values_v
                 .as_array()
-                .ok_or_else(|| err("number array required"))?;
+                .ok_or_else(|| err(format!("values must be an array, got {}", shape(values_v))))?;
             if values_raw.len() > 10_000 {
                 return Err(err("values capped at 10000"));
             }
-            let values = f64_list(&input["values"])?;
+            let values = f64_list_named(values_v, "values")?;
             let alpha = num(input, "alpha")?;
             if !(alpha > 0.0 && alpha <= 1.0) {
                 return Err(err("alpha must be in (0, 1]."));
@@ -457,11 +570,11 @@ pub fn manifest() -> OrganelleManifest {
         name: "evolved-caputo-tree".to_string(), codon: "et".to_string(),
         version: "1.0.0".to_string(), description: "Reference evolved Caputo fractional tree organelle (ALGOS evolved gen1 hybrid caputo/min-cost-tree port)".to_string(),
         contracts: vec![
-            Contract { op: "gamma".to_string(), description: "Lanczos Gamma(z)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["z"],"properties":{"z":{"type":"number"}}}), mutation_class: None, required_capability: None },
-            Contract { op: "weights".to_string(), description: "Normalized Caputo kernel weights".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["num_steps","alpha"],"properties":{"num_steps":{"type":"integer","minimum":0,"maximum":100000},"alpha":{"type":"number","minimum":0,"maximum":1}}}), mutation_class: None, required_capability: None },
-            Contract { op: "contributions".to_string(), description: "Incremental material/path contributions".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edge_sequence","root"],"properties":{"nodes":{"type":"object","additionalProperties":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"edge_sequence":{"type":"array","maxItems":10000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","minLength":1,"maxLength":4096}}},"root":{"type":"string","minLength":1,"maxLength":4096},"path_weight":{"type":"number","minimum":0,"default":0.2}}}), mutation_class: None, required_capability: None },
-            Contract { op: "cost".to_string(), description: "Fractional tree cost".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edge_sequence","root"],"properties":{"nodes":{"type":"object","additionalProperties":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"edge_sequence":{"type":"array","maxItems":10000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","minLength":1,"maxLength":4096}}},"root":{"type":"string","minLength":1,"maxLength":4096},"path_weight":{"type":"number","minimum":0,"default":0.2},"alpha":{"type":"number","minimum":0,"maximum":1,"default":0.5}}}), mutation_class: None, required_capability: None },
-            Contract { op: "derivative".to_string(), description: "Discrete Caputo derivative".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values","alpha"],"properties":{"values":{"type":"array","maxItems":10000,"items":{"type":"number"}},"alpha":{"type":"number","minimum":0,"maximum":1},"dt":{"type":"number","minimum":0,"default":1},"window_size":{"type":"integer","minimum":1}}}), mutation_class: None, required_capability: None },
+            Contract { op: "gamma".to_string(), description: "Lanczos Gamma(z); gamma poles at non-positive integers; integers within 2^53".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["z"],"properties":{"z":{"type":"number"}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+            Contract { op: "weights".to_string(), description: "Normalized Caputo kernel weights; alpha in (0,1] exclusive".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["num_steps","alpha"],"properties":{"num_steps":{"type":"integer","minimum":0,"maximum":100000},"alpha":{"type":"number","minimum":0,"maximum":1}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+            Contract { op: "contributions".to_string(), description: "Incremental material/path contributions; path_weight default 0.2; 10000000 work cap".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edge_sequence","root"],"properties":{"nodes":{"type":"object","additionalProperties":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"edge_sequence":{"type":"array","maxItems":10000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","minLength":1,"maxLength":4096}}},"root":{"type":"string","minLength":1,"maxLength":4096},"path_weight":{"type":"number","minimum":0,"default":0.2}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+            Contract { op: "cost".to_string(), description: "Fractional tree cost; alpha in (0,1] exclusive; alpha default 0.5; path_weight default 0.2".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edge_sequence","root"],"properties":{"nodes":{"type":"object","additionalProperties":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"edge_sequence":{"type":"array","maxItems":10000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","minLength":1,"maxLength":4096}}},"root":{"type":"string","minLength":1,"maxLength":4096},"path_weight":{"type":"number","minimum":0,"default":0.2},"alpha":{"type":"number","minimum":0,"maximum":1,"default":0.5}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+            Contract { op: "derivative".to_string(), description: "Discrete Caputo derivative; alpha in (0,1] exclusive; dt > 0 exclusive; window_size positive integer; 10000000 work cap".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values","alpha"],"properties":{"values":{"type":"array","maxItems":10000,"items":{"type":"number"}},"alpha":{"type":"number","minimum":0,"maximum":1},"dt":{"type":"number","minimum":0,"default":1},"window_size":{"type":"integer","minimum":1}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
         ],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,

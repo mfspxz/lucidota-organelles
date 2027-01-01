@@ -8,7 +8,7 @@
   "codon": "et",
   "contracts": [
     {
-      "description": "Lanczos Gamma(z)",
+      "description": "Lanczos Gamma(z); gamma poles at non-positive integers; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -21,10 +21,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "gamma"
     },
     {
-      "description": "Normalized Caputo kernel weights",
+      "description": "Normalized Caputo kernel weights; alpha in (0,1] exclusive",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -45,10 +46,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "weights"
     },
     {
-      "description": "Incremental material/path contributions",
+      "description": "Incremental material/path contributions; path_weight default 0.2; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -95,10 +97,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "contributions"
     },
     {
-      "description": "Fractional tree cost",
+      "description": "Fractional tree cost; alpha in (0,1] exclusive; alpha default 0.5; path_weight default 0.2",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -151,10 +154,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "cost"
     },
     {
-      "description": "Discrete Caputo derivative",
+      "description": "Discrete Caputo derivative; alpha in (0,1] exclusive; dt > 0 exclusive; window_size positive integer; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -186,6 +190,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "derivative"
     }
   ],

@@ -8,7 +8,7 @@
   "codon": "sd",
   "contracts": [
     {
-      "description": "SSM step h,y",
+      "description": "SSM step h,y; integers within 2^53; A square B/C share state dim; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -77,10 +77,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "step"
     },
     {
-      "description": "Sequential SSM outputs",
+      "description": "Sequential SSM outputs; h0 default zero; integers within 2^53; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -153,10 +154,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "sequential"
     },
     {
-      "description": "Semiseparable matrix M",
+      "description": "Semiseparable matrix M; semiseparable B state x 1 and C 1 x state; integers within 2^53; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -175,6 +177,7 @@
               "type": "array"
             },
             "maxItems": 100000,
+            "minItems": 1,
             "type": "array"
           },
           "B_seq": {
@@ -192,6 +195,7 @@
               "type": "array"
             },
             "maxItems": 100000,
+            "minItems": 1,
             "type": "array"
           },
           "C_seq": {
@@ -209,6 +213,7 @@
               "type": "array"
             },
             "maxItems": 100000,
+            "minItems": 1,
             "type": "array"
           }
         },
@@ -219,10 +224,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "semiseparable"
     },
     {
-      "description": "Parallel form M@x_seq",
+      "description": "Parallel form M@x_seq; semiseparable B state x 1 and C 1 x state; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -241,6 +247,7 @@
               "type": "array"
             },
             "maxItems": 100000,
+            "minItems": 1,
             "type": "array"
           },
           "B_seq": {
@@ -258,6 +265,7 @@
               "type": "array"
             },
             "maxItems": 100000,
+            "minItems": 1,
             "type": "array"
           },
           "C_seq": {
@@ -275,6 +283,7 @@
               "type": "array"
             },
             "maxItems": 100000,
+            "minItems": 1,
             "type": "array"
           },
           "x_seq": {
@@ -299,10 +308,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "parallel"
     },
     {
-      "description": "Sequential vs parallel, explicit matrices",
+      "description": "Sequential vs parallel, explicit matrices; tol >= 0; h0 default zero; 10000000 work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -380,6 +390,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "verify_duality"
     }
   ],

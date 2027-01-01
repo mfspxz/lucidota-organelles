@@ -56,21 +56,66 @@ impl Graph {
 }
 
 fn invisible(c: char) -> bool {
-    // Wave114: bidi/invisible lookalikes passed the controls-only check.
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+    // Wave147: extended invisible set (variation selectors incl.
+    // supplement, tag chars, Hangul fillers, grapheme joiner, braille
+    // blank, ...) passed the earlier identity check.
+    c.is_control() || is_invisible(c)
+}
+
+/// Wave147: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave147: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -91,11 +136,21 @@ fn graph_from_input(input: &Value, allow_seed: bool) -> Result<Graph, OrganelleE
     // seed/metadata were masked by malformed edges.
     if allow_seed {
         if let Some(v) = input.get("seed") {
-            v.as_u64()
-                .ok_or_else(|| err("seed must be a non-negative integer"))?;
+            v.as_u64().ok_or_else(|| {
+                err(format!(
+                    "seed must be a non-negative integer, got {}",
+                    shape(v)
+                ))
+            })?;
         }
     }
-    let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
+    let n_v = field(input, "n")?;
+    let n = n_v.as_u64().ok_or_else(|| {
+        err(format!(
+            "n must be a non-negative integer, got {}",
+            shape(n_v)
+        ))
+    })? as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
     }
@@ -104,14 +159,22 @@ fn graph_from_input(input: &Value, allow_seed: bool) -> Result<Graph, OrganelleE
         Some(v) => {
             let a = v
                 .as_array()
-                .filter(|a| a.len() == n)
-                .ok_or_else(|| err("node_types must be an array of length n"))?;
+                .ok_or_else(|| err(format!("node_types must be an array, got {}", shape(v))))?;
+            if a.len() != n {
+                return Err(err("node_types must be an array of length n"));
+            }
             a.iter()
-                .map(|v| {
+                .enumerate()
+                .map(|(i, v)| {
                     v.as_u64()
                         .filter(|t| *t <= 255)
                         .map(|t| t as u8)
-                        .ok_or_else(|| err("node_types entries must be integers in [0,255]"))
+                        .ok_or_else(|| {
+                            err(format!(
+                                "node_types[{i}] must be an integer in [0,255], got {}",
+                                shape(v)
+                            ))
+                        })
                 })
                 .collect::<Result<Vec<u8>, OrganelleError>>()?
         }
@@ -140,13 +203,15 @@ fn graph_from_input(input: &Value, allow_seed: bool) -> Result<Graph, OrganelleE
         Some(v) => {
             let a = v
                 .as_array()
-                .filter(|a| a.len() == n)
-                .ok_or_else(|| err("node_ids must be an array of length n"))?;
+                .ok_or_else(|| err(format!("node_ids must be an array, got {}", shape(v))))?;
+            if a.len() != n {
+                return Err(err("node_ids must be an array of length n"));
+            }
             let mut seen = std::collections::HashSet::new();
-            for v in a {
-                let id = v
-                    .as_str()
-                    .ok_or_else(|| err("node_ids entries must be non-blank unpadded strings"))?;
+            for (i, v) in a.iter().enumerate() {
+                let id = v.as_str().ok_or_else(|| {
+                    err(format!("node_ids[{i}] must be a string, got {}", shape(v)))
+                })?;
                 check_identity(id, "node_ids")?;
                 if !seen.insert(id) {
                     return Err(err("node_ids must be unique"));
@@ -167,17 +232,20 @@ fn graph_from_input(input: &Value, allow_seed: bool) -> Result<Graph, OrganelleE
         Some(v) => {
             let a = v
                 .as_array()
-                .ok_or_else(|| err("type_names must be an array of strings"))?;
+                .ok_or_else(|| err(format!("type_names must be an array, got {}", shape(v))))?;
             if a.is_empty() || a.len() > 100_000 {
                 return Err(err("type_names must be 1..=100000 entries"));
             }
             // Wave114: duplicate type names make distinct type ids
             // indistinguishable (node_ids already require uniqueness).
             let mut seen_names = std::collections::HashSet::new();
-            for v in a {
-                let t = v
-                    .as_str()
-                    .ok_or_else(|| err("type_names entries must be non-blank unpadded strings"))?;
+            for (i, v) in a.iter().enumerate() {
+                let t = v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "type_names[{i}] must be a string, got {}",
+                        shape(v)
+                    ))
+                })?;
                 check_identity(t, "type_names")?;
                 if !seen_names.insert(t) {
                     return Err(err("type_names must be unique"));
@@ -197,33 +265,49 @@ fn graph_from_input(input: &Value, allow_seed: bool) -> Result<Graph, OrganelleE
             status: String::new(),
         })
         .collect();
-    let edge_arr = input["edges"]
+    let edges_v = field(input, "edges")?;
+    let edge_arr = edges_v
         .as_array()
-        .ok_or_else(|| err("edges required"))?;
+        .ok_or_else(|| err(format!("edges must be an array, got {}", shape(edges_v))))?;
     if edge_arr.len() > 1_000_000 {
         return Err(err("edges capped at 1000000"));
     }
     let mut edges: Vec<(u32, u32, u8)> = Vec::new();
-    for e in edge_arr {
+    for (ei, e) in edge_arr.iter().enumerate() {
         let a = e
             .as_array()
             .filter(|a| a.len() == 2 || a.len() == 3)
-            .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
-        let (x, y) = (a[0].as_u64(), a[1].as_u64());
+            .ok_or_else(|| {
+                err(format!(
+                    "edges[{ei}] must be [a,b] or [a,b,pred], got {}",
+                    shape(e)
+                ))
+            })?;
+        let endpoint = |j: usize| -> Result<u64, OrganelleError> {
+            a[j].as_u64().ok_or_else(|| {
+                err(format!(
+                    "edges[{ei}][{j}] must be a non-negative integer, got {}",
+                    shape(&a[j])
+                ))
+            })
+        };
+        let (x, y) = (endpoint(0)?, endpoint(1)?);
         let p = if a.len() == 3 {
-            a[2].as_u64()
-                .filter(|p| *p <= 255)
-                .ok_or_else(|| err("edge pred must be an integer in [0,255]"))? as u8
+            a[2].as_u64().filter(|p| *p <= 255).ok_or_else(|| {
+                err(format!(
+                    "edges[{ei}][2] must be an integer in [0,255], got {}",
+                    shape(&a[2])
+                ))
+            })? as u8
         } else {
             0
         };
-        match (x, y) {
-            (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
-                if x != y {
-                    edges.push((x as u32, y as u32, p));
-                }
+        if (x as usize) < n && (y as usize) < n {
+            if x != y {
+                edges.push((x as u32, y as u32, p));
             }
-            _ => return Err(err("edge out of range")),
+        } else {
+            return Err(err(format!("edges[{ei}] out of range")));
         }
     }
     edges.sort_unstable();
@@ -469,9 +553,23 @@ pub fn stratified_holdout(g: &Graph, seed: u64) -> HoldoutPairs {
 
 /// Sorted undirected adjacency from a pair list.
 pub fn build_adj(n: usize, pairs: &[(u32, u32, u8)]) -> Vec<Vec<u32>> {
-    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+    // Wave147: adjacency was allocated for all n (usize::MAX panicked
+    // with capacity overflow) although it depends only on pair
+    // endpoints; ordinary n keeps the pinned length-n shape.
+    let eff = if n > 1_000_000 {
+        pairs
+            .iter()
+            .filter(|&&(a, b, _)| (a as usize) < n && (b as usize) < n)
+            .map(|&(a, b, _)| (a.max(b) as usize) + 1)
+            .max()
+            .unwrap_or(0)
+            .min(n)
+    } else {
+        n
+    };
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); eff];
     for &(a, b, _) in pairs {
-        if (a as usize) >= n || (b as usize) >= n {
+        if (a as usize) >= eff || (b as usize) >= eff {
             continue;
         }
         adj[a as usize].push(b);
@@ -528,9 +626,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let g = graph_from_input(input, true)?;
             let seed = match input.get("seed") {
                 None => HOLDOUT_SEED,
-                Some(v) => v
-                    .as_u64()
-                    .ok_or_else(|| err("seed must be a non-negative integer"))?,
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    err(format!(
+                        "seed must be a non-negative integer, got {}",
+                        shape(v)
+                    ))
+                })?,
             };
             let (train, held) = stratified_holdout(&g, seed);
             let fmt = |ps: &[(u32, u32, u8)]| {
@@ -541,7 +642,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"train": fmt(&train), "held": fmt(&held),
                 "n_train": train.len(), "n_held": held.len(), "frac": HOLDOUT_FRAC}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -556,17 +660,17 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "bridges".to_string(),
-                description: "Exact bridges, iterative Tarjan lowlink, undirected".to_string(),
+                description: "Exact bridges, iterative Tarjan lowlink, undirected; canonical unique node_ids identity; edges capped at 1000000".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"integer","minimum":0,"maximum":255}},"node_ids":{"type":"array","maxItems":1000000,"items":{"type":"string","maxLength":4096}},"type_names":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "holdout".to_string(),
-                description: "Deterministic stratified 10% holdout by predicate; seed optional"
+                description: "deterministic stratified holdout; holdout frac 0.10; seed default holdout; canonical unique node_ids identity; edges capped at 1000000"
                     .to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"integer","minimum":0,"maximum":255}},"node_ids":{"type":"array","maxItems":1000000,"items":{"type":"string","maxLength":4096}},"type_names":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"seed":{"type":"integer","minimum":0}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

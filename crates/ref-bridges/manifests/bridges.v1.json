@@ -8,7 +8,7 @@
   "codon": "br",
   "contracts": [
     {
-      "description": "Exact bridges, iterative Tarjan lowlink, undirected",
+      "description": "Exact bridges, iterative Tarjan lowlink, undirected; canonical unique node_ids identity; edges capped at 1000000",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -62,10 +62,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "bridges"
     },
     {
-      "description": "Deterministic stratified 10% holdout by predicate; seed optional",
+      "description": "deterministic stratified holdout; holdout frac 0.10; seed default holdout; canonical unique node_ids identity; edges capped at 1000000",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -123,6 +124,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "holdout"
     }
   ],
