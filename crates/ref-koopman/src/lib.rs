@@ -15,9 +15,13 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    // Wave121: length cap before materializing (sibling hard-truth
+    // caps at 100000); oversized x0/x was cloned whole first.
+    let arr = v.as_array().ok_or_else(|| err("number array required"))?;
+    if arr.len() > 100_000 {
+        return Err(err("number array too long (max 100000)"));
+    }
+    arr.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -618,10 +622,20 @@ const MAX_ELEMENTS: usize = 100_000;
 const MAX_STEPS: usize = 10_000;
 const MAX_FORECAST_CELLS: usize = 200_000;
 
+/// Canonical invisible/bidi lookalike set (wave121): error echo and
+/// identities must not carry these raw.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn bounded(s: &str) -> String {
     s.chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if invisible(c) { '?' } else { c })
         .collect()
 }
 fn check_fields(input: &Value, op: &str, allowed: &[&str]) -> Result<(), OrganelleError> {
@@ -654,10 +668,12 @@ fn checked_matrix(v: &Value, name: &str) -> Result<Vec<Vec<f64>>, OrganelleError
 fn opt_usize(input: &Value, key: &str, default: Option<usize>) -> Result<usize, OrganelleError> {
     match input.get(key) {
         None => default.ok_or_else(|| err(format!("{key} required (non-negative integer)"))),
+        // Wave121: bound in u64 before casting (32-bit truncation).
         Some(v) => v
             .as_u64()
+            .filter(|n| *n <= 1_000_000)
             .map(|n| n as usize)
-            .ok_or_else(|| err(format!("{key} must be a non-negative integer"))),
+            .ok_or_else(|| err(format!("{key} must be an integer in 0..=1000000"))),
     }
 }
 
@@ -678,8 +694,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => 2,
                 Some(v) => v
                     .as_i64()
-                    .filter(|d| *d >= 1)
-                    .ok_or_else(|| err("degree must be a positive integer"))?,
+                    .filter(|d| (1..=1_000_000).contains(d))
+                    .ok_or_else(|| err("degree must be an integer in 1..=1000000"))?,
             };
             let x = f64_list(&input["x"])?;
             if x.is_empty() || x.len() > MAX_LIFT_DIM {
@@ -854,35 +870,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "lift".to_string(),
                 description: "Polynomial observable lift degree 1/2".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x"],"additionalProperties":false,"properties":{"x":{"type":"array","minItems":1,"maxItems":512,"items":{"type":"number"}},"degree":{"type":"integer","minimum":1}}}),
+                input_schema: serde_json::json!({"type":"object","required":["x"],"additionalProperties":false,"properties":{"x":{"type":"array","minItems":1,"maxItems":512,"items":{"type":"number"}},"degree":{"type":"integer","minimum":1,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "dmd".to_string(),
                 description: "DMD eigenvalues/modes/K approx (complex as [re,im])".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["X","X_prime"],"additionalProperties":false,"properties":{"X":{"type":"array","minItems":1,"maxItems":64},"X_prime":{"type":"array","minItems":1,"maxItems":64},"rank":{"type":"integer","minimum":1}}}),
+                input_schema: serde_json::json!({"type":"object","required":["X","X_prime"],"additionalProperties":false,"properties":{"X":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"X_prime":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"rank":{"type":"integer","minimum":1,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "fit".to_string(),
                 description: "Fit Koopman from trajectory".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["trajectory"],"additionalProperties":false,"properties":{"trajectory":{"type":"array","minItems":2},"rank":{"type":"integer","minimum":1}}}),
+                input_schema: serde_json::json!({"type":"object","required":["trajectory"],"additionalProperties":false,"properties":{"trajectory":{"type":"array","minItems":2,"maxItems":10000,"items":{"type":"array","maxItems":64,"items":{"type":"number"}}},"rank":{"type":"integer","minimum":1,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "forecast".to_string(),
                 description: "Forecast with supplied real K".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x0","K","steps"],"additionalProperties":false,"properties":{"K":{"type":"array","minItems":1,"maxItems":64},"x0":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"number"}},"steps":{"type":"integer","minimum":0,"maximum":10000}}}),
+                input_schema: serde_json::json!({"type":"object","required":["x0","K","steps"],"additionalProperties":false,"properties":{"K":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"array","maxItems":64,"items":{"type":"number"}}},"x0":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"number"}},"steps":{"type":"integer","minimum":0,"maximum":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "reconstruction".to_string(),
                 description: "Reconstruction MSE with supplied real K".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["trajectory","K"],"additionalProperties":false,"properties":{"K":{"type":"array","minItems":1,"maxItems":64},"trajectory":{"type":"array","minItems":2}}}),
+                input_schema: serde_json::json!({"type":"object","required":["trajectory","K"],"additionalProperties":false,"properties":{"K":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"array","maxItems":64,"items":{"type":"number"}}},"trajectory":{"type":"array","minItems":2,"maxItems":10000,"items":{"type":"array","maxItems":64,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -1,127 +1,242 @@
 {
-  "schema_version": "1",
-  "name": "hard-truth",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "hu",
-  "version": "1.0.0",
-  "description": "Reference hard-truth math organelle (ALGOS hard_truth_math.py port)",
   "contracts": [
     {
-      "op": "words",
       "description": "Word tokens",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 100000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "words"
     },
     {
-      "op": "lsm_vector",
       "description": "LSM function-word vector",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 100000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "lsm_vector"
     },
     {
-      "op": "lsm_score",
       "description": "LSM score between vectors",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {
+            "additionalProperties": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            "type": "object"
+          },
+          "b": {
+            "additionalProperties": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            "type": "object"
+          }
+        },
         "required": [
           "a",
           "b"
         ],
         "type": "object"
-      }
+      },
+      "op": "lsm_score"
     },
     {
-      "op": "stable_hash",
       "description": "SHA256 prefix hash",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 100000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "stable_hash"
     },
     {
-      "op": "stylometry",
       "description": "Stylometry feature vector",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "dim": {
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "text": {
+            "maxLength": 100000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "stylometry"
     },
     {
-      "op": "persona_label",
       "description": "Persona pattern label",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 100000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "persona_label"
     },
     {
-      "op": "train_hinge",
       "description": "Hinge classifier training",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "epochs": {
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "samples": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "label": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "text": {
+                  "maxLength": 100000,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "text",
+                "label"
+              ],
+              "type": "object"
+            },
+            "maxItems": 10000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "samples"
         ],
         "type": "object"
-      }
+      },
+      "op": "train_hinge"
     },
     {
-      "op": "softmax",
       "description": "Softmax",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "scores": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "scores"
         ],
         "type": "object"
-      }
+      },
+      "op": "softmax"
     },
     {
-      "op": "parse_vector",
       "description": "Parse vector text",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 100000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "parse_vector"
     },
     {
-      "op": "parse_iso",
       "description": "Parse ISO datetime to epoch",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 100000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "parse_iso"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference hard-truth math organelle (ALGOS hard_truth_math.py port)",
+  "name": "hard-truth",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

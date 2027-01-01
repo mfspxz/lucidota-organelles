@@ -1,36 +1,66 @@
 {
- "schema_version": "1",
- "name": "cusum",
- "codon": "cu",
- "version": "1.0.0",
- "description": "Reference two-sided CUSUM change detection organelle (inventory A30)",
- "contracts": [
-  {
-   "op": "cusum",
-   "description": "two-sided CUSUM alarms with re-baselining",
-   "input_schema": {
-    "required": [
-     "series"
-    ],
-    "type": "object"
-   }
-  }
- ],
- "authority": {
-  "mutation_class": "read_only",
-  "declared_valence": "proven",
-  "required_capability": null,
-  "granted_capabilities": []
- },
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "receipt_policy": {
-  "content_addressed": true,
-  "algorithm": "sha256",
-  "chain": true
- }
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
+  "codon": "cu",
+  "contracts": [
+    {
+      "description": "two-sided CUSUM alarms with re-baselining",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "h_sigma": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "k_sigma": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "min_gap": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rebaseline_window": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "series": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "series"
+        ],
+        "type": "object"
+      },
+      "op": "cusum"
+    }
+  ],
+  "description": "Reference two-sided CUSUM change detection organelle (inventory A30)",
+  "name": "cusum",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }

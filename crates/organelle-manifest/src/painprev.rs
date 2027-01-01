@@ -71,11 +71,25 @@ impl GuardViolation {
     /// `AM-01 TOOL_RUNTIME_BAD_INPUT_VALUE $.count: expected type integer, found string`.
     pub fn describe(&self) -> String {
         // Bounded rendering (wave87: caller op echoed whole via field).
+        fn invisible_echo(c: char) -> bool {
+            // Wave121: canonical invisible/bidi lookalike set.
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        }
         fn bounded(s: &str) -> String {
             let mut out: String = s
                 .chars()
                 .take(64)
-                .map(|c| if c.is_control() { '?' } else { c })
+                .map(|c| if invisible_echo(c) { '?' } else { c })
                 .collect();
             if s.chars().nth(64).is_some() {
                 out.push_str("...");

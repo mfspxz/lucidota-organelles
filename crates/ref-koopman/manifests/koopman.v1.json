@@ -1,80 +1,203 @@
 {
-  "schema_version": "1",
-  "name": "koopman",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "ko",
-  "version": "1.0.0",
-  "description": "Reference Koopman/DMD organelle (ALGOS koopman_operator.py port)",
   "contracts": [
     {
-      "op": "lift",
       "description": "Polynomial observable lift degree 1/2",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "degree": {
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 512,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x"
         ],
         "type": "object"
-      }
+      },
+      "op": "lift"
     },
     {
-      "op": "dmd",
       "description": "DMD eigenvalues/modes/K approx (complex as [re,im])",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "X": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "X_prime": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "rank": {
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
         "required": [
           "X",
           "X_prime"
         ],
         "type": "object"
-      }
+      },
+      "op": "dmd"
     },
     {
-      "op": "fit",
       "description": "Fit Koopman from trajectory",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "rank": {
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "trajectory": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 64,
+              "type": "array"
+            },
+            "maxItems": 10000,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
         "required": [
           "trajectory"
         ],
         "type": "object"
-      }
+      },
+      "op": "fit"
     },
     {
-      "op": "forecast",
       "description": "Forecast with supplied real K",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "K": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 64,
+              "type": "array"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "steps": {
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "x0": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x0",
           "K",
           "steps"
         ],
         "type": "object"
-      }
+      },
+      "op": "forecast"
     },
     {
-      "op": "reconstruction",
       "description": "Reconstruction MSE with supplied real K",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "K": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 64,
+              "type": "array"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "trajectory": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 64,
+              "type": "array"
+            },
+            "maxItems": 10000,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
         "required": [
           "trajectory",
           "K"
         ],
         "type": "object"
-      }
+      },
+      "op": "reconstruction"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference Koopman/DMD organelle (ALGOS koopman_operator.py port)",
+  "name": "koopman",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

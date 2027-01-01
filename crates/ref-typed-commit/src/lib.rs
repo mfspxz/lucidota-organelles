@@ -83,6 +83,9 @@ pub const COMMIT_CAPABILITY: &str = "tc.commit";
 
 /// SHA-256 of the canonical JSON of a committed value.
 pub fn value_hash_for(value: &Value) -> Result<String, String> {
+    // Wave121: budget before the recursive canonicalizer (public API
+    // hashed arbitrarily deep/large values unbounded).
+    check_value_budget_str(value)?;
     hash_value_checked(value)
 }
 
@@ -114,11 +117,27 @@ where
     Value::deserialize(d).map(Some)
 }
 
+/// Canonical invisible/bidi lookalike set (wave121): error echo and
+/// identities must not carry these raw.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn bounded(s: &str) -> String {
-    s.chars()
+    // Wave121: truncation is marked, like sibling bounded() helpers.
+    let mut out: String = s
+        .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+        .map(|c| if invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,7 +236,7 @@ fn base_manifest() -> OrganelleManifest {
                     "properties": {
                         "key": {"type": "string", "minLength": 1, "maxLength": 4096},
                         "value": {},
-                        "parent": {"type": "string", "maxLength": 64}
+                        "parent": {"type": "string", "maxLength": 64, "pattern": "^([0-9a-f]{64})?$"}
                     }
                 }),
                 mutation_class: Some(MutationClass::Write),
@@ -287,10 +306,10 @@ pub fn manifest_v1() -> OrganelleManifestV1 {
                     "type": "object", "additionalProperties": false,
                     "required": ["commit_id", "key", "value_hash", "parent", "seq"],
                     "properties": {
-                        "commit_id": {"type": "string"},
-                        "key": {"type": "string"},
-                        "value_hash": {"type": "string"},
-                        "parent": {"type": "string"},
+                        "commit_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "key": {"type": "string", "maxLength": 4096},
+                        "value_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "parent": {"type": "string", "pattern": "^([0-9a-f]{64})?$"},
                         "seq": {"type": "integer", "minimum": 1}
                     }
                 }),
@@ -350,10 +369,7 @@ impl Default for TypedCommit {
 }
 
 fn valid_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 4096
-        && key.trim() == key
-        && !key.chars().any(|c| c.is_control())
+    !key.is_empty() && key.len() <= 4096 && key.trim() == key && !key.chars().any(invisible)
 }
 fn valid_commit_id(id: &str) -> bool {
     id.len() == 64
@@ -365,28 +381,40 @@ fn valid_commit_id(id: &str) -> bool {
 /// are bounded before hashing/storage/cloning; recursion in the
 /// canonicalizer is never reached with an unbounded nest.
 fn check_value_budget(value: &Value) -> Result<(), TypedError> {
+    check_value_budget_str(value).map_err(TypedError::validation)
+}
+fn check_value_budget_str(value: &Value) -> Result<(), String> {
+    // Wave121: escape-weighted exactly like canonical bytes; quote/
+    // backslash-heavy strings previously underestimated by 2x.
+    let esc = |s: &str| {
+        s.bytes()
+            .map(|b| match b {
+                b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+                b if b < 0x20 => 6,
+                _ => 1,
+            })
+            .sum::<usize>()
+    };
     let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
     let mut bytes: usize = 0;
     while let Some((v, depth)) = stack.pop() {
         if depth > 128 {
-            return Err(TypedError::validation("value nesting exceeds 128"));
+            return Err("value nesting exceeds 128".to_string());
         }
         bytes += 8;
         match v {
-            Value::String(s) => bytes += s.len() + s.chars().filter(|c| c.is_control()).count() * 5,
+            Value::String(s) => bytes += esc(s) + 2,
             Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
             Value::Object(m) => {
                 for (k, x) in m {
-                    bytes += k.len() + 4;
+                    bytes += esc(k) + 4;
                     stack.push((x, depth + 1));
                 }
             }
             _ => {}
         }
         if bytes > 1_000_000 {
-            return Err(TypedError::validation(
-                "value exceeds 1000000 canonical bytes",
-            ));
+            return Err("value exceeds 1000000 canonical bytes".to_string());
         }
     }
     Ok(())
@@ -721,7 +749,19 @@ mod tests {
     fn unknown_parent_rejected() {
         let d = dispatcher();
         let mut env = commit_envelope("x", serde_json::json!(0));
+        // Wave121: malformed parent is schema-Rejected (pattern);
+        // a well-formed but unknown parent reaches the handler (Failed).
         env.input["parent"] = serde_json::json!("deadbeef");
+        let err = d.dispatch(env.clone()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                organelle_typed::TypedDispatchError::Host(ref e)
+                    if e.verdict == organelle_host::CallVerdict::Rejected
+            ),
+            "{err:?}"
+        );
+        env.input["parent"] = serde_json::json!("00".repeat(32));
         let err = d.dispatch(env).unwrap_err();
         assert!(
             matches!(

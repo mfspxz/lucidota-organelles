@@ -57,11 +57,21 @@ pub use receipt_log::{
 
 /// Bounded caller-string echo for errors (wave87: host unknown-op
 /// reason echoed the full caller op string).
+fn invisible_echo(c: char) -> bool {
+    // Wave121: canonical invisible/bidi lookalike set; the host
+    // unknown-op echo carried these raw (typed-hash dispatch path).
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 pub(crate) fn bounded_echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if invisible_echo(c) { '?' } else { c })
         .collect();
     if s.chars().nth(64).is_some() {
         out.push_str("...");

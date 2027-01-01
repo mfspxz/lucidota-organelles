@@ -37,11 +37,21 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Bounded caller-string echo for errors (wave87: unbounded echo).
+/// Canonical invisible/bidi lookalike set (wave121): error echo and
+/// identities must not carry these raw.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().nth(64).is_some() {
         out.push_str("...");
@@ -110,7 +120,7 @@ fn manifest() -> OrganelleManifest {
             description: "append entry as one canonical JSON line".to_string(),
             input_schema: serde_json::json!({
                 "type": "object", "required": ["entry", "ledger_path"], "additionalProperties": false,
-                "properties": {"entry": {"type": "object"},
+                "properties": {"entry": {"type": "object", "properties": {"idempotency_key": {"type": "string", "maxLength": 4096}}},
                                "ledger_path": {"type": "string", "minLength": 1, "maxLength": 4096}}
             }),
             mutation_class: Some(MutationClass::Write),
@@ -146,14 +156,15 @@ fn cross_process_lock(path: &Path) -> Result<std::fs::File, OrganelleError> {
         .open(&lock_path)
         .map_err(|e| {
             OrganelleError::failed(format!(
+                // Wave121: bounded echo, not the full approved path.
                 "append refused: cannot open ledger lock {}: {e}",
-                Path::new(&lock_path).display()
+                bounded(&Path::new(&lock_path).to_string_lossy())
             ))
         })?;
     f.lock().map_err(|e| {
         OrganelleError::failed(format!(
             "append refused: cannot flock ledger lock {}: {e}",
-            Path::new(&lock_path).display()
+            bounded(&Path::new(&lock_path).to_string_lossy())
         ))
     })?;
     Ok(f)
@@ -301,6 +312,20 @@ fn find_idempotent(path: &Path, key: &str) -> Result<Option<String>, OrganelleEr
                         "idempotency check failed (refusing append): unparseable ledger line",
                     )
                 })?;
+                // Wave121: a valid-JSON non-object line, or a mistyped
+                // idempotency_key, is a corrupt ledger (this organelle
+                // only writes entry objects): fail closed instead of
+                // skipping a line that may have claimed the key.
+                let obj = v.as_object().ok_or_else(|| {
+                    OrganelleError::failed(
+                        "idempotency check failed (refusing append): non-object ledger line",
+                    )
+                })?;
+                if obj.get("idempotency_key").is_some_and(|k| !k.is_string()) {
+                    return Err(OrganelleError::failed(
+                        "idempotency check failed (refusing append): mistyped idempotency_key in ledger line",
+                    ));
+                }
                 if let Some(k) = v["idempotency_key"].as_str().filter(|k| !k.is_empty()) {
                     // First claim wins; a later same-key line (only
                     // possible via out-of-band writes) never replaces it.
@@ -389,9 +414,7 @@ impl Organelle for LedgerAppend {
             None => None,
             Some(Value::String(k)) if k.is_empty() => None,
             Some(Value::String(k))
-                if k.chars().count() <= 4096
-                    && k.trim() == k
-                    && !k.chars().any(|c| c.is_control()) =>
+                if k.chars().count() <= 4096 && k.trim() == k && !k.chars().any(invisible) =>
             {
                 Some(k.clone())
             }

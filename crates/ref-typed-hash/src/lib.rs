@@ -32,11 +32,21 @@ use serde_json::Value;
 pub const CODON: &str = "th";
 pub const VERSION: &str = "1.0.0";
 /// Bounded caller-string echo for errors (wave87: unbounded echo).
+/// Canonical invisible/bidi lookalike set (wave121): error echo and
+/// identities must not carry these raw.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().nth(64).is_some() {
         out.push_str("...");
@@ -98,7 +108,7 @@ fn base_manifest() -> OrganelleManifest {
                     "type": "object", "required": ["text", "expected_hex"], "additionalProperties": false,
                     "properties": {
                         "text": {"type": "string", "maxLength": 1000000},
-                        "expected_hex": {"type": "string"}
+                        "expected_hex": {"type": "string", "maxLength": 4096}
                     }
                 }),
                 mutation_class: None,
@@ -145,9 +155,9 @@ pub fn manifest_v1() -> OrganelleManifestV1 {
                     "type": "object", "additionalProperties": false,
                     "required": ["algorithm", "hex", "input_bytes"],
                     "properties": {
-                        "algorithm": {"type": "string"},
-                        "hex": {"type": "string"},
-                        "input_bytes": {"type": "integer", "minimum": 0}
+                        "algorithm": {"type": "string", "const": "sha256"},
+                        "hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "input_bytes": {"type": "integer", "minimum": 0, "maximum": 1000000}
                     }
                 }),
             },
@@ -160,7 +170,7 @@ pub fn manifest_v1() -> OrganelleManifestV1 {
                     "required": ["matches", "hex"],
                     "properties": {
                         "matches": {"type": "boolean"},
-                        "hex": {"type": "string"}
+                        "hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
                     }
                 }),
             },
@@ -216,6 +226,16 @@ impl TypedOrganelle for TypedHash {
         if input.text.len() > 1_000_000 {
             return Err(TypedError::validation("text exceeds 1000000 bytes"));
         }
+        // Wave121: expected_hex was unbounded and cloned whole into
+        // provenance serialization. Non-canonical within the cap stays
+        // a Proven false (pinned).
+        if input
+            .expected_hex
+            .as_ref()
+            .is_some_and(|h| h.chars().count() > 4096)
+        {
+            return Err(TypedError::validation("expected_hex exceeds 4096 chars"));
+        }
         match op {
             "sha256" if input.expected_hex.is_some() => {
                 return Err(TypedError::validation(
@@ -270,6 +290,39 @@ impl TypedOrganelle for TypedHash {
 /// `ref-hash-seal` does (sha256 over canonical JSON), proving the two
 /// organelles agree on the same digest function for JSON inputs.
 pub fn seal_value(v: &Value) -> Result<String, String> {
+    // Wave121: iterative budget before the recursive canonicalizer,
+    // escape-weighted like the canonical byte count.
+    let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
+    let mut bytes: usize = 0;
+    let esc = |s: &str| {
+        s.bytes()
+            .map(|b| match b {
+                b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+                b if b < 0x20 => 6,
+                _ => 1,
+            })
+            .sum::<usize>()
+    };
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > 128 {
+            return Err("value nesting exceeds 128".to_string());
+        }
+        bytes += 8;
+        match cur {
+            Value::String(s) => bytes += esc(s) + 2,
+            Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            Value::Object(m) => {
+                for (k, x) in m {
+                    bytes += esc(k) + 4;
+                    stack.push((x, depth + 1));
+                }
+            }
+            _ => {}
+        }
+        if bytes > 1_000_000 {
+            return Err("value exceeds 1000000 canonical bytes".to_string());
+        }
+    }
     hash_value_checked(v)
 }
 

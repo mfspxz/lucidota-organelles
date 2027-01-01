@@ -15,11 +15,21 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 }
 
 /// Bounded caller-string echo for errors (wave87: unbounded echo).
+/// Canonical invisible/bidi lookalike set (wave121): error echo and
+/// identities must not carry these raw.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().nth(64).is_some() {
         out.push_str("...");
@@ -38,17 +48,25 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     Ok(())
 }
 
-pub fn median(mut v: Vec<f64>) -> f64 {
+pub fn median(v: Vec<f64>) -> f64 {
+    // Wave121: non-finite samples poisoned the sort (Equal fallback)
+    // and -0.0 stayed negative; filter like cusum() does, canonicalize.
+    let mut v: Vec<f64> = v.into_iter().filter(|x| x.is_finite()).collect();
     if v.is_empty() {
         return 0.0;
     }
     v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = v.len();
-    if n % 2 == 1 {
+    let m = if n % 2 == 1 {
         v[n / 2]
     } else {
         // a/2 + b/2: (a + b) / 2 overflows to inf for huge same-sign pairs
         v[n / 2 - 1] / 2.0 + v[n / 2] / 2.0
+    };
+    if m == 0.0 {
+        0.0
+    } else {
+        m
     }
 }
 pub fn robust_sigma(y: &[f64]) -> f64 {
@@ -140,6 +158,7 @@ pub fn cusum(y: &[f64], cfg: &CusumConfig) -> Vec<CusumAlarm> {
     let cfg_owned;
     let cfg = if (cfg.k_sigma.is_finite() && cfg.k_sigma >= 0.0)
         && (cfg.h_sigma.is_finite() && cfg.h_sigma > 0.0)
+        && !(1..=2).contains(&cfg.rebaseline_window)
     {
         cfg
     } else {
@@ -153,6 +172,13 @@ pub fn cusum(y: &[f64], cfg: &CusumConfig) -> Vec<CusumAlarm> {
                 cfg.h_sigma
             } else {
                 d.h_sigma
+            },
+            // Wave121: window 1..=2 can never rebaseline (handle_op
+            // rejects it); direct API falls back to the default.
+            rebaseline_window: if (1..=2).contains(&cfg.rebaseline_window) {
+                d.rebaseline_window
+            } else {
+                cfg.rebaseline_window
             },
             ..*cfg
         };
@@ -325,7 +351,7 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "cusum".to_string(),
             description: "two-sided CUSUM alarms with re-baselining".to_string(),
-            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","maxItems":100000},"k_sigma":{"type":"number","minimum":0,"maximum":1000000},"h_sigma":{"type":"number","minimum":0,"maximum":1000000},"min_gap":{"type":"integer","minimum":0,"maximum":1000000},"rebaseline_window":{"type":"integer","minimum":0,"maximum":1000000}}}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","maxItems":100000,"items":{"type":"number"}},"k_sigma":{"type":"number","minimum":0,"maximum":1000000},"h_sigma":{"type":"number","minimum":0,"maximum":1000000},"min_gap":{"type":"integer","minimum":0,"maximum":1000000},"rebaseline_window":{"type":"integer","minimum":0,"maximum":1000000}}}),
             mutation_class: None,
             required_capability: None,
         }],

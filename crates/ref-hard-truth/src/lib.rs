@@ -83,11 +83,21 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
 }
 
 /// Bounded caller-string echo for errors (wave87: unbounded echo).
+/// Canonical invisible/bidi lookalike set (wave121): error echo and
+/// identities must not carry these raw.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().nth(64).is_some() {
         out.push_str("...");
@@ -490,7 +500,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 let label = s["label"]
                     .as_str()
                     .ok_or_else(|| err("sample label required (string)"))?;
-                if label.is_empty() || label.trim() != label || label.chars().count() > 4096 {
+                if label.is_empty()
+                    || label.trim() != label
+                    || label.chars().count() > 4096
+                    || label.chars().any(invisible)
+                {
                     return Err(err("sample label must be non-empty and unpadded"));
                 }
             }
@@ -601,10 +615,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             } else {
                 s
             };
-            let parsed: Result<Vec<f64>, _> =
-                s.split(',').map(|p| p.trim().parse::<f64>()).collect();
+            // Wave121: Python float() accepts digit-group underscores
+            // (between digits only); Rust parse rejects them whole.
+            let parse_py_float = |p: &str| -> Option<f64> {
+                let p = p.trim();
+                let bytes = p.as_bytes();
+                for (i, &b) in bytes.iter().enumerate() {
+                    if b == b'_'
+                        && (i == 0
+                            || i + 1 == bytes.len()
+                            || !bytes[i - 1].is_ascii_digit()
+                            || !bytes[i + 1].is_ascii_digit())
+                    {
+                        return None;
+                    }
+                }
+                p.replace('_', "").parse::<f64>().ok()
+            };
+            let parsed: Option<Vec<f64>> = s.split(',').map(parse_py_float).collect();
             Ok(serde_json::json!({"vector": match parsed {
-                Ok(v) if v.iter().all(|x| x.is_finite()) => serde_json::json!(v),
+                Some(v) if v.iter().all(|x| x.is_finite()) => serde_json::json!(v),
                 _ => Value::Null }}))
         }
         "parse_iso" => {
@@ -623,10 +653,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .split('-')
                     .map(|p| p.parse().ok())
                     .collect::<Option<_>>()?;
+                // Wave121: fromisoformat requires 4/2/2-digit date parts;
+                // f64 parsing below also accepted exponent/signed/
+                // trailing-dot time and offset components.
+                let date_widths = [4usize, 2, 2];
                 if d.len() != 3
-                    || date
-                        .split('-')
-                        .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+                    || date.split('-').enumerate().any(|(i, p)| {
+                        p.len() != date_widths[i] || !p.bytes().all(|b| b.is_ascii_digit())
+                    })
                     || !(1..=9999).contains(&d[0])
                     || !(1..=12).contains(&d[1])
                 {
@@ -654,8 +688,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     Some(i) if i > 0 => (&rest[..i], &rest[i..]),
                     _ => (rest, "+00:00"),
                 };
-                let t: Vec<f64> = time
-                    .split(':')
+                let time_parts: Vec<&str> = time.split(':').collect();
+                if time_parts.len() < 2
+                    || time_parts.len() > 3
+                    || time_parts[..2]
+                        .iter()
+                        .any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_digit()))
+                    || time_parts.get(2).is_some_and(|sec| {
+                        let (whole, frac) = match sec.split_once('.') {
+                            Some((w, f)) => (w, Some(f)),
+                            None => (*sec, None),
+                        };
+                        whole.len() != 2
+                            || !whole.bytes().all(|b| b.is_ascii_digit())
+                            || frac.is_some_and(|f| {
+                                f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit())
+                            })
+                    })
+                {
+                    return None;
+                }
+                let t: Vec<f64> = time_parts
+                    .iter()
                     .map(|p| p.parse().ok())
                     .collect::<Option<_>>()?;
                 if t.len() < 2 || t.len() > 3 {
@@ -670,6 +724,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return None;
                 }
                 let sign = if offset.starts_with('-') { -1.0 } else { 1.0 };
+                if offset[1..]
+                    .split(':')
+                    .any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return None;
+                }
                 let off: Vec<f64> = offset[1..]
                     .split(':')
                     .map(|p| p.parse().ok())
@@ -744,7 +804,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "lsm_score".to_string(),
                 description: "LSM score between vectors".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a", "b"],"properties":{"a":{"type":"object"},"b":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a", "b"],"properties":{"a":{"type":"object","additionalProperties":{"type":"number","minimum":0,"maximum":1}},"b":{"type":"object","additionalProperties":{"type":"number","minimum":0,"maximum":1}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -772,14 +832,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "train_hinge".to_string(),
                 description: "Hinge classifier training".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["samples"],"properties":{"samples":{"type":"array","maxItems":10000},"epochs":{"type":"integer","minimum":0,"maximum":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["samples"],"properties":{"samples":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"object","additionalProperties":false,"required":["text","label"],"properties":{"text":{"type":"string","maxLength":100000},"label":{"type":"string","minLength":1,"maxLength":4096}}}},"epochs":{"type":"integer","minimum":0,"maximum":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "softmax".to_string(),
                 description: "Softmax".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["scores"],"properties":{"scores":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["scores"],"properties":{"scores":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
