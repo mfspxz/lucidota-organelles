@@ -54,23 +54,46 @@ pub enum PolicyError {
 /// `DefaultDenyPolicy::default()` grants ZERO permissions. Hard security invariants
 /// (no operator private key access, no raw credentials, no raw shell, no Cold CAS
 /// mutation) fail closed in `validate()`.
+pub(crate) fn invisible(c: char) -> bool {
+    // Wave122: canonical invisible/bidi lookalike set (wave121 set
+    // plus bidi isolates U+2066..=U+2069).
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        )
+}
 pub(crate) fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+        .map(|c| if invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
 }
 pub(crate) fn canonical_id(v: &str) -> bool {
     // Wave88: control chars beyond NUL (newline/ESC/DEL) were accepted
-    // in subjects, partitions, lease subjects and scopes.
-    !v.is_empty() && v.trim() == v && !v.chars().any(|c| c.is_control()) && v.len() <= 256
+    // in subjects, partitions, lease subjects and scopes. Wave122:
+    // bidi/invisible lookalikes are distinct identities too.
+    !v.is_empty() && v.trim() == v && !v.chars().any(invisible) && v.len() <= 256
 }
 fn de_unique_partitions<'de, D>(d: D) -> Result<BTreeSet<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     // Wave88: duplicate entries were silently deduped by BTreeSet.
+    // Wave122: cap before collecting the set; validate()'s 1024
+    // cap only ran after the whole Vec was materialized.
     let v = Vec::<String>::deserialize(d)?;
+    if v.len() > 1024 {
+        return Err(serde::de::Error::custom(
+            "readable_partitions exceeds 1024 entries",
+        ));
+    }
     let set: BTreeSet<String> = v.iter().cloned().collect();
     if set.len() != v.len() {
         return Err(serde::de::Error::custom(
@@ -84,6 +107,14 @@ where
     D: serde::Deserializer<'de>,
 {
     let v = Vec::<AllowlistedMcpTool>::deserialize(d)?;
+    // Wave122: only 8 tool variants exist; more entries are
+    // necessarily duplicates/invalid and are refused at the cap
+    // rather than materialized whole.
+    if v.len() > 8 {
+        return Err(serde::de::Error::custom(
+            "allowlisted_tools exceeds 8 entries",
+        ));
+    }
     let set: BTreeSet<AllowlistedMcpTool> = v.iter().copied().collect();
     if set.len() != v.len() {
         return Err(serde::de::Error::custom(
@@ -371,8 +402,10 @@ pub fn approve_mutation(
             }
         }
         LifecycleState::ConcludedUnverified { workflow_id, .. } => {
+            // Wave122: this arm cloned the target whole while the
+            // Done/other arms bounded it.
             Err(PolicyError::MutationDenied {
-                target: workflow_id.clone(),
+                target: bounded(workflow_id),
                 verdict: TernaryVerdict::Unknown,
             })
         }

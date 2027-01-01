@@ -29,11 +29,27 @@ impl std::fmt::Display for HttpError {
     }
 }
 
+pub(crate) fn invisible(c: char) -> bool {
+    // Wave122: canonical invisible/bidi lookalike set (wave121 set
+    // plus bidi isolates U+2066..=U+2069).
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        )
+}
+
 fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+        .map(|c| if invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
 }
 
 fn parse_url(url: &str) -> Result<(String, u16, String, String), HttpError> {
@@ -232,6 +248,15 @@ fn do_request(
             {
                 return Err(HttpError(format!("malformed header name: {}", bounded(&k))));
             }
+            // Wave122: header values carried C0/DEL controls
+            // (ESC terminal sequences) through to callers; HTAB
+            // is the only permitted control.
+            if v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+                return Err(HttpError(format!(
+                    "malformed header value for: {}",
+                    bounded(&k)
+                )));
+            }
             if k.eq_ignore_ascii_case("content-length") {
                 let n: usize = v
                     .parse()
@@ -323,9 +348,17 @@ fn do_request(
                 return Err(HttpError("bad chunk size".to_string()));
             };
             if size == 0 {
-                // Trailers until an empty line.
+                // Trailers until an empty line (count-capped: a
+                // server streaming trailer lines forever must not
+                // hold the client past its inactivity timeout).
+                let mut trailers = 0usize;
                 while let Some(t) = read_line(&mut stream) {
                     if t.is_empty() {
+                        break;
+                    }
+                    trailers += 1;
+                    if trailers > 512 {
+                        truncated = true;
                         break;
                     }
                 }
@@ -345,6 +378,13 @@ fn do_request(
                         if body_out.len() < cap {
                             let take = n.min(cap - body_out.len());
                             body_out.extend_from_slice(&buf[..take]);
+                        }
+                        // Wave122: cap reached (body already past
+                        // max_bytes) — stop reading the rest of a
+                        // potentially huge declared chunk; the
+                        // outer check reports truncation.
+                        if body_out.len() >= cap {
+                            break;
                         }
                     }
                     Err(_) => {
@@ -473,9 +513,11 @@ fn decode_entities(s: &str) -> String {
                     .or_else(|| entity.strip_prefix("#X"))
                     .and_then(|h| u32::from_str_radix(h, 16).ok())
                     .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()));
-                // NUL/control numeric entities are not decoded into text.
-                num.filter(|n| *n >= 0x20 && *n != 0x7f)
-                    .and_then(char::from_u32)
+                // NUL/control/invisible numeric entities are not
+                // decoded into text (Wave122: bidi overrides,
+                // isolates, C1 controls and BOM were decoded).
+                num.and_then(char::from_u32)
+                    .filter(|c| !invisible(*c))
                     .map(|c| c.to_string())
             }
         };
@@ -503,7 +545,10 @@ fn strip_tags(html: &str) -> (String, Option<String>, Vec<String>) {
     let mut text = String::new();
     let mut title: Option<String> = None;
     let mut links = Vec::new();
-    let mut skip_depth: i32 = 0; // inside script/style
+    // Wave122: skip state is a stack of the elements that opened
+    // it; a mismatched close (</style> inside <script>) must not
+    // end the skip and leak script/style content into text.
+    let mut skip_stack: Vec<&'static str> = Vec::new();
     let mut in_title = false;
     let mut title_buf = String::new();
     let bytes = html.as_bytes();
@@ -514,7 +559,7 @@ fn strip_tags(html: &str) -> (String, Option<String>, Vec<String>) {
                 match html[i + 4..].find("-->") {
                     Some(end) => {
                         i += 4 + end + 3;
-                        if skip_depth == 0 && !in_title {
+                        if skip_stack.is_empty() && !in_title {
                             text.push(' ');
                         }
                         continue;
@@ -547,12 +592,19 @@ fn strip_tags(html: &str) -> (String, Option<String>, Vec<String>) {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if tag_name == "script" || tag_name == "style" {
+                    let name: &'static str = if tag_name == "script" {
+                        "script"
+                    } else {
+                        "style"
+                    };
                     if closing {
-                        skip_depth = skip_depth.saturating_sub(1);
+                        if skip_stack.last() == Some(&name) {
+                            skip_stack.pop();
+                        }
                     } else if !self_closing {
-                        skip_depth += 1;
+                        skip_stack.push(name);
                     }
-                } else if tag_name == "title" && skip_depth == 0 {
+                } else if tag_name == "title" && skip_stack.is_empty() {
                     if closing {
                         in_title = false;
                         if title.is_none() {
@@ -562,12 +614,12 @@ fn strip_tags(html: &str) -> (String, Option<String>, Vec<String>) {
                         in_title = true;
                         title_buf.clear();
                     }
-                } else if tag_name == "a" && !closing && skip_depth == 0 {
+                } else if tag_name == "a" && !closing && skip_stack.is_empty() {
                     if let Some(href) = extract_attr(tag, "href") {
                         links.push(decode_entities(&href));
                     }
                 }
-                if skip_depth == 0 && !in_title {
+                if skip_stack.is_empty() && !in_title {
                     text.push(' ');
                 }
                 i = j + 1;
@@ -576,7 +628,7 @@ fn strip_tags(html: &str) -> (String, Option<String>, Vec<String>) {
         }
         // Consume one full UTF-8 char.
         let ch_len = html[i..].chars().next().map_or(1, |c| c.len_utf8());
-        if skip_depth == 0 {
+        if skip_stack.is_empty() {
             if in_title {
                 title_buf.push_str(&html[i..i + ch_len]);
             } else {
@@ -624,8 +676,11 @@ fn extract_attr(tag: &str, name: &str) -> Option<String> {
                 value = Some(inner[..end].to_string());
                 rest = &inner[end + q.len_utf8()..];
             } else {
+                // Wave122: an unquoted value ends at whitespace
+                // (or the tag's '>'), not at '/': href=/a/b is
+                // one value, previously truncated to "".
                 let end = after_eq
-                    .find(|c: char| c.is_whitespace() || c == '/')
+                    .find(|c: char| c.is_whitespace())
                     .unwrap_or(after_eq.len());
                 value = Some(after_eq[..end].to_string());
                 rest = &after_eq[end..];

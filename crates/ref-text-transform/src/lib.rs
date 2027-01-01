@@ -75,7 +75,8 @@ fn count_lines(s: &str) -> usize {
             }
             // Wave89: Unicode line/paragraph separators and NEL are
             // line terminators too, not ordinary characters.
-            '\n' | '\u{2028}' | '\u{2029}' | '\u{85}' => {
+            // Wave122: VT/FF are line terminators too (splitlines class).
+            '\n' | '\u{b}' | '\u{c}' | '\u{2028}' | '\u{2029}' | '\u{85}' => {
                 n += 1;
                 last_was_terminator = true;
             }
@@ -92,6 +93,10 @@ fn count_lines(s: &str) -> usize {
 fn slug(s: &str) -> String {
     s.to_lowercase()
         .chars()
+        // Wave122: combining marks and word joiners are dropped,
+        // not separators — decomposed "résumé" must slug by its
+        // letters, and a joiner's purpose is joining.
+        .filter(|c| !is_combining_mark(*c) && *c != '\u{2060}')
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect::<String>()
         .split('-')
@@ -100,13 +105,43 @@ fn slug(s: &str) -> String {
         .join("-")
 }
 
+/// Combining diacritical marks (the common blocks; full Unicode
+/// general-category data is not in std, so this is a bounded
+/// subset, stated plainly).
+fn is_combining_mark(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036f}'
+        | '\u{1ab0}'..='\u{1aff}'
+        | '\u{1dc0}'..='\u{1dff}'
+        | '\u{20d0}'..='\u{20ff}'
+        | '\u{fe20}'..='\u{fe2f}')
+}
+
+fn invisible(c: char) -> bool {
+    // Wave122: canonical invisible/bidi lookalike set (wave121 set
+    // plus bidi isolates U+2066..=U+2069).
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        )
+}
+
 /// Wave89: error echoes are bounded/masked — an unknown op/field/mode
 /// must not reflect megabytes or terminal controls into logs/receipts.
+/// Wave122: the mask covers the invisible/bidi set and truncation
+/// is marked.
 fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+        .map(|c| if invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
 }
 
 impl Organelle for TextTransform {
@@ -132,10 +167,10 @@ impl Organelle for TextTransform {
         if let Some(obj) = input.as_object() {
             for k in obj.keys() {
                 if k != "text" && k != "mode" {
-                    return Err(OrganelleError::failed(format!(
-                        "unknown field \"{}\" for op transform",
-                        bounded(k)
-                    )));
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("unknown field \"{}\" for op transform", bounded(k)),
+                    ));
                 }
             }
         }
@@ -146,22 +181,25 @@ impl Organelle for TextTransform {
         let mode = input
             .get("mode")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| OrganelleError::failed("missing string field \"mode\""))?;
+            .ok_or_else(|| OrganelleError::new("rejected", "missing string field \"mode\""))?;
         if !matches!(
             mode,
             "upper" | "lower" | "reverse" | "slug" | "words" | "lines" | "trim"
         ) {
-            return Err(OrganelleError::failed(format!(
-                "unknown mode {}",
-                bounded(mode)
-            )));
+            return Err(OrganelleError::new(
+                "rejected",
+                format!("unknown mode {}", bounded(mode)),
+            ));
         }
         let text = input
             .get("text")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| OrganelleError::failed("missing string field \"text\""))?;
+            .ok_or_else(|| OrganelleError::new("rejected", "missing string field \"text\""))?;
         if text.len() > 1_000_000 {
-            return Err(OrganelleError::failed("text exceeds 1000000 bytes"));
+            return Err(OrganelleError::new(
+                "rejected",
+                "text exceeds 1000000 bytes",
+            ));
         }
         let result = match mode {
             "upper" => Value::String(text.to_uppercase()),
@@ -170,11 +208,11 @@ impl Organelle for TextTransform {
             "slug" => Value::String(slug(text)),
             // Wave56: BOM / zero-width space are invisible padding;
             // char::is_whitespace does not cover them.
+            // Wave122: trim strips the whole canonical invisible
+            // set at the edges, not only BOM/ZWSP (wave56).
             "trim" => Value::String(
-                text.trim_matches(|c: char| {
-                    c.is_whitespace() || c == '\u{feff}' || c == '\u{200b}'
-                })
-                .to_string(),
+                text.trim_matches(|c: char| c.is_whitespace() || invisible(c))
+                    .to_string(),
             ),
             // Wave89: BOM/ZWSP separate words, agreeing with trim.
             "words" => Value::from(

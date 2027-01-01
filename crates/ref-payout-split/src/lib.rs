@@ -45,11 +45,27 @@ use std::marker::PhantomData;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PartyId(String);
 
+pub(crate) fn invisible(c: char) -> bool {
+    // Wave122: canonical invisible/bidi lookalike set (wave121 set
+    // plus bidi isolates U+2066..=U+2069).
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        )
+}
+
 pub(crate) fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+        .map(|c| if invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
 }
 pub const MAX_TABLE_ENTRIES: usize = 10_000;
 pub const MAX_MEMO_CHARS: usize = 100_000;
@@ -61,8 +77,9 @@ impl PartyId {
             return Err(SplitError::EmptyPartyId);
         }
         // Wave88: padded/control/oversized identities were distinct
-        // parties (and unbounded error echoes).
-        if id.len() > 4096 || id.trim() != id || id.chars().any(|c| c.is_control()) {
+        // parties (and unbounded error echoes). Wave122: bidi /
+        // invisible lookalikes are distinct parties too.
+        if id.len() > 4096 || id.trim() != id || id.chars().any(invisible) {
             return Err(SplitError::InvalidPartyId);
         }
         Ok(PartyId(id))
@@ -210,7 +227,7 @@ impl fmt::Display for SplitError {
         match self {
             SplitError::EmptyPartyId => write!(f, "party id must not be empty"),
             SplitError::InvalidPartyId => {
-                write!(f, "party id must be unpadded, control-free, <=4096 bytes")
+                write!(f, "party id must be unpadded, invisible-free, <=4096 bytes")
             }
             SplitError::EmptyTable => write!(f, "split table must not be empty"),
             SplitError::DuplicateParty(p) => {
@@ -661,6 +678,21 @@ pub mod jsonl {
             {
                 return Err(SplitError::BadRecord("memo exceeds 100000 chars".into()));
             }
+            // Wave122: cap table/parts before cloning rows into
+            // PartyIds; parts can never legitimately exceed the
+            // table cap, and an oversized record is a bad record,
+            // not a verification mismatch discovered after
+            // materializing it whole.
+            if rec.table.len() > MAX_TABLE_ENTRIES {
+                return Err(SplitError::BadRecord(
+                    "entry table exceeds 10000 entries".into(),
+                ));
+            }
+            if rec.parts.len() > MAX_TABLE_ENTRIES {
+                return Err(SplitError::BadRecord(
+                    "entry parts exceeds 10000 entries".into(),
+                ));
+            }
             let table = SplitTable::new(party_vec(&rec.table)?)?;
             let rule = rule_from_record(&rec.rule)?;
             let parts = party_vec(&rec.parts)?;
@@ -679,8 +711,10 @@ pub mod jsonl {
         }
 
         pub fn from_json(line: &str) -> Result<SplitEntry<M>, SplitError> {
-            let rec: EntryRecord =
-                serde_json::from_str(line).map_err(|e| SplitError::BadRecord(e.to_string()))?;
+            // Wave122: bound the serde echo (unknown field names
+            // are reflected whole by serde error messages).
+            let rec: EntryRecord = serde_json::from_str(line)
+                .map_err(|e| SplitError::BadRecord(bounded(&e.to_string())))?;
             Self::from_record(rec)
         }
     }
@@ -805,14 +839,17 @@ mod surface {
                             "properties": {
                                 "seq": {"type": "integer", "minimum": 0},
                                 "gross_cents": {"type": "integer", "minimum": 0},
-                                "table": {"type": "array", "maxItems": 10000},
+                                "table": {"type": "array", "minItems": 1, "maxItems": 10000,
+                                    "items": {"type": "array", "minItems": 2, "maxItems": 2}},
                                 "rule": {"type": "object", "additionalProperties": false,
+                                    "required": ["kind"],
                                     "properties": {
-                                        "kind": {"type": "string"},
-                                        "tie_break": {},
-                                        "party": {}
+                                        "kind": {"enum": ["largest_remainder", "entire_remainder_to"]},
+                                        "tie_break": {"enum": ["earliest_in_table", "lowest_party_id", null]},
+                                        "party": {"maxLength": 4096}
                                     }},
-                                "parts": {"type": "array", "maxItems": 10000},
+                                "parts": {"type": "array", "minItems": 1, "maxItems": 10000,
+                                    "items": {"type": "array", "minItems": 2, "maxItems": 2}},
                                 "memo": {"maxLength": 100000},
                                 "is_simulated": {"type": "boolean"}
                             }
@@ -891,8 +928,11 @@ mod surface {
     }
 
     fn parse_rule(input: &Value) -> Result<RemainderRule, OrganelleError> {
-        let rec: RuleRecord = serde_json::from_value(input["rule"].clone())
-            .map_err(|e| OrganelleError::new("rejected", format!("rule: {e}")))?;
+        // Wave122: serde errors echo unknown field names whole;
+        // bound the echo like every other error path here.
+        let rec: RuleRecord = serde_json::from_value(input["rule"].clone()).map_err(|e| {
+            OrganelleError::new("rejected", format!("rule: {}", bounded(&e.to_string())))
+        })?;
         rule_from_record(&rec).map_err(rejected)
     }
 
@@ -938,7 +978,12 @@ mod surface {
                 "verify_entry" => {
                     check_fields(&input, &["entry"])?;
                     let rec: super::EntryRecord = serde_json::from_value(input["entry"].clone())
-                        .map_err(|e| OrganelleError::new("rejected", format!("entry: {e}")))?;
+                        .map_err(|e| {
+                            OrganelleError::new(
+                                "rejected",
+                                format!("entry: {}", bounded(&e.to_string())),
+                            )
+                        })?;
                     let entry = SplitEntry::<Simulated>::from_record(rec).map_err(rejected)?;
                     Ok(json!({
                         "valid": true,

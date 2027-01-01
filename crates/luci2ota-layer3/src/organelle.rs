@@ -38,7 +38,15 @@ fn policy(input: &Value) -> Result<DefaultDenyPolicy, OrganelleError> {
             return Err(err("readable_partitions exceeds 1024 entries"));
         }
     }
-    serde_json::from_value(raw.clone()).map_err(|e| err(format!("policy: {e}")))
+    // Wave122: same pre-clone cap for tools (8 variants exist).
+    if let Some(tools) = raw.get("allowlisted_tools").and_then(|v| v.as_array()) {
+        if tools.len() > 8 {
+            return Err(err("allowlisted_tools exceeds 8 entries"));
+        }
+    }
+    // Wave122: serde errors echo unknown fields/variants whole.
+    serde_json::from_value(raw.clone())
+        .map_err(|e| err(format!("policy: {}", bounded(&e.to_string()))))
 }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -46,11 +54,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "policy_validate" => {
             check_fields(input, &["policy"])?;
             let p = policy(input)?;
+            // Wave122: an invalid subject is echoed bounded/masked,
+            // never whole; a valid subject is canonical (<=256
+            // bytes, invisible-free) and returned exact.
             match p.validate() {
                 Ok(()) => Ok(json!({"valid": true, "subject": p.subject})),
-                Err(e) => {
-                    Ok(json!({"valid": false, "subject": p.subject, "reason": e.to_string()}))
-                }
+                Err(e) => Ok(json!({
+                    "valid": false,
+                    "subject": bounded(&p.subject),
+                    "reason": e.to_string()
+                })),
             }
         }
         "policy_permits" => {
@@ -58,9 +71,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let p = policy(input)?;
             p.validate().map_err(|e| err(e.to_string()))?;
             let tool: Option<AllowlistedMcpTool> = match input.get("tool") {
-                Some(t) => {
-                    Some(serde_json::from_value(t.clone()).map_err(|e| err(format!("tool: {e}")))?)
-                }
+                Some(t) => Some(
+                    serde_json::from_value(t.clone())
+                        .map_err(|e| err(format!("tool: {}", bounded(&e.to_string()))))?,
+                ),
                 None => None,
             };
             // Wave88: mistyped partition silently became null.
@@ -84,9 +98,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(_) => return Err(err("subject must be a string")),
             };
             let principal: PrincipalKind = match input.get("principal") {
-                Some(v) => {
-                    serde_json::from_value(v.clone()).map_err(|e| err(format!("principal: {e}")))?
-                }
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| err(format!("principal: {}", bounded(&e.to_string()))))?,
                 None => PrincipalKind::DelegatedAgent,
             };
             let p = DefaultDenyPolicy::deny_all(subject, principal);
@@ -101,17 +114,43 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 
 fn contract(op: &str, description: &str) -> Contract {
+    // Wave122: the policy schema was a bare {"type":"object"} and
+    // tool/principal were untyped strings; declare the exact
+    // policy shape and the enum sets the handler accepts.
+    let policy_schema = json!({
+    "type":"object","additionalProperties":false,
+    "required":["subject","principal","allow_raw_shell","allow_raw_credentials",
+        "allow_operator_key_access","allow_cas_mutation","allow_network_egress",
+        "readable_partitions","allowlisted_tools","wasmi_fuel_limit"],
+    "properties":{
+        "subject":{"type":"string","minLength":1,"maxLength":256},
+        "principal":{"enum":["operator","delegated_agent","system_service","untrusted_origin"]},
+        "allow_raw_shell":{"type":"boolean"},
+        "allow_raw_credentials":{"type":"boolean"},
+        "allow_operator_key_access":{"type":"boolean"},
+        "allow_cas_mutation":{"type":"boolean"},
+        "allow_network_egress":{"type":"boolean"},
+        "readable_partitions":{"type":"array","maxItems":1024,
+            "items":{"type":"string","minLength":1,"maxLength":256}},
+        "allowlisted_tools":{"type":"array","maxItems":8,
+            "items":{"enum":["drop_evidence","search_partition","lookup_entity",
+                "workflow_status","queue_for_operator","verify_receipt",
+                "docs_lookup","graph_analyze"]}},
+        "wasmi_fuel_limit":{"type":"integer","minimum":0,"maximum":1000000000000i64}
+    }});
     let input_schema = match op {
         "policy_validate" => json!({"type":"object","required":["policy"],
-            "additionalProperties":false,"properties":{"policy":{"type":"object"}}}),
+            "additionalProperties":false,"properties":{"policy":policy_schema}}),
         "policy_permits" => json!({"type":"object","required":["policy"],
             "additionalProperties":false,"properties":{
-                "policy":{"type":"object"},
-                "tool":{"type":"string","maxLength":64},
+                "policy":policy_schema,
+                "tool":{"enum":["drop_evidence","search_partition","lookup_entity",
+                    "workflow_status","queue_for_operator","verify_receipt",
+                    "docs_lookup","graph_analyze"]},
                 "partition":{"type":"string","maxLength":256}}}),
         _ => json!({"type":"object","additionalProperties":false,"properties":{
             "subject":{"type":"string","minLength":1,"maxLength":256},
-            "principal":{"type":"string","maxLength":64}}}),
+            "principal":{"enum":["operator","delegated_agent","system_service","untrusted_origin"]}}}),
     };
     Contract {
         op: op.to_string(),

@@ -22,14 +22,16 @@ fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "now".to_string(),
-                description: "current UTC time".to_string(),
+                description: "current UTC time; returns {utc_iso, unix_secs}".to_string(),
                 input_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "tick".to_string(),
-                description: "monotonic nanoseconds since organelle start".to_string(),
+                description:
+                    "monotonic nanoseconds since organelle start; returns {monotonic_nanos}"
+                        .to_string(),
                 input_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
                 mutation_class: None,
                 required_capability: None,
@@ -50,11 +52,27 @@ fn manifest() -> OrganelleManifest {
     }
 }
 
+fn invisible(c: char) -> bool {
+    // Wave122: canonical invisible/bidi lookalike set (wave121 set
+    // plus bidi isolates U+2066..=U+2069).
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        )
+}
+
 fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+        .map(|c| if invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
 }
 
 /// ISO-8601 UTC for one captured instant (Wave88: `now` previously
@@ -105,28 +123,36 @@ impl Organelle for TimeOracle {
         // Wave56: input was ignored entirely — unknown/typo'd fields and
         // non-object inputs were silently accepted on direct handle.
         if matches!(op, "now" | "tick") {
+            // Wave122: input errors are schema-class rejections,
+            // not organelle failures.
             let obj = input
                 .as_object()
-                .ok_or_else(|| OrganelleError::failed("input must be an empty object"))?;
+                .ok_or_else(|| OrganelleError::new("rejected", "input must be an empty object"))?;
             if let Some(k) = obj.keys().next() {
-                return Err(OrganelleError::failed(format!(
-                    "unknown field \"{}\" for op {op}",
-                    bounded(k)
-                )));
+                return Err(OrganelleError::new(
+                    "rejected",
+                    format!("unknown field \"{}\" for op {op}", bounded(k)),
+                ));
             }
         }
         match op {
             "now" => {
+                // Wave122: a clock before the epoch fabricated
+                // 1970-01-01 as if it were the current time; an
+                // unverified clock (Candidate valence) must fail
+                // honestly instead.
                 let dur = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
+                    .map_err(|_| OrganelleError::failed("system clock is before the Unix epoch"))?;
                 Ok(serde_json::json!({
                     "utc_iso": iso_from_unix(dur.as_secs(), dur.subsec_micros()),
                     "unix_secs": dur.as_secs(),
                 }))
             }
             "tick" => Ok(serde_json::json!({
-                "monotonic_nanos": self.start.elapsed().as_nanos() as u64,
+                // Wave122: saturate instead of truncating u128.
+                "monotonic_nanos": u64::try_from(self.start.elapsed().as_nanos())
+                    .unwrap_or(u64::MAX),
             })),
             _ => Err(OrganelleError::not_found(format!(
                 "unknown op {}",
