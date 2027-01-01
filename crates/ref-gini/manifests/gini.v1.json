@@ -12,6 +12,7 @@
                 "additionalProperties": false,
                 "properties": {
                     "values": {
+                        "description": "finite non-negative numbers; integers beyond 2^53 rejected (handler-enforced)",
                         "items": {
                             "minimum": 0,
                             "type": "number"
@@ -24,7 +25,8 @@
                     "values"
                 ],
                 "type": "object"
-            }
+            },
+            "mutation_class": "read_only"
         }
     ],
     "authority": {

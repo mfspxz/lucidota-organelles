@@ -12,14 +12,18 @@
                 "additionalProperties": false,
                 "properties": {
                     "e": {
+                        "maximum": 18446744073709551615,
                         "minimum": 2,
                         "type": "integer"
                     },
                     "message": {
+                        "description": "message < n (handler-enforced)",
+                        "maximum": 18446744073709551615,
                         "minimum": 0,
                         "type": "integer"
                     },
                     "n": {
+                        "maximum": 18446744073709551615,
                         "minimum": 4,
                         "type": "integer"
                     }
@@ -30,7 +34,8 @@
                     "n"
                 ],
                 "type": "object"
-            }
+            },
+            "mutation_class": "read_only"
         },
         {
             "op": "decrypt",
@@ -39,14 +44,18 @@
                 "additionalProperties": false,
                 "properties": {
                     "ciphertext": {
+                        "description": "ciphertext < n (handler-enforced)",
+                        "maximum": 18446744073709551615,
                         "minimum": 0,
                         "type": "integer"
                     },
                     "d": {
+                        "maximum": 18446744073709551615,
                         "minimum": 2,
                         "type": "integer"
                     },
                     "n": {
+                        "maximum": 18446744073709551615,
                         "minimum": 4,
                         "type": "integer"
                     }
@@ -57,7 +66,8 @@
                     "n"
                 ],
                 "type": "object"
-            }
+            },
+            "mutation_class": "read_only"
         }
     ],
     "authority": {

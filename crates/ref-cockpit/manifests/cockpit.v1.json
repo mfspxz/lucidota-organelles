@@ -12,22 +12,28 @@
                 "additionalProperties": false,
                 "properties": {
                     "claims_with_evidence": {
+                        "description": "claims_with_evidence <= total_claims_emitted (handler-enforced)",
+                        "maximum": 18446744073709551615,
                         "minimum": 0,
                         "type": "integer"
                     },
                     "displayed_ok": {
+                        "maximum": 18446744073709551615,
                         "minimum": 0,
                         "type": "integer"
                     },
                     "exports_missing_audit_step": {
+                        "maximum": 18446744073709551615,
                         "minimum": 0,
                         "type": "integer"
                     },
                     "total_claims_emitted": {
+                        "maximum": 18446744073709551615,
                         "minimum": 0,
                         "type": "integer"
                     },
                     "unknown_displayed_as_ok": {
+                        "maximum": 18446744073709551615,
                         "minimum": 0,
                         "type": "integer"
                     }
@@ -40,7 +46,8 @@
                     "exports_missing_audit_step"
                 ],
                 "type": "object"
-            }
+            },
+            "mutation_class": "read_only"
         }
     ],
     "authority": {

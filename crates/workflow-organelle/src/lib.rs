@@ -269,32 +269,43 @@ fn valid_cap(c: &str) -> bool {
     n >= 2
 }
 
-/// Wave97: bounded/masked error echo; canonical identity check
-/// (padded/invisible/bidi identities minted lookalikes).
+/// Wave132: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave97 set let these mint lookalike identities
+/// and leak through error echoes; truncation marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
 }
 fn canonical_id(s: &str) -> bool {
     !s.is_empty()
         && s.chars().count() <= 256
         && s.trim() == s
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-        })
+        && !s
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_invisible(c))
 }
 
 fn valid_ratchet_path(p: &str) -> bool {
@@ -575,34 +586,104 @@ pub fn lift(
     observed_edges: &[(String, String)],
     dial: Dial,
 ) -> Lifted {
-    let names: BTreeSet<&str> = manifests.iter().map(|m| m.name.as_str()).collect();
+    // Wave132: manifests were copied verbatim — duplicate names
+    // minted duplicate step ids, cap.self.certify / bad caps and
+    // non-canonical names entered the spec, and duplicate/self/cycle
+    // edges were admitted, so the lifted spec failed validate_spec.
+    // Invalid/duplicate manifests are quarantined (their edges land
+    // in unknown_edges); caps/kinds canonicalized sorted-deduped.
     let mut steps = Vec::new();
     let mut all_caps = BTreeSet::new();
+    let mut names: BTreeSet<&str> = BTreeSet::new();
     for m in manifests {
+        let caps_ok = m
+            .caps_provided
+            .iter()
+            .chain(m.caps_required.iter())
+            .all(|c| valid_cap(c) && c != "cap.self.certify");
+        let kinds_ok = m.receipt_kinds.iter().all(|r| canonical_id(r));
+        if !canonical_id(&m.name) || !caps_ok || !kinds_ok || !names.insert(m.name.as_str()) {
+            continue;
+        }
         for c in m.caps_provided.iter().chain(m.caps_required.iter()) {
             all_caps.insert(c.clone());
         }
+        let mut requires_caps: Vec<String> = if m.caps_required.is_empty() {
+            m.caps_provided.clone()
+        } else {
+            m.caps_required.clone()
+        };
+        requires_caps.sort();
+        requires_caps.dedup();
+        let mut emits_receipts = m.receipt_kinds.clone();
+        emits_receipts.sort();
+        emits_receipts.dedup();
         steps.push(Step {
             id: m.name.clone(),
             organelle: m.name.clone(),
             role: StepRole::Worker,
-            requires_caps: if m.caps_required.is_empty() {
-                m.caps_provided.clone()
-            } else {
-                m.caps_required.clone()
-            },
-            emits_receipts: m.receipt_kinds.clone(),
+            requires_caps,
+            emits_receipts,
             quarantine_on_err: m.quarantine_policy == QuarantinePolicy::FailClosed,
             zoom: m.zoom,
         });
     }
-    let mut edges = Vec::new();
+    let mut edges: Vec<(String, String)> = Vec::new();
     let mut unknown_edges = Vec::new();
-    for (a, b) in observed_edges {
-        if names.contains(a.as_str()) && names.contains(b.as_str()) {
-            edges.push((a.clone(), b.clone()));
+    let mut seen_edges: BTreeSet<&(String, String)> = BTreeSet::new();
+    for e in observed_edges {
+        let (a, b) = e;
+        if a == b || !names.contains(a.as_str()) || !names.contains(b.as_str()) {
+            unknown_edges.push(e.clone());
+        } else if seen_edges.insert(e) {
+            edges.push(e.clone());
         } else {
-            unknown_edges.push((a.clone(), b.clone()));
+            unknown_edges.push(e.clone());
+        }
+    }
+    // Cycle quarantine (Kahn): edges among nodes left in a cyclic
+    // remainder move to unknown_edges, in observed order.
+    {
+        let mut indeg: BTreeMap<&str, usize> = names.iter().map(|n| (*n, 0)).collect();
+        let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (a, b) in &edges {
+            *indeg.get_mut(b.as_str()).unwrap() += 1;
+            adj.entry(a.as_str()).or_default().push(b.as_str());
+        }
+        let mut queue: Vec<&str> = indeg
+            .iter()
+            .filter(|&(_, &d)| d == 0)
+            .map(|(&k, _)| k)
+            .collect();
+        while let Some(n) = queue.pop() {
+            if let Some(next) = adj.get(n) {
+                for b in next {
+                    let d = indeg.get_mut(b).unwrap();
+                    *d -= 1;
+                    if *d == 0 {
+                        queue.push(b);
+                    }
+                }
+            }
+        }
+        // Processed nodes end at indegree 0; cyclic remainder > 0.
+        let acyclic: BTreeSet<String> = indeg
+            .iter()
+            .filter(|&(_, &d)| d == 0)
+            .map(|(&k, _)| k.to_string())
+            .collect();
+        drop(adj);
+        drop(indeg);
+        if acyclic.len() != names.len() {
+            let mut kept = Vec::new();
+            for e in edges {
+                if acyclic.contains(e.0.as_str()) && acyclic.contains(e.1.as_str()) {
+                    kept.push(e);
+                } else {
+                    unknown_edges.push(e);
+                }
+            }
+            edges = kept;
         }
     }
     Lifted {
@@ -1014,23 +1095,94 @@ pub fn drift_reconcile(claimed: &[(String, String)], wire: &[(String, String)]) 
 /// of a Cargo.toml into wire edges (crate -> dep). Deliberately small:
 /// full TOML parsing is a crate's job; this is the offline drift probe.
 pub fn cargo_wire_edges(crate_name: &str, cargo_toml: &str) -> Vec<(String, String)> {
-    let mut in_deps = false;
-    let mut out = Vec::new();
+    // Wave132: only bare `name = ...` lines under exactly
+    // [dependencies] were seen — [dependencies.foo] tables, dotted
+    // keys, quoted keys, package renames and trailing header
+    // comments were missed/misnamed, and multiline inline tables
+    // minted false deps from continuation lines. Dev/build deps
+    // stay excluded; duplicates deduped in first-seen order.
+    fn unquote(s: &str) -> &str {
+        let s = s.trim();
+        s.strip_prefix('"')
+            .and_then(|x| x.strip_suffix('"'))
+            .or_else(|| s.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
+            .unwrap_or(s)
+    }
+    fn package_rename(value: &str) -> Option<String> {
+        // `package = "real"` as an inline-table key, not a substring
+        // of some other value.
+        let mut rest = value;
+        while let Some(pos) = rest.find("package") {
+            let before_ok = rest[..pos].trim_end().ends_with(['{', ',']);
+            let after = rest[pos + "package".len()..].trim_start();
+            if before_ok && let Some(v) = after.strip_prefix('=') {
+                let v = v.trim_start();
+                if let Some(q) = v.chars().next().filter(|c| *c == '"' || *c == '\'')
+                    && let Some(end) = v[1..].find(q)
+                {
+                    return Some(v[1..1 + end].to_string());
+                }
+            }
+            rest = &rest[pos + "package".len()..];
+        }
+        None
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    let push_dep = |out: &mut Vec<(String, String)>, dep: String| {
+        if !dep.is_empty() && !out.iter().any(|(_, d)| *d == dep) {
+            out.push((crate_name.to_string(), dep));
+        }
+    };
+    #[derive(PartialEq)]
+    enum Section {
+        Other,
+        Deps,
+        DepTable(usize), // index into out for package rename
+    }
+    let mut section = Section::Other;
+    let mut brace_depth: i64 = 0;
     for line in cargo_toml.lines() {
         let t = line.trim();
-        if t.starts_with('[') {
-            in_deps = t == "[dependencies]";
+        if brace_depth > 0 {
+            brace_depth += t.matches('{').count() as i64 - t.matches('}').count() as i64;
             continue;
         }
-        if in_deps
-            && !t.is_empty()
-            && !t.starts_with('#')
-            && let Some((name, _)) = t.split_once('=')
-        {
-            let name = name.trim().trim_matches('"');
-            if !name.is_empty() {
-                out.push((crate_name.to_string(), name.to_string()));
+        if t.starts_with('[') && !t.starts_with("[[") {
+            let inner = t.split(']').next().unwrap_or("").trim_start_matches('[');
+            let parts: Vec<&str> = inner.split('.').map(|p| unquote(p.trim())).collect();
+            section = match parts.as_slice() {
+                ["dependencies"] => Section::Deps,
+                ["dependencies", name] => {
+                    push_dep(&mut out, name.to_string());
+                    Section::DepTable(out.len().saturating_sub(1))
+                }
+                _ => Section::Other,
+            };
+            continue;
+        }
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = t.split_once('=') else {
+            continue;
+        };
+        match &section {
+            Section::Deps => {
+                brace_depth = value.matches('{').count() as i64 - value.matches('}').count() as i64;
+                let dep = package_rename(value).unwrap_or_else(|| {
+                    unquote(key.trim().split('.').next().unwrap_or("")).to_string()
+                });
+                push_dep(&mut out, dep);
             }
+            Section::DepTable(idx) => {
+                if unquote(key.trim()) == "package" {
+                    let real = unquote(value.trim()).to_string();
+                    if !real.is_empty() && *idx < out.len() {
+                        out[*idx].1 = real;
+                    }
+                }
+            }
+            Section::Other => {}
         }
     }
     out
@@ -1613,12 +1765,24 @@ pub enum RunState {
 /// - Resetting a Quarantined run requires explicit judge acknowledgement.
 #[derive(Debug, Clone)]
 pub struct RunControl {
-    pub state: RunState,
-    pub epoch: u64,
-    pub metrics: RunMetrics,
-    pub floors: ValidatorFloors,
-    pub receipt_head: Digest32,
-    pub last_reason: String,
+    // Wave132: fields were pub — external code could set
+    // state=Running out of Quarantined (bypassing judge ack),
+    // loosen floors, or rewind epoch. Private + accessors now;
+    // floors change only through tighten_floors.
+    state: RunState,
+    epoch: u64,
+    metrics: RunMetrics,
+    floors: ValidatorFloors,
+    receipt_head: Digest32,
+    last_reason: String,
+}
+
+/// Wave132: pause/quarantine/reset reasons were unvalidated
+/// (empty/blank/invisible-only/unbounded accepted).
+fn valid_reason(reason: &str) -> bool {
+    !reason.trim().is_empty()
+        && reason.chars().count() <= 256
+        && !reason.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 impl RunControl {
@@ -1632,7 +1796,41 @@ impl RunControl {
             last_reason: String::new(),
         }
     }
+    pub fn state(&self) -> RunState {
+        self.state
+    }
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub fn metrics(&self) -> &RunMetrics {
+        &self.metrics
+    }
+    pub fn floors(&self) -> &ValidatorFloors {
+        &self.floors
+    }
+    pub fn receipt_head(&self) -> &Digest32 {
+        &self.receipt_head
+    }
+    pub fn last_reason(&self) -> &str {
+        &self.last_reason
+    }
+    pub fn tighten_floors(&mut self, next: ValidatorFloors) -> Result<(), CompileError> {
+        self.floors.tighten(next)
+    }
+    pub fn complete(&mut self) -> Result<(), CompileError> {
+        if self.state != RunState::Running {
+            return Err(CompileError::IllegalTransition {
+                from: "not-running",
+                to: "completed",
+            });
+        }
+        self.state = RunState::Completed;
+        Ok(())
+    }
     pub fn pause(&mut self, reason: &str) -> Result<(), CompileError> {
+        if !valid_reason(reason) {
+            return Err(CompileError::MissingGate("pause_reason"));
+        }
         if self.state != RunState::Running {
             return Err(CompileError::IllegalTransition {
                 from: "not-running",
@@ -1667,16 +1865,32 @@ impl RunControl {
             .ok_or(CompileError::MissingGate("calls_overflow"))?;
         Ok(())
     }
-    pub fn quarantine(&mut self, reason: &str) {
+    pub fn quarantine(&mut self, reason: &str) -> Result<(), CompileError> {
+        if !valid_reason(reason) {
+            return Err(CompileError::MissingGate("quarantine_reason"));
+        }
+        if self.state == RunState::Completed {
+            return Err(CompileError::IllegalTransition {
+                from: "completed",
+                to: "quarantined",
+            });
+        }
         self.state = RunState::Quarantined;
         self.last_reason = reason.into();
+        Ok(())
     }
     pub fn reset(&mut self, reason: &str, judge_ack: bool) -> Result<(), CompileError> {
         if self.state == RunState::Quarantined && !judge_ack {
             return Err(CompileError::MissingGate("judge_ack_reset_quarantined"));
         }
-        if reason.is_empty() {
+        if !valid_reason(reason) {
             return Err(CompileError::MissingGate("reset_reason"));
+        }
+        if self.state == RunState::Completed {
+            return Err(CompileError::IllegalTransition {
+                from: "completed",
+                to: "running",
+            });
         }
         self.epoch = self
             .epoch
@@ -1727,11 +1941,10 @@ impl DualCorpus {
     /// Graduate a seed into regression (same content address; seed copy
     /// remains until pruned, regression copy is permanent).
     pub fn graduate(&mut self, seed_case_hex: &str) -> Result<Digest32, CompileError> {
-        let case = self
-            .seeds
-            .get(seed_case_hex)
-            .cloned()
-            .ok_or_else(|| CompileError::UnknownPreset(format!("seed {seed_case_hex}")))?;
+        let case =
+            self.seeds.get(seed_case_hex).cloned().ok_or_else(|| {
+                CompileError::UnknownPreset(format!("seed {}", echo(seed_case_hex)))
+            })?;
         self.regression.add(
             &case.crate_name,
             &case.vector,
@@ -2087,23 +2300,23 @@ mod tests {
         run.record_call().unwrap();
         run.pause("operator hold").unwrap();
         assert!(run.record_call().is_err()); // paused: no new progress
-        assert_eq!(run.metrics.calls_used, 1); // state preserved
+        assert_eq!(run.metrics().calls_used, 1); // state preserved
         run.resume().unwrap();
         run.record_call().unwrap();
         // Tighten floors, then reset: floors must survive.
-        let mut tighter = run.floors;
+        let mut tighter = *run.floors();
         tighter.max_unknowns = 0;
-        run.floors.tighten(tighter).unwrap();
+        run.tighten_floors(tighter).unwrap();
         run.reset("nondeterminism fixed", false).unwrap();
-        assert_eq!(run.epoch, 1);
-        assert_eq!(run.metrics.calls_used, 0);
-        assert_eq!(run.floors.max_unknowns, 0);
+        assert_eq!(run.epoch(), 1);
+        assert_eq!(run.metrics().calls_used, 0);
+        assert_eq!(run.floors().max_unknowns, 0);
         // Quarantined reset needs judge ack + reason.
-        run.quarantine("cap breach");
+        run.quarantine("cap breach").unwrap();
         assert!(run.reset("retry", false).is_err());
         assert!(run.reset("", true).is_err());
         run.reset("judge reviewed", true).unwrap();
-        assert_eq!(run.state, RunState::Running);
+        assert_eq!(run.state(), RunState::Running);
     }
 
     #[test]
@@ -2175,7 +2388,19 @@ pub struct PresetRow {
 }
 pub const HARD_MAX_DEPTH: u32 = 4;
 pub const HARD_MAX_CALLS: u64 = 10_000;
+/// Wave132: Rust integer parse accepts '+'-sign and leading-zero
+/// spellings; preset numbers must be canonical decimal.
+fn parse_canonical_u64(v: &str) -> Result<u64, String> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || (v.len() > 1 && v.starts_with('0'))
+    {
+        return Err(format!("bad number {}", echo(v)));
+    }
+    v.parse().map_err(|_| format!("bad number {}", echo(v)))
+}
 pub fn parse_presets_toml(text: &str) -> Result<Vec<PresetRow>, String> {
+    if text.len() > 4 * 1024 * 1024 {
+        return Err("preset toml too large".into());
+    }
     let mut rows = Vec::new();
     // Wave97: zoom presence tracked (missing zoom defaulted to L1);
     // strict quoted strings and bracketed dial; bounded error echoes.
@@ -2202,6 +2427,9 @@ pub fn parse_presets_toml(text: &str) -> Result<Vec<PresetRow>, String> {
             }
             if mc == 0 || mc > HARD_MAX_CALLS {
                 return Err(format!("max_calls {mc} out of bounds"));
+            }
+            if rows.len() >= 1024 {
+                return Err("too many preset rows".into());
             }
             if rows.iter().any(|r: &PresetRow| r.id == id) {
                 return Err(format!("duplicate preset {}", echo(&id)));
@@ -2288,7 +2516,10 @@ pub fn parse_presets_toml(text: &str) -> Result<Vec<PresetRow>, String> {
                     .ok_or("dial must be [a,b,c]")?;
                 let nums: Vec<u8> = inner
                     .split(',')
-                    .map(|s| s.trim().parse().map_err(|_| "bad dial".to_string()))
+                    .map(|s| {
+                        parse_canonical_u64(s.trim())
+                            .and_then(|n| u8::try_from(n).map_err(|_| "bad dial".to_string()))
+                    })
                     .collect::<Result<_, _>>()?;
                 if nums.len() != 3 {
                     return Err("dial needs 3".into());
@@ -2297,10 +2528,11 @@ pub fn parse_presets_toml(text: &str) -> Result<Vec<PresetRow>, String> {
                     Dial::new(nums[0], nums[1], nums[2]).map_err(|e| format!("{e:?}"))?;
             }
             (true, "max_depth") => {
-                cur.as_mut().unwrap().3 = v.parse().map_err(|_| "bad max_depth".to_string())?;
+                cur.as_mut().unwrap().3 = u32::try_from(parse_canonical_u64(v)?)
+                    .map_err(|_| "bad max_depth".to_string())?;
             }
             (true, "max_calls") => {
-                cur.as_mut().unwrap().4 = v.parse().map_err(|_| "bad max_calls".to_string())?;
+                cur.as_mut().unwrap().4 = parse_canonical_u64(v)?;
             }
             _ => return Err(format!("line {} unknown key {}", n + 1, echo(k))),
         }

@@ -13,26 +13,52 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave97: bounded/masked error echo.
+/// Wave132: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave97 set leaked these through error echoes;
+/// truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave132: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err(format!("{what}: object required")))?;
+        .ok_or_else(|| err(format!("{what}: object required, got {}", shape(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
@@ -40,12 +66,18 @@ fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), Organ
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    f64_list_named(v, "values")
+}
+fn f64_list_named(v: &Value, field: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{field}: expected array, got {}", shape(v))))?;
     if a.len() > 1_000_000 {
         return Err(err("values out of range"));
     }
     a.iter()
-        .map(|x| {
+        .enumerate()
+        .map(|(i, x)| {
             // Integers beyond 2^53 round through f64; reject rather
             // than silently accept the rounded value (wave63, as auc).
             if let Some(u) = x.as_u64() {
@@ -58,9 +90,12 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
                     return Err(err("integer beyond exact f64 range"));
                 }
             }
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+            x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{field}[{i}]: expected finite number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
@@ -130,7 +165,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "gini" => {
             check_fields(input, &["values"], "gini")?;
-            let xs = f64_list(&input["values"])?;
+            // Wave132: missing vs null vs mistyped are distinct.
+            let values = match input.get("values") {
+                None => return Err(err("missing field values")),
+                Some(Value::Null) => return Err(err("values: expected array, got null")),
+                Some(v) => v,
+            };
+            let xs = f64_list(values)?;
             Ok(serde_json::json!({"gini": gini_coefficient(&xs)?, "n": xs.len()}))
         }
         _ => Err(OrganelleError::not_found(format!(
@@ -151,8 +192,8 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "gini".to_string(),
             description: "Gini inequality coefficient of non-negative values".to_string(),
-            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","maxItems":1000000,"items":{"type":"number","minimum":0}}}}),
-            mutation_class: None,
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","maxItems":1000000,"description":"finite non-negative numbers; integers beyond 2^53 rejected (handler-enforced)","items":{"type":"number","minimum":0}}}}),
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }],
         authority: Authority {

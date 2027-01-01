@@ -12,6 +12,7 @@
                 "additionalProperties": false,
                 "properties": {
                     "day": {
+                        "description": "real calendar date, leap-aware (handler-enforced)",
                         "maximum": 31,
                         "minimum": 1,
                         "type": "integer"
@@ -33,7 +34,8 @@
                     "day"
                 ],
                 "type": "object"
-            }
+            },
+            "mutation_class": "read_only"
         }
     ],
     "authority": {

@@ -14,21 +14,47 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave97: bounded/masked error echo.
+/// Wave132: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave97 set leaked these through error echoes;
+/// truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave132: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -86,7 +112,7 @@ fn ratio(a: u64, b: u64) -> f64 {
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
@@ -106,10 +132,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "exports_missing_audit_step",
                 ],
             )?;
-            let g = |k: &str| {
-                input[k]
+            // Wave132: missing vs null vs mistyped are distinct.
+            let g = |k: &str| match input.get(k) {
+                None => Err(err(format!("missing field {k}"))),
+                Some(v) => v
                     .as_u64()
-                    .ok_or_else(|| err(format!("{k} required (non-negative integer)")))
+                    .ok_or_else(|| err(format!("{k}: expected u64 integer, got {}", shape(v)))),
             };
             let (cwe, tce, dok, uok, ema) = (
                 g("claims_with_evidence")?,
@@ -153,8 +181,8 @@ pub fn manifest() -> OrganelleManifest {
             op: "metrics".to_string(),
             description: "Anti-slop ratio, cockpit honesty, audit debt (labelled composition)"
                 .to_string(),
-            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["claims_with_evidence","total_claims_emitted","displayed_ok","unknown_displayed_as_ok","exports_missing_audit_step"],"properties":{"claims_with_evidence":{"type":"integer","minimum":0},"total_claims_emitted":{"type":"integer","minimum":0},"displayed_ok":{"type":"integer","minimum":0},"unknown_displayed_as_ok":{"type":"integer","minimum":0},"exports_missing_audit_step":{"type":"integer","minimum":0}}}),
-            mutation_class: None,
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["claims_with_evidence","total_claims_emitted","displayed_ok","unknown_displayed_as_ok","exports_missing_audit_step"],"properties":{"claims_with_evidence":{"type":"integer","minimum":0,"maximum":18446744073709551615u64,"description":"claims_with_evidence <= total_claims_emitted (handler-enforced)"},"total_claims_emitted":{"type":"integer","minimum":0,"maximum":18446744073709551615u64},"displayed_ok":{"type":"integer","minimum":0,"maximum":18446744073709551615u64},"unknown_displayed_as_ok":{"type":"integer","minimum":0,"maximum":18446744073709551615u64},"exports_missing_audit_step":{"type":"integer","minimum":0,"maximum":18446744073709551615u64}}}),
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }],
         authority: Authority {

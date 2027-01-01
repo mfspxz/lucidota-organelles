@@ -12,6 +12,7 @@
                 "additionalProperties": false,
                 "properties": {
                     "neg": {
+                        "description": "finite numbers; integers beyond 2^53 rejected (handler-enforced)",
                         "items": {
                             "type": "number"
                         },
@@ -20,6 +21,7 @@
                         "type": "array"
                     },
                     "pos": {
+                        "description": "finite numbers; integers beyond 2^53 rejected (handler-enforced)",
                         "items": {
                             "type": "number"
                         },
@@ -33,7 +35,8 @@
                     "neg"
                 ],
                 "type": "object"
-            }
+            },
+            "mutation_class": "read_only"
         }
     ],
     "authority": {
