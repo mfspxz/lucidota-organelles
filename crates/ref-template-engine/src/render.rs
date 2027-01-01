@@ -304,6 +304,11 @@ impl Renderer {
                     }
                 }
             }
+            // Wave128: cap was checked at node start only, so a
+            // single huge final output returned Ok.
+            if out.len() > 1_000_000 {
+                return Err("rendered output exceeds 1000000 bytes".to_string());
+            }
         }
         Ok(())
     }
@@ -351,11 +356,18 @@ impl Renderer {
                 Ok(Value::List(out))
             }
             Expr::DictLit(pairs) => {
-                let mut out = Vec::new();
+                // Wave128: duplicate keys were kept and lookup
+                // took the first; Python/Jinja keep the last
+                // value at the first position.
+                let mut out: Vec<(String, Value)> = Vec::new();
                 for (k, v) in pairs {
                     let key = self.eval(k, ctx)?.render();
                     let val = self.eval(v, ctx)?;
-                    out.push((key, val));
+                    if let Some(slot) = out.iter_mut().find(|(ek, _)| *ek == key) {
+                        slot.1 = val;
+                    } else {
+                        out.push((key, val));
+                    }
                 }
                 Ok(Value::Map(out))
             }
@@ -796,7 +808,7 @@ fn capped(s: String) -> Result<Value, String> {
     }
 }
 
-fn capped_replace(base: &str, old: &str, new: &str) -> Result<Value, String> {
+fn capped_replace(base: &str, old: &str, new: &str, count: Option<usize>) -> Result<Value, String> {
     // Wave94: replace expansion was unbounded (10k occurrences x 1k
     // replacement). Estimate before allocating.
     let occurrences = if old.is_empty() {
@@ -804,23 +816,58 @@ fn capped_replace(base: &str, old: &str, new: &str) -> Result<Value, String> {
     } else {
         base.matches(old).count()
     };
+    let replaced = count.map_or(occurrences, |n| n.min(occurrences));
     let result_len =
-        base.len() as i128 + occurrences as i128 * (new.len() as i128 - old.len() as i128);
+        base.len() as i128 + replaced as i128 * (new.len() as i128 - old.len() as i128);
     if result_len > MAX_STRING_BYTES as i128 {
         return Err("string result exceeds 1000000 bytes".into());
     }
-    Ok(Value::Str(base.replace(old, new)))
+    Ok(Value::Str(match count {
+        Some(n) => base.replacen(old, new, n),
+        None => base.replace(old, new),
+    }))
+}
+
+fn arg_count(
+    name: &str,
+    args: &[Value],
+    range: std::ops::RangeInclusive<usize>,
+) -> Result<(), String> {
+    // Wave128: extra/missing filter and method arguments were
+    // silently dropped or defaulted.
+    if range.contains(&args.len()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name} takes {}..={} arguments, got {}",
+            range.start(),
+            range.end(),
+            args.len()
+        ))
+    }
+}
+
+fn replace_count(args: &[Value]) -> Result<Option<usize>, String> {
+    match args.get(2) {
+        None => Ok(None),
+        Some(Value::Int(n)) if *n >= 0 => Ok(Some(*n as usize)),
+        Some(_) => Err("replace count must be a non-negative integer".into()),
+    }
 }
 
 fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, String> {
     match name {
-        "length" => Ok(Value::Int(match base {
-            Value::Str(s) => s.chars().count() as i64,
-            Value::List(l) => l.len() as i64,
-            Value::Map(m) => m.len() as i64,
-            _ => 0,
-        })),
+        "length" => {
+            arg_count("length filter", args, 0..=0)?;
+            Ok(Value::Int(match base {
+                Value::Str(s) => s.chars().count() as i64,
+                Value::List(l) => l.len() as i64,
+                Value::Map(m) => m.len() as i64,
+                _ => 0,
+            }))
+        }
         "join" => {
+            arg_count("join filter", args, 0..=1)?;
             let sep = args.first().map(|v| v.render()).unwrap_or_default();
             match base {
                 Value::List(items) => {
@@ -837,17 +884,39 @@ fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
             }
         }
         "replace" => {
-            let old = args.first().map(|v| v.render()).unwrap_or_default();
-            let new = args.get(1).map(|v| v.render()).unwrap_or_default();
-            capped_replace(&base.render(), &old, &new)
+            arg_count("replace filter", args, 2..=3)?;
+            capped_replace(
+                &base.render(),
+                &args[0].render(),
+                &args[1].render(),
+                replace_count(args)?,
+            )
         }
-        "upper" => capped(base.render().to_uppercase()),
-        "lower" => capped(base.render().to_lowercase()),
-        "title" => capped(py_title(&base.render())),
-        "trim" => Ok(Value::Str(base.render().trim().to_string())),
+        "upper" => {
+            arg_count("upper filter", args, 0..=0)?;
+            capped(base.render().to_uppercase())
+        }
+        "lower" => {
+            arg_count("lower filter", args, 0..=0)?;
+            capped(base.render().to_lowercase())
+        }
+        "title" => {
+            arg_count("title filter", args, 0..=0)?;
+            capped(py_title(&base.render()))
+        }
+        "trim" => {
+            arg_count("trim filter", args, 0..=0)?;
+            Ok(Value::Str(base.render().trim().to_string()))
+        }
         "default" => {
-            if matches!(base, Value::Undefined) {
-                Ok(args.first().cloned().unwrap_or(Value::Undefined))
+            arg_count("default filter", args, 1..=2)?;
+            let boolean = match args.get(1) {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err("default boolean argument must be bool".into()),
+            };
+            if matches!(base, Value::Undefined) || (boolean && !base.truthy()) {
+                Ok(args[0].clone())
             } else {
                 Ok(base.clone())
             }
@@ -859,7 +928,8 @@ fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
 fn apply_method(base: &Value, name: &str, args: &[Value]) -> Result<Value, String> {
     match name {
         "get" => {
-            let key = args.first().map(|v| v.render()).unwrap_or_default();
+            arg_count("get method", args, 1..=2)?;
+            let key = args[0].render();
             let v = base.get_key(&key);
             if v.is_defined() {
                 Ok(v)
@@ -867,29 +937,56 @@ fn apply_method(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
                 Ok(args.get(1).cloned().unwrap_or(Value::Undefined))
             }
         }
-        "items" => match base {
-            Value::Map(pairs) => Ok(Value::List(
-                pairs
-                    .iter()
-                    .map(|(k, v)| Value::List(vec![Value::Str(k.clone()), v.clone()]))
-                    .collect(),
-            )),
-            _ => Ok(Value::List(Vec::new())),
-        },
-        "keys" => match base {
-            Value::Map(pairs) => Ok(Value::List(
-                pairs.iter().map(|(k, _)| Value::Str(k.clone())).collect(),
-            )),
-            _ => Ok(Value::List(Vec::new())),
-        },
-        "replace" => {
-            let old = args.first().map(|v| v.render()).unwrap_or_default();
-            let new = args.get(1).map(|v| v.render()).unwrap_or_default();
-            capped_replace(&base.render(), &old, &new)
+        "items" => {
+            arg_count("items method", args, 0..=0)?;
+            match base {
+                Value::Map(pairs) => Ok(Value::List(
+                    pairs
+                        .iter()
+                        .map(|(k, v)| Value::List(vec![Value::Str(k.clone()), v.clone()]))
+                        .collect(),
+                )),
+                _ => Ok(Value::List(Vec::new())),
+            }
         }
-        "strip" => Ok(Value::Str(base.render().trim().to_string())),
-        "upper" => capped(base.render().to_uppercase()),
-        "lower" => capped(base.render().to_lowercase()),
+        "keys" => {
+            arg_count("keys method", args, 0..=0)?;
+            match base {
+                Value::Map(pairs) => Ok(Value::List(
+                    pairs.iter().map(|(k, _)| Value::Str(k.clone())).collect(),
+                )),
+                _ => Ok(Value::List(Vec::new())),
+            }
+        }
+        "replace" => {
+            arg_count("replace method", args, 2..=3)?;
+            capped_replace(
+                &base.render(),
+                &args[0].render(),
+                &args[1].render(),
+                replace_count(args)?,
+            )
+        }
+        "strip" => {
+            // Wave128: strip(chars) ignored its argument.
+            arg_count("strip method", args, 0..=1)?;
+            let text = base.render();
+            Ok(Value::Str(match args.first() {
+                None => text.trim().to_string(),
+                Some(chars) => {
+                    let chars = chars.render();
+                    text.trim_matches(|c| chars.contains(c)).to_string()
+                }
+            }))
+        }
+        "upper" => {
+            arg_count("upper method", args, 0..=0)?;
+            capped(base.render().to_uppercase())
+        }
+        "lower" => {
+            arg_count("lower method", args, 0..=0)?;
+            capped(base.render().to_lowercase())
+        }
         other => Err(format!("unsupported method: {}", bounded_echo(other))),
     }
 }

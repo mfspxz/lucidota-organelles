@@ -16,13 +16,16 @@ fn bounded_echo(s: &str) -> String {
         .map(|c| {
             if c.is_control()
                 || matches!(c,
-                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                    // Wave128: extended invisible set.
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                    | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
                     | '\u{200b}'..='\u{200f}'
                     | '\u{2028}' | '\u{2029}'
                     | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{206f}'
-                    | '\u{feff}')
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{2800}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
             {
                 '?'
             } else {
@@ -152,17 +155,7 @@ pub fn run_op(op: &str, input: &Value) -> Result<Value, String> {
             .map_err(|e| format!("input.hardware: {}", bounded_echo(&e.to_string())))?;
             // Wave93: recommend returned bundle-invalid specs for
             // unsafe names and zero ram/disk (schema allowed 0).
-            let name_ok = !hw.name.is_empty()
-                && hw.name.chars().count() <= 64
-                && hw
-                    .name
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric())
-                && hw
-                    .name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            let name_ok = crate::recommend::node_name_ok(&hw.name);
             if !name_ok {
                 return Err(format!("unsafe node name {}", bounded_echo(&hw.name)));
             }

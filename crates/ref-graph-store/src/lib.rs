@@ -266,11 +266,36 @@ impl Term {
 /// that type their nodes; assertions do not require the nodes
 /// they mention to be declared (the store records what callers
 /// assert — it does not invent, and it does not gatekeep).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NodeDecl {
     pub id: String,
     pub class: String,
     pub traits: Vec<String>,
+}
+
+/// Wave128: derived Deserialize accepted non-canonical ids and
+/// duplicate traits as if store-issued.
+impl<'de> Deserialize<'de> for NodeDecl {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            id: String,
+            class: String,
+            traits: Vec<String>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let node = NodeDecl {
+            id: raw.id,
+            class: raw.class,
+            traits: raw.traits,
+        };
+        validate_node_decl(&node).map_err(serde::de::Error::custom)?;
+        Ok(node)
+    }
 }
 
 /// One asserted triple with its state, provenance, and validity
@@ -281,7 +306,7 @@ pub struct NodeDecl {
 /// Two assertions that differ in state, provenance, or validity
 /// are different assertions and coexist; the graph records who
 /// asserted what, in which state, on what evidence, for when.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Assertion {
     pub id: String,
     pub subject: Term,
@@ -300,19 +325,62 @@ pub struct Assertion {
     pub valid_to_ms: Option<i64>,
 }
 
+/// Wave128: derived Deserialize accepted forged ids, literal
+/// subjects and unknown fields as if store-issued.
+impl<'de> Deserialize<'de> for Assertion {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            id: String,
+            subject: Term,
+            predicate: String,
+            object: Term,
+            state: State,
+            provenance: String,
+            valid_from_ms: Option<i64>,
+            valid_to_ms: Option<i64>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let rebuilt = Assertion::new(
+            raw.subject,
+            raw.predicate,
+            raw.object,
+            raw.state,
+            raw.provenance,
+            raw.valid_from_ms,
+            raw.valid_to_ms,
+        )
+        .map_err(serde::de::Error::custom)?;
+        if raw.id != rebuilt.id {
+            return Err(serde::de::Error::custom(
+                "assertion id does not match its content hash",
+            ));
+        }
+        Ok(rebuilt)
+    }
+}
+
 /// Wave60: canonical identity strings — non-empty, unpadded, no
 /// controls, bounded. Padded variants (" a" vs "a") were distinct
 /// identities for the same thing.
 fn is_invisible(c: char) -> bool {
+    // Wave128: extended invisible set.
     matches!(c,
-        '\u{00ad}' | '\u{061c}' | '\u{180e}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{2028}' | '\u{2029}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{206f}'
-        | '\u{feff}')
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
 }
+
+/// Wave128: store growth was unbounded on every backend.
+pub const MAX_ASSERTIONS: usize = 100_000;
+pub const MAX_NODES: usize = 100_000;
 
 fn canonical_identity(field: &str, value: &str) -> Result<(), GraphError> {
     if value.is_empty()
@@ -453,7 +521,8 @@ pub trait Store {
     fn get_assertion(&mut self, id: &str) -> Result<Option<Assertion>, GraphError>;
     /// Every assertion, sorted by id.
     fn assertions(&mut self) -> Result<Vec<Assertion>, GraphError>;
-    /// Insert or replace a node declaration (by id).
+    /// Insert a node declaration; identical replay returns the
+    /// existing record, a conflicting re-declaration is refused.
     fn put_node(&mut self, node: NodeDecl) -> Result<NodeDecl, GraphError>;
     /// Fetch one node declaration by id.
     fn get_node(&mut self, id: &str) -> Result<Option<NodeDecl>, GraphError>;
@@ -522,6 +591,9 @@ impl Store for MemoryStore {
                 "assertion id collision with different content".to_string(),
             )),
             None => {
+                if self.assertions.len() >= MAX_ASSERTIONS {
+                    return Err(GraphError::Invalid("assertion cap 100000".to_string()));
+                }
                 let stored = assertion.clone();
                 self.assertions.insert(assertion.id.clone(), assertion);
                 Ok(stored)
@@ -539,6 +611,20 @@ impl Store for MemoryStore {
 
     fn put_node(&mut self, node: NodeDecl) -> Result<NodeDecl, GraphError> {
         validate_node_decl(&node)?;
+        // Wave128: re-declaration silently replaced class/traits
+        // history; identical replay is fine, conflict is not.
+        match self.nodes.get(&node.id) {
+            Some(existing) if *existing == node => return Ok(existing.clone()),
+            Some(_) => {
+                return Err(GraphError::Invalid(
+                    "node re-declaration conflicts with existing declaration".to_string(),
+                ))
+            }
+            None => {}
+        }
+        if self.nodes.len() >= MAX_NODES {
+            return Err(GraphError::Invalid("node cap 100000".to_string()));
+        }
         self.nodes.insert(node.id.clone(), node.clone());
         Ok(node)
     }
@@ -766,6 +852,24 @@ impl<S: Store> GraphStore<S> {
     /// only the predicate is, and every combination between.
     /// Results are sorted by assertion id.
     pub fn lookup(&mut self, query: &Query) -> Result<Vec<Assertion>, GraphError> {
+        // Wave128: non-canonical query fields silently matched
+        // nothing, indistinguishable from genuine absence.
+        if let Some(subject) = &query.subject {
+            match subject.as_node() {
+                Some(id) => canonical_identity("subject node id", id)?,
+                None => {
+                    return Err(GraphError::Invalid(
+                        "query subject must be a node term".to_string(),
+                    ))
+                }
+            }
+        }
+        if let Some(predicate) = &query.predicate {
+            canonical_identity("predicate", predicate)?;
+        }
+        if let Some(Term::Node { id }) = &query.object {
+            canonical_identity("object node id", id)?;
+        }
         Ok(self
             .store
             .assertions()?
@@ -813,6 +917,7 @@ impl<S: Store> GraphStore<S> {
         direction: Direction,
         at_ms: Option<i64>,
     ) -> Result<Vec<Assertion>, GraphError> {
+        canonical_identity("node", node)?;
         let all = self.store.assertions()?;
         Ok(all
             .into_iter()
@@ -848,6 +953,7 @@ impl<S: Store> GraphStore<S> {
         direction: Direction,
         at_ms: Option<i64>,
     ) -> Result<Traversal, GraphError> {
+        canonical_identity("start node", start)?;
         let all = self.store.assertions()?;
         // Wave93: traversal rescanned every assertion at every
         // depth — O(depth x assertions), a 60k chain hung. Build
@@ -916,7 +1022,13 @@ impl<S: Store> GraphStore<S> {
     pub fn stats(&mut self) -> Result<Stats, GraphError> {
         let all = self.store.assertions()?;
         let nodes = self.store.nodes()?;
-        let mut by_state: BTreeMap<String, usize> = BTreeMap::new();
+        // Wave128: absent states omitted — the unknown mass
+        // must always be a number, including zero.
+        let mut by_state: BTreeMap<String, usize> = BTreeMap::from([
+            ("proven".to_string(), 0),
+            ("claimed".to_string(), 0),
+            ("unknown".to_string(), 0),
+        ]);
         for a in &all {
             let key = serde_json::to_value(a.state)
                 .ok()
@@ -1094,9 +1206,14 @@ fn rejected<T>(msg: impl Into<String>) -> Result<T, OrganelleError> {
 
 #[cfg(feature = "organelle")]
 fn req_str(input: &Value, field: &str) -> Result<String, OrganelleError> {
-    match input[field].as_str() {
-        Some(s) if !s.is_empty() => Ok(s.to_string()),
-        _ => rejected(format!("{field} must be a non-empty string")),
+    // Wave128: missing vs mistyped vs empty distinct.
+    match input.get(field) {
+        None => rejected(format!("missing field {field}")),
+        Some(v) => match v.as_str() {
+            Some(s) if !s.is_empty() => Ok(s.to_string()),
+            Some(_) => rejected(format!("empty field {field}")),
+            None => rejected(format!("mistyped field {field}: want string")),
+        },
     }
 }
 
@@ -1291,6 +1408,15 @@ impl Organelle for GraphStoreOrganelle {
             }
             "get" => {
                 let id = req_str(&input, "id")?;
+                // Wave128: malformed ids returned null, exactly
+                // like a genuine miss.
+                if id.len() != 64
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return rejected("id must be 64 lowercase hex chars");
+                }
                 match store.get(&id).map_err(fail)? {
                     Some(a) => to_json(&a),
                     None => Ok(Value::Null),

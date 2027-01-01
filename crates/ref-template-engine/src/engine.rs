@@ -33,7 +33,7 @@ enum Tok {
     Comment,
 }
 
-fn lex(src: &str) -> Vec<Tok> {
+fn lex(src: &str) -> Result<Vec<Tok>, String> {
     let b = src.as_bytes();
     let mut toks = Vec::new();
     let mut i = 0usize;
@@ -91,7 +91,10 @@ fn lex(src: &str) -> Vec<Tok> {
         }
         let k = match end {
             Some(k) => k,
-            None => break, // unterminated: treat the rest as text
+            // Wave128: an unterminated tag rendered as literal
+            // text, so a truncated template silently emitted
+            // its own markup.
+            None => return Err("unterminated template tag".into()),
         };
         let mut inner_end = k;
         let trim_right = inner_end > j && b[inner_end - 1] == b'-';
@@ -118,7 +121,7 @@ fn lex(src: &str) -> Vec<Tok> {
         trims.push((false, false));
     }
     apply_trims(&mut toks, &trims);
-    toks
+    Ok(toks)
 }
 
 /// Implements Jinja whitespace behaviour: explicit `-` trims, plus
@@ -398,19 +401,31 @@ pub struct ExprParser {
 /// Wave94: error echoes carried whole tags/names (up to the 1MB
 /// template) with control/bidi verbatim.
 pub fn bounded_echo(s: &str) -> String {
-    s.chars()
+    // Wave128: extended invisible set + truncation marker.
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
             if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+                || matches!(c,
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                    | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                    | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                    | '\u{e0020}'..='\u{e007f}')
             {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('…');
+    }
+    out
 }
 
 pub fn valid_ident(s: &str) -> bool {
@@ -816,7 +831,7 @@ impl ExprParser {
 // ---------------------------------------------------------------------------
 
 pub fn parse_template(src: &str) -> Result<Vec<Node>, String> {
-    let toks = lex(src);
+    let toks = lex(src)?;
     let mut pos = 0usize;
     let (nodes, stop) = parse_block(&toks, &mut pos, &[], 0)?;
     if stop.is_some() {

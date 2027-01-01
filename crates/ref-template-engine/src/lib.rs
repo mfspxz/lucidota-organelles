@@ -67,7 +67,7 @@ mod organelle_impl {
                         "context": {"type": "object"}
                     }
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             }],
             authority: Authority {
@@ -153,20 +153,35 @@ mod organelle_impl {
                     }
                     // Wave29: missing/mistyped fields silently defaulted
                     // to ""/null and rendered against the cwd.
+                    // Wave128: missing vs mistyped vs empty vs
+                    // oversize distinct.
                     let req_str = |k: &str| -> Result<&str, OrganelleError> {
-                        input[k]
-                            .as_str()
-                            .filter(|s| !s.is_empty() && s.len() <= 4096)
-                            .ok_or_else(|| {
-                                OrganelleError::failed(format!(
-                                    "{k} required string 1..=4096 chars"
-                                ))
-                            })
+                        match input.get(k) {
+                            None => Err(OrganelleError::failed(format!("missing field {k}"))),
+                            Some(v) => match v.as_str() {
+                                Some("") => Err(OrganelleError::failed(format!("empty field {k}"))),
+                                Some(s) if s.chars().count() > 4096 => {
+                                    Err(OrganelleError::failed(format!("oversize field {k}")))
+                                }
+                                Some(s) => Ok(s),
+                                None => Err(OrganelleError::failed(format!(
+                                    "mistyped field {k}: want string"
+                                ))),
+                            },
+                        }
                     };
                     let dir = req_str("templates_dir")?;
                     let template = req_str("template")?;
-                    if !input["context"].is_object() {
-                        return Err(OrganelleError::failed("context required object"));
+                    match input.get("context") {
+                        None => {
+                            return Err(OrganelleError::failed("missing field context"));
+                        }
+                        Some(v) if !v.is_object() => {
+                            return Err(OrganelleError::failed(
+                                "mistyped field context: want object",
+                            ));
+                        }
+                        _ => {}
                     }
                     fn bounds(v: &Json) -> Result<(), OrganelleError> {
                         let mut stack: Vec<(&Json, usize)> = vec![(v, 0)];

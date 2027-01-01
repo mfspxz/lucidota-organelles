@@ -228,18 +228,24 @@ fn is_lower_hex(s: &str, bytes: usize) -> bool {
 }
 
 fn is_slug(s: &str) -> bool {
+    // Wave128: "a--b" was a slug; consecutive dashes are not.
     !s.is_empty()
         && s.len() <= 64
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !s.starts_with('-')
         && !s.ends_with('-')
+        && !s.contains("--")
 }
 
 fn is_jurisdiction_tag(s: &str) -> bool {
+    // Wave128: "--" and "-A" were jurisdiction tags.
     (2..=16).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+        && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && s.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+        && !s.contains("--")
 }
 
 fn validate_fields(req: &MintRequest) -> Result<(), ShieldError> {
@@ -298,6 +304,11 @@ fn validate_fields(req: &MintRequest) -> Result<(), ShieldError> {
     }
     if status == ShieldStatus::Proven && proof.is_none() {
         return Err(ShieldError::ProvenWithoutProof);
+    }
+    // Wave128: a verifier-exit-0 proof attached to a
+    // non-PROVEN status is a contradictory receipt.
+    if status != ShieldStatus::Proven && proof.is_some() {
+        return Err(ShieldError::InvalidField("proof on non-PROVEN status"));
     }
     if policy == PolicyDecision::Allow && status != ShieldStatus::Proven {
         return Err(ShieldError::AllowWithoutProven);
@@ -459,6 +470,11 @@ pub fn verify_shield(
     if r.issued_at > now.saturating_add(MAX_CLOCK_SKEW_SECS) {
         return Err(ShieldError::FutureIssued);
     }
+    // Wave128: uppercase signature hex is a malleated encoding
+    // (receipt_id binds the hex text, so it forks identity).
+    if !is_lower_hex(&r.signature_hex, 64) {
+        return Err(ShieldError::InvalidField("signature_hex"));
+    }
     let sig_bytes: [u8; 64] = hex::decode(&r.signature_hex)
         .map_err(|_| ShieldError::InvalidField("signature_hex"))?
         .try_into()
@@ -494,7 +510,7 @@ pub fn verify_chain(
             return Err(ShieldError::ChainBroken("building changed mid-chain"));
         }
         if i > 0 {
-            if r.seq != receipts[i - 1].seq + 1 {
+            if receipts[i - 1].seq.checked_add(1) != Some(r.seq) {
                 return Err(ShieldError::ChainBroken("seq not contiguous"));
             }
             if Some(&r.prev_hash_hex) != prev_id.as_ref() {

@@ -20,13 +20,16 @@ fn bounded_echo(s: &str) -> String {
         .map(|c| {
             if c.is_control()
                 || matches!(c,
-                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                    // Wave128: extended invisible set.
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                    | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
                     | '\u{200b}'..='\u{200f}'
                     | '\u{2028}' | '\u{2029}'
                     | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{206f}'
-                    | '\u{feff}')
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{2800}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
             {
                 '?'
             } else {
@@ -54,6 +57,11 @@ impl Registry {
         // a 100k-char comment line parsed as a valid registry.
         if text.len() > 16 * 1024 * 1024 {
             return Err("registry text cap 16MiB".into());
+        }
+        // Wave128: lines() strips \r, so CRLF registry bytes
+        // verified as canonical.
+        if text.contains('\r') {
+            return Err("registry CR byte".into());
         }
         // Wave60: canonical form only — padded fields, leading-zero
         // or signed ids and uppercase world hashes were accepted
@@ -235,6 +243,13 @@ pub struct ChokePoint {
     pub registry: Registry,
     pub chain: Vec<Entry>,
     pub quarantine: Vec<String>,
+    /// Wave128: dedup index for `quarantine` (the Vec scan made
+    /// fork-spam ingest quadratic in stored messages).
+    quarantine_seen: std::collections::HashSet<String>,
+    /// Repeat-fork message cache keyed by everything the
+    /// message binds (profile, epoch, claimed prev, head), so
+    /// fork spam does not rebuild the frame/hex message.
+    quarantine_cache: std::collections::HashMap<(u64, u64, Digest32, Digest32), String>,
 }
 impl ChokePoint {
     pub fn new(registry: Registry) -> Self {
@@ -242,6 +257,8 @@ impl ChokePoint {
             registry,
             chain: vec![],
             quarantine: vec![],
+            quarantine_seen: std::collections::HashSet::new(),
+            quarantine_cache: std::collections::HashMap::new(),
         }
     }
     pub fn head(&self) -> Digest32 {
@@ -283,8 +300,27 @@ impl ChokePoint {
         {
             return Outcome::Rejected(format!("epoch rollback {} < {}", req.epoch, last.epoch));
         }
+        // Wave128: exact replay of the last append (same claimed
+        // prev and every bound field) is idempotent — a caller
+        // retrying an append whose outcome it never saw learns
+        // the entry instead of being quarantined as a fork.
+        if req.claimed_prev != self.head()
+            && let Some(last) = self.chain.last()
+            && last.prev_hash == req.claimed_prev
+            && last.epoch == req.epoch
+            && last.profile == req.profile
+            && last.evidence == req.evidence
+            && last.state == req.state
+            && last.payload_hash == payload_hash
+        {
+            return Outcome::Appended(last.clone());
+        }
         // Fork gate: claimed prev must equal actual head.
         if req.claimed_prev != self.head() {
+            let cache_key = (req.profile, req.epoch, req.claimed_prev, self.head());
+            if let Some(msg) = self.quarantine_cache.get(&cache_key) {
+                return Outcome::Quarantined(msg.clone());
+            }
             let frame = ForkQuarantineFrame {
                 epoch: EpochId(req.epoch),
                 world_hash: reg.world,
@@ -308,8 +344,14 @@ impl ChokePoint {
             // messages are capped.
             // Wave93: identical fork spam filled the cap and
             // evicted distinct fork evidence; dedup stored msgs.
-            if self.quarantine.len() < 1024 && !self.quarantine.contains(&msg) {
+            // External mutation of the pub Vec desyncs the index;
+            // rebuild when lengths disagree.
+            if self.quarantine_seen.len() != self.quarantine.len() {
+                self.quarantine_seen = self.quarantine.iter().cloned().collect();
+            }
+            if self.quarantine.len() < 1024 && self.quarantine_seen.insert(msg.clone()) {
                 self.quarantine.push(msg.clone());
+                self.quarantine_cache.insert(cache_key, msg.clone());
             }
             return Outcome::Quarantined(msg);
         }
@@ -355,6 +397,10 @@ pub fn witness_verify(chain_text: &str, registry_text: &str) -> Result<u64, Stri
     // lines previously scanned into a vacuous Ok(0).
     if chain_text.len() > 256 * 1024 * 1024 {
         return Err("chain text cap 256MiB".into());
+    }
+    // Wave128: CRLF chain bytes are non-canonical.
+    if chain_text.contains('\r') {
+        return Err("chain CR byte".into());
     }
     if chain_text.lines().count() > 1_000_000 {
         return Err("chain line cap 1000000".into());
@@ -617,6 +663,17 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
         .ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "path needs parent dir")
         })?;
+    // Wave128: rename silently replaced a symlinked destination
+    // (copying the target's permissions); refuse it like the
+    // truth store refuses symlinked store files.
+    if let Ok(md) = std::fs::symlink_metadata(path)
+        && md.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "atomic_write destination is a symlink",
+        ));
+    }
     if !dir.exists() {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);

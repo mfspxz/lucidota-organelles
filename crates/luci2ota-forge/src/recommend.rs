@@ -13,14 +13,57 @@ use luci2ota_layer4::compile_manual;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn is_invisible(c: char) -> bool {
+    // Wave128: extended invisible set.
     matches!(c,
-        '\u{00ad}' | '\u{061c}' | '\u{180e}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{2028}' | '\u{2029}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{206f}'
-        | '\u{feff}')
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+
+/// Wave128: node names become spine path components; trailing
+/// dots, consecutive dots and Windows reserved device names
+/// strip/collide on case-insensitive filesystems.
+pub(crate) fn node_name_ok(name: &str) -> bool {
+    let reserved = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    );
+    !name.is_empty()
+        && name.chars().count() <= 64
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !reserved
 }
 
 /// One-click "Just Works" preset for everyday users (zero enthusiast setup needed):
@@ -48,7 +91,7 @@ pub fn preset_just_works() -> FleetSpec {
 
 /// Automatically size all 4 layers for a given node's hardware & trust profile.
 pub fn recommend_node_profile(hw: &NodeHardware, cloud_peer_present: bool) -> NodeDeploymentSpec {
-    match hw.kind {
+    let mut spec = match hw.kind {
         NodeKind::CloudflareWorkersPaid => {
             let mut mcp_policy =
                 DefaultDenyPolicy::deny_all("cloud-mcp-client", PrincipalKind::DelegatedAgent);
@@ -290,7 +333,16 @@ pub fn recommend_node_profile(hw: &NodeHardware, cloud_peer_present: bool) -> No
                 estimated_ram_mb: base_overhead + working_set_mb,
             }
         }
+    };
+    // Wave128: fixed overhead + minimum working set exceeded
+    // tiny RAM, so recommend produced bundle-invalid specs.
+    // Clamp sizing to the hardware it was recommended for.
+    if hw.kind != NodeKind::CloudflareWorkersPaid {
+        spec.working_set_mb = spec.working_set_mb.min(hw.ram_mb.max(1));
+        spec.estimated_ram_mb = spec.estimated_ram_mb.min(hw.ram_mb);
+        spec.cas_cache_gb = spec.cas_cache_gb.min(hw.disk_gb);
     }
+    spec
 }
 
 /// Validate all 4 layers (OOM safety, trust boundaries, ontology compilation,
@@ -334,15 +386,7 @@ pub fn generate_fleet_bundle(fleet: &FleetSpec) -> Result<DeploymentBundle, Forg
     let mut names = std::collections::BTreeSet::new();
     for node in &fleet.nodes {
         let name = &node.hardware.name;
-        let shape_ok = !name.is_empty()
-            && name.chars().count() <= 64
-            && name
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric())
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        let shape_ok = node_name_ok(name);
         if !shape_ok {
             return Err(invalid(format!("unsafe node name {name:?}")));
         }
@@ -395,6 +439,82 @@ pub fn generate_fleet_bundle(fleet: &FleetSpec) -> Result<DeploymentBundle, Forg
             .any(|pol| !subjects.insert(pol.subject.clone()))
         {
             return Err(invalid(format!("node {name:?} duplicate policy subject")));
+        }
+        // Wave128: padded/invisible policy subjects duplicated
+        // canonical subjects as distinct identities.
+        if node.policies.iter().any(|pol| {
+            pol.subject.is_empty()
+                || pol.subject.trim() != pol.subject
+                || pol.subject.chars().count() > 256
+                || pol
+                    .subject
+                    .chars()
+                    .any(|c| c.is_control() || is_invisible(c))
+        }) {
+            return Err(invalid(format!(
+                "node {name:?} policy subject must be canonical"
+            )));
+        }
+        // Wave128: the manual claims default-deny enforcement on
+        // every node; a bundle with gates off / no policies
+        // must not generate that claim.
+        if !node.enable_mutation_gate || !node.enable_lease_broker || node.policies.is_empty() {
+            return Err(invalid(format!(
+                "node {name:?} requires mutation gate, lease broker and >=1 policy"
+            )));
+        }
+        // Wave128: backends must be runnable on the node kind
+        // (profile_kind alone was checked before).
+        let backend_ok = match node.hardware.kind {
+            NodeKind::CloudflareWorkersPaid => {
+                node.cas == CasBackend::CloudflareR2Native
+                    && node.event_log == EventLogBackend::CloudflareDurableObjectSqlite
+                    && node.hot_index == HotIndexBackend::CloudflareDoSqliteFts
+                    && matches!(
+                        node.vectors,
+                        VectorBackend::CloudflareVectorizeNative
+                            | VectorBackend::OffloadToCloudVectorize
+                            | VectorBackend::Disabled
+                    )
+                    && matches!(
+                        node.ner,
+                        NerBackend::RegexPlusCloudWorkersAi | NerBackend::RegexOnly
+                    )
+                    && node.wasm_runtime == WasmRuntime::CloudflareWorkerIsolate
+            }
+            NodeKind::AndroidDevice => {
+                matches!(
+                    node.cas,
+                    CasBackend::LocalFsE2ee | CasBackend::LocalFsPlusR2S3E2ee
+                ) && node.event_log == EventLogBackend::SqliteWal
+                    && node.hot_index == HotIndexBackend::SqliteFts5
+                    && matches!(
+                        node.vectors,
+                        VectorBackend::Disabled | VectorBackend::OffloadToCloudVectorize
+                    )
+                    && node.ner == NerBackend::RegexOnly
+                    && node.wasm_runtime == WasmRuntime::WasmiFuelMetered
+            }
+            _ => {
+                matches!(
+                    node.cas,
+                    CasBackend::LocalFsE2ee
+                        | CasBackend::LocalFsPlusR2S3E2ee
+                        | CasBackend::WriteOnlyDropboxR2E2ee
+                ) && matches!(
+                    node.event_log,
+                    EventLogBackend::Redb | EventLogBackend::SqliteWal | EventLogBackend::Postgres
+                ) && matches!(
+                    node.hot_index,
+                    HotIndexBackend::RedbPlusTantivy | HotIndexBackend::SqliteFts5
+                ) && !matches!(node.vectors, VectorBackend::CloudflareVectorizeNative)
+                    && node.wasm_runtime == WasmRuntime::WasmiFuelMetered
+            }
+        };
+        if !backend_ok {
+            return Err(invalid(format!(
+                "node {name:?} backend does not match node kind"
+            )));
         }
         // Wave60: profile_kind was free text flowing into the
         // manifest/manual (newline injection included) and could

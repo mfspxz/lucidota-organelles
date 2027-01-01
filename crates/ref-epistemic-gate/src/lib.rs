@@ -72,41 +72,43 @@ mod organelle_impl {
                 Contract {
                     op: "verify".to_string(),
                     description: "evaluate a claim (hex artifact hash, agent, claim text) and return the gate receipt".to_string(),
+                    // Wave128: schemas were open/unbounded and
+                    // mutation classes undeclared.
                     input_schema: serde_json::json!({
-                        "type": "object",
+                        "type": "object", "additionalProperties": false,
                         "required": ["artifact_hash_hex", "agent", "claim"],
                         "properties": {
-                            "artifact_hash_hex": {"type": "string"},
-                            "agent": {"type": "string"},
-                            "claim": {"type": "string"}
+                            "artifact_hash_hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                            "agent": {"type": "string", "minLength": 1, "maxLength": 128},
+                            "claim": {"type": "string", "maxLength": 1000000}
                         }
                     }),
-                    mutation_class: None,
+                    mutation_class: Some(MutationClass::ReadOnly),
                     required_capability: None,
                 },
                 Contract {
                     op: "shield_mint".to_string(),
                     description: "mint a cutecity shield receipt under the gate identity; PROVEN refused at surface (quorum promotion owns PROVEN), capability shield.mint required".to_string(),
                     input_schema: serde_json::json!({
-                        "type": "object",
+                        "type": "object", "additionalProperties": false,
                         "required": ["epoch", "request"],
                         "properties": {
                             "epoch": {"type": "integer", "minimum": 0},
                             "request": {"type": "object"}
                         }
                     }),
-                    mutation_class: None,
+                    mutation_class: Some(MutationClass::Write),
                     required_capability: Some("shield.mint".to_string()),
                 },
                 Contract {
                     op: "shield_verify".to_string(),
                     description: "verify a shield receipt against a pinned trust root supplied by the caller; verdict is output, not error".to_string(),
                     input_schema: serde_json::json!({
-                        "type": "object",
+                        "type": "object", "additionalProperties": false,
                         "required": ["receipt", "trusted_pubkey_hex", "epoch", "valid_from", "valid_until", "now"],
                         "properties": {
                             "receipt": {"type": "object"},
-                            "trusted_pubkey_hex": {"type": "string"},
+                            "trusted_pubkey_hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                             "epoch": {"type": "integer", "minimum": 0},
                             "valid_from": {"type": "integer", "minimum": 0},
                             "valid_until": {"type": "integer", "minimum": 0},
@@ -114,22 +116,22 @@ mod organelle_impl {
                             "now": {"type": "integer", "minimum": 0}
                         }
                     }),
-                    mutation_class: None,
+                    mutation_class: Some(MutationClass::ReadOnly),
                     required_capability: None,
                 },
                 Contract {
                     op: "promote".to_string(),
                     description: "quorum check over Proven receipts for an artifact hash".to_string(),
                     input_schema: serde_json::json!({
-                        "type": "object",
+                        "type": "object", "additionalProperties": false,
                         "required": ["artifact_hash_hex", "receipts", "quorum"],
                         "properties": {
-                            "artifact_hash_hex": {"type": "string"},
-                            "receipts": {"type": "array"},
-                            "quorum": {"type": "integer", "minimum": 1}
+                            "artifact_hash_hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                            "receipts": {"type": "array", "maxItems": 10000},
+                            "quorum": {"type": "integer", "minimum": 1, "maximum": 10000}
                         }
                     }),
-                    mutation_class: None,
+                    mutation_class: Some(MutationClass::ReadOnly),
                     required_capability: None,
                 },
             ],
@@ -171,9 +173,14 @@ mod organelle_impl {
     fn hash32(hex_str: &str) -> Result<[u8; 32], OrganelleError> {
         // Length checked before slicing: odd-length or non-ASCII
         // input must error, never panic (shield audit 2026-12-23).
-        if hex_str.len() != 64 || !hex_str.is_ascii() {
+        // Wave128: uppercase hex was a malleated spelling.
+        if hex_str.len() != 64
+            || !hex_str
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
             return Err(OrganelleError::failed(
-                "artifact_hash_hex must be 64 hex chars",
+                "artifact_hash_hex must be 64 lowercase hex chars",
             ));
         }
         let bytes = (0..hex_str.len())
@@ -184,6 +191,76 @@ mod organelle_impl {
         bytes
             .try_into()
             .map_err(|_| OrganelleError::failed("artifact_hash_hex must be 32 bytes"))
+    }
+
+    // Wave128: missing vs mistyped distinct on every field;
+    // unwrap_or defaults turned mistyped `revoked` into false
+    // and mistyped epoch/now/quorum into 0.
+    fn bounded_echo(s: &str) -> String {
+        let mut out: String = s
+            .chars()
+            .take(64)
+            .map(|c| {
+                if c.is_control()
+                    || matches!(c,
+                        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                        | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                        | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                        | '\u{e0020}'..='\u{e007f}')
+                {
+                    '?'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        if s.chars().count() > 64 {
+            out.push('…');
+        }
+        out
+    }
+
+    fn req_str<'a>(input: &'a Value, field: &str) -> Result<&'a str, OrganelleError> {
+        match input.get(field) {
+            None => Err(OrganelleError::failed(format!("missing field {field}"))),
+            Some(v) => v.as_str().ok_or_else(|| {
+                OrganelleError::failed(format!("mistyped field {field}: want string"))
+            }),
+        }
+    }
+
+    fn req_u64(input: &Value, field: &str) -> Result<u64, OrganelleError> {
+        match input.get(field) {
+            None => Err(OrganelleError::failed(format!("missing field {field}"))),
+            Some(v) => {
+                if let Some(n) = v.as_u64() {
+                    Ok(n)
+                } else if v.is_f64() {
+                    match v
+                        .as_f64()
+                        .filter(|f| f.fract() == 0.0 && *f >= 0.0 && *f < 9_007_199_254_740_992.0)
+                    {
+                        Some(f) => Ok(f as u64),
+                        None => Err(OrganelleError::failed(format!(
+                            "mistyped field {field}: want exact non-negative integer"
+                        ))),
+                    }
+                } else {
+                    Err(OrganelleError::failed(format!(
+                        "mistyped field {field}: want non-negative integer"
+                    )))
+                }
+            }
+        }
+    }
+
+    fn req_field<'a>(input: &'a Value, field: &str) -> Result<&'a Value, OrganelleError> {
+        input
+            .get(field)
+            .ok_or_else(|| OrganelleError::failed(format!("missing field {field}")))
     }
 
     impl Organelle for EpistemicGate {
@@ -202,11 +279,40 @@ mod organelle_impl {
                 .oracle
                 .lock()
                 .map_err(|_| OrganelleError::failed("epistemic gate lock poisoned"))?;
+            let allowed: &[&str] = match op {
+                "verify" => &["artifact_hash_hex", "agent", "claim"],
+                "shield_mint" => &["epoch", "request"],
+                "shield_verify" => &[
+                    "receipt",
+                    "trusted_pubkey_hex",
+                    "epoch",
+                    "valid_from",
+                    "valid_until",
+                    "revoked",
+                    "now",
+                ],
+                "promote" => &["artifact_hash_hex", "receipts", "quorum"],
+                _ => {
+                    return Err(OrganelleError::not_found(format!(
+                        "unknown op {}",
+                        bounded_echo(op)
+                    )))
+                }
+            };
+            let obj = input
+                .as_object()
+                .ok_or_else(|| OrganelleError::failed("input must be object"))?;
+            if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+                return Err(OrganelleError::failed(format!(
+                    "unknown field {}",
+                    bounded_echo(k)
+                )));
+            }
             match op {
                 "verify" => {
-                    let hash = hash32(input["artifact_hash_hex"].as_str().unwrap_or(""))?;
-                    let agent = input["agent"].as_str().unwrap_or("");
-                    let claim = input["claim"].as_str().unwrap_or("");
+                    let hash = hash32(req_str(&input, "artifact_hash_hex")?)?;
+                    let agent = req_str(&input, "agent")?;
+                    let claim = req_str(&input, "claim")?;
                     let receipt = oracle
                         .verify(&hash, agent, claim.as_bytes(), &[])
                         .map_err(|e| OrganelleError::failed(e.to_string()))?;
@@ -223,9 +329,11 @@ mod organelle_impl {
                     }))
                 }
                 "shield_mint" => {
-                    let epoch = input["epoch"].as_u64().unwrap_or(0);
-                    let req: super::MintRequest = serde_json::from_value(input["request"].clone())
-                        .map_err(|e| OrganelleError::failed(e.to_string()))?;
+                    let epoch = req_u64(&input, "epoch")?;
+                    let req: super::MintRequest = serde_json::from_value(
+                        req_field(&input, "request")?.clone(),
+                    )
+                    .map_err(|e| OrganelleError::failed(format!("mistyped field request: {e}")))?;
                     if req.status == super::ShieldStatus::Proven {
                         return Err(OrganelleError::failed(
                             "PROVEN not mintable via surface; quorum promotion owns PROVEN",
@@ -242,18 +350,25 @@ mod organelle_impl {
                     }))
                 }
                 "shield_verify" => {
-                    let receipt: super::ShieldReceipt =
-                        serde_json::from_value(input["receipt"].clone())
-                            .map_err(|e| OrganelleError::failed(e.to_string()))?;
-                    let pubkey = hash32(input["trusted_pubkey_hex"].as_str().unwrap_or(""))?;
+                    let receipt: super::ShieldReceipt = serde_json::from_value(
+                        req_field(&input, "receipt")?.clone(),
+                    )
+                    .map_err(|e| OrganelleError::failed(format!("mistyped field receipt: {e}")))?;
+                    let pubkey = hash32(req_str(&input, "trusted_pubkey_hex")?)?;
+                    let revoked = match input.get("revoked") {
+                        None => false,
+                        Some(v) => v.as_bool().ok_or_else(|| {
+                            OrganelleError::failed("mistyped field revoked: want boolean")
+                        })?,
+                    };
                     let trust = super::TrustedSigner {
                         pubkey,
-                        epoch: input["epoch"].as_u64().unwrap_or(0),
-                        valid_from: input["valid_from"].as_u64().unwrap_or(0),
-                        valid_until: input["valid_until"].as_u64().unwrap_or(0),
-                        revoked: input["revoked"].as_bool().unwrap_or(false),
+                        epoch: req_u64(&input, "epoch")?,
+                        valid_from: req_u64(&input, "valid_from")?,
+                        valid_until: req_u64(&input, "valid_until")?,
+                        revoked,
                     };
-                    let now = input["now"].as_u64().unwrap_or(0);
+                    let now = req_u64(&input, "now")?;
                     match super::verify_shield(&receipt, &trust, now) {
                         Ok(()) => Ok(serde_json::json!({"valid": true})),
                         Err(e) => Ok(serde_json::json!({
@@ -263,17 +378,25 @@ mod organelle_impl {
                     }
                 }
                 "promote" => {
-                    let hash = hash32(input["artifact_hash_hex"].as_str().unwrap_or(""))?;
+                    let hash = hash32(req_str(&input, "artifact_hash_hex")?)?;
+                    let receipts_value = req_field(&input, "receipts")?;
+                    if receipts_value.as_array().is_some_and(|a| a.len() > 10_000) {
+                        return Err(OrganelleError::failed("receipts cap 10000"));
+                    }
                     let receipts: Vec<super::OracleReceipt> =
-                        serde_json::from_value(input["receipts"].clone())
-                            .map_err(|e| OrganelleError::failed(e.to_string()))?;
-                    let quorum = input["quorum"].as_u64().unwrap_or(0) as usize;
+                        serde_json::from_value(receipts_value.clone()).map_err(|e| {
+                            OrganelleError::failed(format!("mistyped field receipts: {e}"))
+                        })?;
+                    let quorum = req_u64(&input, "quorum")?;
+                    if quorum == 0 || quorum > 10_000 {
+                        return Err(OrganelleError::failed("quorum must be 1..=10000"));
+                    }
                     let valence = oracle
-                        .promote(&hash, &receipts, quorum)
+                        .promote(&hash, &receipts, quorum as usize)
                         .map_err(|e| OrganelleError::failed(e.to_string()))?;
                     Ok(serde_json::json!({"valence": valence.as_int()}))
                 }
-                _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+                _ => unreachable!("op checked against allowlist above"),
             }
         }
     }

@@ -141,14 +141,15 @@ pub const MAX_RECORDS: usize = 10_000;
 /// Format/bidi/separator characters that mint lookalike
 /// identities without being `char::is_control`.
 fn is_invisible(c: char) -> bool {
+    // Wave128: extended invisible set (variation selectors, tag
+    // chars, Hangul fillers, grapheme joiner, braille blank, ...).
     matches!(c,
-        '\u{00ad}' | '\u{061c}' | '\u{180e}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{2028}' | '\u{2029}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{206f}'
-        | '\u{feff}')
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
 }
 
 pub fn validate_record(entity: &str, payload: &serde_json::Value) -> Result<(), String> {
@@ -306,6 +307,10 @@ mod tests {
 pub struct FileTruthStore {
     path: std::path::PathBuf,
     inner: MemoryTruthStore,
+    /// Wave128: the on-disk final line had no trailing newline;
+    /// the next append must terminate it first or the two
+    /// records merge into one corrupt line.
+    needs_newline: bool,
 }
 
 impl FileTruthStore {
@@ -356,8 +361,33 @@ impl FileTruthStore {
             }
             Ok(buf)
         })();
+        let mut needs_newline = false;
         match read_result {
             Ok(text) => {
+                // Wave128: CRLF bytes were silently normalized
+                // on replay (blank/duplicate tolerance is the
+                // wave29 pin and stays).
+                if text.contains('\r') {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("truth-store {}: CR in store file", path.display()),
+                    ));
+                }
+                needs_newline = !text.is_empty() && !text.ends_with('\n');
+                // Wave128: tighten a pre-existing loose store on
+                // open, not only on the next upsert.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(md) = std::fs::metadata(&path) {
+                        if md.permissions().mode() & 0o077 != 0 {
+                            std::fs::set_permissions(
+                                &path,
+                                std::fs::Permissions::from_mode(0o600),
+                            )?;
+                        }
+                    }
+                }
                 for (n, line) in text.lines().enumerate() {
                     if line.len() > 1_048_576 {
                         return Err(std::io::Error::new(
@@ -407,7 +437,11 @@ impl FileTruthStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        Ok(Self { path, inner })
+        Ok(Self {
+            path,
+            inner,
+            needs_newline,
+        })
     }
 
     /// Upsert durably: new content is appended and fsynced before the id
@@ -464,8 +498,12 @@ impl FileTruthStore {
             }
         }
         let mut f = f;
+        if self.needs_newline {
+            writeln!(f)?;
+        }
         writeln!(f, "{line}")?;
         f.sync_all()?;
+        self.needs_newline = false;
         self.inner.upsert(entity, payload);
         Ok(id)
     }
@@ -546,7 +584,8 @@ fn manifest() -> OrganelleManifest {
                         "id": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
                     }
                 }),
-                mutation_class: None,
+                // Wave128: declared explicitly, not inherited.
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
@@ -616,11 +655,15 @@ impl Organelle for TruthStoreOrganelle {
         }
         match op {
             "upsert" => {
-                let entity = input["entity"]
-                    .as_str()
-                    .ok_or_else(|| OrganelleError::failed("upsert requires string entity"))?;
+                // Wave128: missing vs mistyped vs empty distinct.
+                let entity = match input.get("entity") {
+                    None => return Err(OrganelleError::failed("missing field entity")),
+                    Some(v) => v.as_str().ok_or_else(|| {
+                        OrganelleError::failed("mistyped field entity: want string")
+                    })?,
+                };
                 if input.get("payload").is_none() {
-                    return Err(OrganelleError::failed("upsert requires payload"));
+                    return Err(OrganelleError::failed("missing field payload"));
                 }
                 validate_record(entity, &input["payload"]).map_err(OrganelleError::failed)?;
                 // Wave29: in-memory organelle store was unbounded; dedup
@@ -634,9 +677,12 @@ impl Organelle for TruthStoreOrganelle {
                 Ok(serde_json::json!({"id": id, "len": store.len()}))
             }
             "read" => {
-                let id = input["id"]
-                    .as_str()
-                    .ok_or_else(|| OrganelleError::failed("read requires string id"))?;
+                let id = match input.get("id") {
+                    None => return Err(OrganelleError::failed("missing field id")),
+                    Some(v) => v
+                        .as_str()
+                        .ok_or_else(|| OrganelleError::failed("mistyped field id: want string"))?,
+                };
                 if id.len() != 64
                     || !id
                         .bytes()

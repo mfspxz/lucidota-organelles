@@ -9,7 +9,10 @@
 //! assertion set, so this backend's answers are byte-identical
 //! to the in-memory backend's (proven by test).
 
-use crate::{validate_assertion, validate_node_decl, Assertion, GraphError, NodeDecl, Store};
+use crate::{
+    validate_assertion, validate_node_decl, Assertion, GraphError, NodeDecl, Store, MAX_ASSERTIONS,
+    MAX_NODES,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 
 const SCHEMA: &str = "
@@ -98,6 +101,14 @@ impl Store for SqliteStore {
                 "assertion id collision with different content".to_string(),
             ));
         }
+        // Wave128: same cap as the memory backend.
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM assertions", [], |r| r.get(0))
+            .map_err(|e| GraphError::Store(format!("count assertions: {e}")))?;
+        if count >= MAX_ASSERTIONS as i64 {
+            return Err(GraphError::Invalid("assertion cap 100000".to_string()));
+        }
         let state = serde_json::to_value(assertion.state)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
@@ -153,10 +164,25 @@ impl Store for SqliteStore {
 
     fn put_node(&mut self, node: NodeDecl) -> Result<NodeDecl, GraphError> {
         validate_node_decl(&node)?;
+        // Wave128: conflict/cap semantics match MemoryStore.
+        if let Some(existing) = self.get_node(&node.id)? {
+            if existing == node {
+                return Ok(existing);
+            }
+            return Err(GraphError::Invalid(
+                "node re-declaration conflicts with existing declaration".to_string(),
+            ));
+        }
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
+            .map_err(|e| GraphError::Store(format!("count nodes: {e}")))?;
+        if count >= MAX_NODES as i64 {
+            return Err(GraphError::Invalid("node cap 100000".to_string()));
+        }
         self.conn
             .execute(
-                "INSERT INTO nodes (id, class, traits) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET class = excluded.class, traits = excluded.traits",
+                "INSERT INTO nodes (id, class, traits) VALUES (?1, ?2, ?3)",
                 params![node.id, node.class, to_json(&node.traits)?],
             )
             .map_err(|e| GraphError::Store(format!("insert node: {e}")))?;

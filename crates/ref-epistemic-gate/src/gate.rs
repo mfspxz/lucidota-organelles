@@ -1,7 +1,7 @@
 //! pt-oracle gate — Verification gate organelle.
 //! Promotes Candidate→Proven through receipt-based rule evaluation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Re-exported from GO-50 ontology — the canonical ternary valence type.
 pub use ref_ontology_terms::TernaryValence as Valence;
@@ -99,14 +99,16 @@ pub struct VerificationResult {
 
 #[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
 pub struct RuleEngine {
+    // Wave128: BTreeMap — evaluation order was HashMap order,
+    // so findings order varied run to run.
     rules:
-        HashMap<String, Box<dyn Fn(&[u8], &[OracleReceipt]) -> VerificationResult + Send + Sync>>,
+        BTreeMap<String, Box<dyn Fn(&[u8], &[OracleReceipt]) -> VerificationResult + Send + Sync>>,
 }
 
 impl RuleEngine {
     pub fn new() -> Self {
         Self {
-            rules: HashMap::new(),
+            rules: BTreeMap::new(),
         }
     }
     pub fn register<
@@ -116,14 +118,27 @@ impl RuleEngine {
         name: &str,
         rule: F,
     ) {
-        self.rules.insert(name.to_string(), Box::new(rule));
+        // Wave128: re-registering silently replaced the rule;
+        // first registration wins.
+        self.rules
+            .entry(name.to_string())
+            .or_insert_with(|| Box::new(rule));
     }
     pub fn evaluate(
         &self,
         claim: &[u8],
         evidence: &[OracleReceipt],
     ) -> (Valence, Vec<VerificationResult>) {
-        let results: Vec<_> = self.rules.values().map(|r| r(claim, evidence)).collect();
+        let mut results: Vec<_> = self.rules.values().map(|r| r(claim, evidence)).collect();
+        // Wave128: NaN/out-of-range confidence flowed into
+        // findings verbatim; normalize to finite 0..=1.
+        for r in &mut results {
+            r.confidence = if r.confidence.is_finite() {
+                r.confidence.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        }
         if results.is_empty() {
             return (Valence::Candidate, results);
         }
@@ -165,6 +180,28 @@ pub struct Oracle {
     engine: RuleEngine,
     receipts: Vec<OracleReceipt>,
     signing_key: ed25519_dalek::SigningKey,
+    /// Wave128: demote() was stateless — a refuted artifact
+    /// still promoted on the same receipts.
+    demoted: HashSet<[u8; 32]>,
+}
+
+/// Wave128: canonical agent identity — padded/invisible
+/// spellings counted as distinct quorum witnesses.
+fn canonical_agent(agent: &str) -> bool {
+    !agent.is_empty()
+        && agent.chars().count() <= 128
+        && agent.trim() == agent
+        && !agent.chars().any(|c| {
+            c.is_control()
+                || matches!(c,
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                    | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                    | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                    | '\u{e0020}'..='\u{e007f}')
+        })
 }
 
 impl Oracle {
@@ -178,6 +215,7 @@ impl Oracle {
             engine: e,
             receipts: vec![],
             signing_key,
+            demoted: HashSet::new(),
         }
     }
     /// The gate's public key — publish this so third parties can verify
@@ -223,6 +261,14 @@ impl VerificationGate for Oracle {
         claim: &[u8],
         evidence: &[OracleReceipt],
     ) -> Result<OracleReceipt, OracleError> {
+        if !canonical_agent(agent) {
+            return Err(OracleError::InvalidInput(
+                "agent must be 1..=128 chars, unpadded, no controls/invisibles".into(),
+            ));
+        }
+        if claim.len() > 1_000_000 {
+            return Err(OracleError::InvalidInput("claim cap 1000000 bytes".into()));
+        }
         let (verdict, results) = self.engine.evaluate(claim, evidence);
         let findings: Vec<_> = results
             .iter()
@@ -273,21 +319,30 @@ impl VerificationGate for Oracle {
         for r in receipts.iter().filter(|r| {
             r.artifact_hash == *hash
                 && r.verdict == Valence::Proven
+                && canonical_agent(&r.agent)
                 && verify_receipt_signature(r, &pk)
         }) {
             witnesses.insert(r.agent.as_str());
         }
         let count = witnesses.len();
+        // Wave128: demotion is stateful — it blocks a would-be
+        // Proven promotion (Tainted), while a sub-quorum promote
+        // stays Candidate (pinned gate.rs semantics).
         Ok(if count >= quorum {
-            Valence::Proven
+            if self.demoted.contains(hash) {
+                Valence::Tainted
+            } else {
+                Valence::Proven
+            }
         } else {
             Valence::Candidate
         })
     }
-    fn demote(&mut self, _hash: &[u8; 32], refutation: &[u8]) -> Result<Valence, OracleError> {
-        if refutation.is_empty() {
+    fn demote(&mut self, hash: &[u8; 32], refutation: &[u8]) -> Result<Valence, OracleError> {
+        if refutation.is_empty() || refutation.len() > 1_000_000 {
             return Err(OracleError::InvalidRefutation);
         }
+        self.demoted.insert(*hash);
         Ok(Valence::Tainted)
     }
 }
@@ -302,6 +357,7 @@ impl Default for Oracle {
 pub enum OracleError {
     InvalidRefutation,
     InsufficientEvidence,
+    InvalidInput(String),
     StoreError(String),
 }
 impl std::fmt::Display for OracleError {
@@ -309,6 +365,7 @@ impl std::fmt::Display for OracleError {
         match self {
             Self::InvalidRefutation => write!(f, "invalid refutation"),
             Self::InsufficientEvidence => write!(f, "insufficient evidence"),
+            Self::InvalidInput(m) => write!(f, "invalid input: {m}"),
             Self::StoreError(m) => write!(f, "store: {m}"),
         }
     }

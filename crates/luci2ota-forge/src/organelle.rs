@@ -30,9 +30,16 @@ fn contract(op: &str, description: &str) -> Contract {
                 }},
             "cloud_peer_present": {"type": "boolean"}
         }}),
+        // Wave128: fleet was a bare untyped object.
         _ => json!({"type": "object", "additionalProperties": false,
         "properties": {
-            "fleet": {"type": "object"},
+            "fleet": {"type": "object", "additionalProperties": false,
+                "required": ["fleet_name", "nodes"],
+                "properties": {
+                    "fleet_name": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "nodes": {"type": "array", "minItems": 1, "maxItems": 64,
+                              "items": {"type": "object"}}
+                }},
             "full": {"type": "boolean"}
         }}),
     };
