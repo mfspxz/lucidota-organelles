@@ -96,7 +96,7 @@ fn manifest_mutation_and_schema_declared() {
     manifest_readonly();
     let s = serde_json::to_value(manifest()).unwrap().to_string();
     assert!(
-        s.contains("r_cal > 0") && s.contains("t_low < t_high"),
+        s.matches("r_cal > 0").count() >= 2 && s.contains("t_low < t_high"),
         "{s}"
     );
 }

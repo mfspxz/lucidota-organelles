@@ -113,7 +113,9 @@ fn manifest_mutation_and_schema_declared() {
     manifest_readonly();
     let s = serde_json::to_value(manifest()).unwrap().to_string();
     assert!(
-        s.contains("canonical") && s.contains("2^53") && s.contains("cover"),
+        s.contains("canonical")
+            && s.contains("2^53")
+            && s.contains("cover every record exactly once"),
         "{s}"
     );
 }
