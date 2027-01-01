@@ -13,21 +13,56 @@ use organelle_manifest::{
 use serde_json::Value;
 use std::sync::Arc;
 
-/// Wave94: error echoes were unbounded with control/bidi verbatim.
+/// Wave130: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave94 set let these leak through error echoes
+/// and response headers.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+fn mask(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
         .collect()
+}
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 fn manifest() -> OrganelleManifest {
@@ -43,9 +78,9 @@ fn manifest() -> OrganelleManifest {
             input_schema: serde_json::json!({
                 "type": "object", "required": ["url"], "additionalProperties": false,
                 "properties": {
-                    "url": {"type": "string", "minLength": 8, "maxLength": 4096},
-                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 30000},
-                    "max_bytes": {"type": "integer", "minimum": 1, "maximum": 10000000}
+                    "url": {"type": "string", "minLength": 8, "maxLength": 4096, "description": "http:// URL only (https refused); fragment stripped, never sent"},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 30000, "default": 5000},
+                    "max_bytes": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 262144}
                 }
             }),
             mutation_class: Some(MutationClass::ExternalEffect),
@@ -80,6 +115,9 @@ fn normalize_url(u: &str) -> Option<String> {
     if !u[..7].eq_ignore_ascii_case("http://") {
         return None;
     }
+    // Wave130: the fragment was sent to the server in the request
+    // target (fragments are client-side only, RFC 9110); strip it.
+    let rest = rest.split('#').next().unwrap_or(rest);
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(auth_end);
     if authority.is_empty() || authority.contains('@') {
@@ -128,6 +166,10 @@ fn normalize_url(u: &str) -> Option<String> {
                 || l.len() > 63
                 || l.starts_with('-')
                 || l.ends_with('-')
+                // Wave130: inet_aton hex forms (0x7f000001) resolve
+                // as IPv4 in some resolvers while egress sees an
+                // unrelated hostname string.
+                || l.to_ascii_lowercase().starts_with("0x")
                 || !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
         });
         let ipv4ish = labels
@@ -147,9 +189,24 @@ fn normalize_url(u: &str) -> Option<String> {
             None => host.to_ascii_lowercase(),
         }
     };
+    // Wave130: non-ASCII / delimiter chars and malformed percent
+    // escapes in the path+query were sent raw in the request line.
+    let mut chars = tail.chars().peekable();
+    while let Some(c) = chars.next() {
+        if !c.is_ascii_graphic() || matches!(c, '"' | '<' | '>' | '^' | '`' | '{' | '|' | '}') {
+            return None;
+        }
+        if c == '%' {
+            let ok = matches!(chars.next(), Some(h) if h.is_ascii_hexdigit())
+                && matches!(chars.next(), Some(h) if h.is_ascii_hexdigit());
+            if !ok {
+                return None;
+            }
+        }
+    }
     let tail = if tail.is_empty() {
         "/".to_string()
-    } else if tail.starts_with(['?', '#']) {
+    } else if tail.starts_with('?') {
         format!("/{tail}")
     } else {
         tail.to_string()
@@ -210,6 +267,8 @@ impl Organelle for HttpFetch {
         let bounded = |k: &str, default: u64, max: u64| -> Result<u64, OrganelleError> {
             match input.get(k) {
                 None => Ok(default),
+                // Wave130: null/mistyped conflated with out-of-range.
+                Some(Value::Null) => Err(OrganelleError::failed(format!("{k}: null not allowed"))),
                 Some(v) => {
                     let n = v.as_u64().or_else(|| {
                         v.as_f64()
@@ -217,15 +276,33 @@ impl Organelle for HttpFetch {
                             .map(|f| f as u64)
                     });
                     n.filter(|n| (1..=max).contains(n)).ok_or_else(|| {
-                        OrganelleError::failed(format!("{k} must be integer 1..={max}"))
+                        OrganelleError::failed(format!(
+                            "{k} must be integer 1..={max}, got {}",
+                            type_name(v)
+                        ))
                     })
                 }
             }
         };
         let timeout_ms = bounded("timeout_ms", 5000, 30_000)?;
         let max_bytes = bounded("max_bytes", 262_144, 10_000_000)? as usize;
-        let url = input["url"].as_str().and_then(normalize_url);
-        let Some(url) = url else {
+        // Wave130: missing vs null vs mistyped url were conflated.
+        let url_v = match input.get("url") {
+            None => {
+                return Err(OrganelleError::failed("url: missing (required)"));
+            }
+            Some(Value::Null) => {
+                return Err(OrganelleError::failed("url: null not allowed"));
+            }
+            Some(v) => v,
+        };
+        let Some(url_raw) = url_v.as_str() else {
+            return Err(OrganelleError::failed(format!(
+                "url: string required, got {}",
+                type_name(url_v)
+            )));
+        };
+        let Some(url) = normalize_url(url_raw) else {
             return Err(OrganelleError::failed(
                 "url required: http:// string 8..=4096 chars, valid authority, no whitespace/controls/backslash",
             ));
@@ -237,7 +314,7 @@ impl Organelle for HttpFetch {
         match ref_common::http_get(url, timeout_ms, max_bytes) {
             Ok(r) => Ok(serde_json::json!({
                 "status": r.status,
-                "headers": r.headers.iter().map(|(k, v)| serde_json::json!({"name": k, "value": v})).collect::<Vec<_>>(),
+                "headers": r.headers.iter().map(|(k, v)| serde_json::json!({"name": mask(k), "value": mask(v)})).collect::<Vec<_>>(),
                 "body": String::from_utf8_lossy(&r.body).into_owned(),
                 "body_lossy": std::str::from_utf8(&r.body).is_err(),
                 "bytes": r.body.len(),

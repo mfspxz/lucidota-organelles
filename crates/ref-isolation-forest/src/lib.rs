@@ -26,22 +26,55 @@ pub const MAX_BUILD_WORK: u64 = 100_000_000;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
-/// Wave96: bounded/masked error echo (unknown op/field echoed whole,
-/// with bidi/format characters, unbounded).
+
+/// Wave130: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave94/95 set let these mint lookalike
+/// identities and leak through error echoes.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave130: missing vs null vs mistyped were conflated into one
+/// message; distinguish them (schema `required` is not `null`).
+fn field<'a>(input: &'a Value, key: &str, path: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(key) {
+        None => Err(err(format!("{path}: missing (required)"))),
+        Some(Value::Null) => Err(err(format!("{path}: null not allowed"))),
+        Some(v) => Ok(v),
+    }
 }
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
@@ -60,7 +93,10 @@ fn integral_u64(v: &Value, what: &str) -> Result<u64, OrganelleError> {
     }
     match v.as_f64() {
         Some(x) if x >= 0.0 && x.fract() == 0.0 && x <= 9_007_199_254_740_992.0 => Ok(x as u64),
-        _ => Err(err(format!("{what}: integer required"))),
+        _ => Err(err(format!(
+            "{what}: integer required, got {}",
+            type_name(v)
+        ))),
     }
 }
 
@@ -69,7 +105,16 @@ pub fn c_factor(n: usize) -> f64 {
     if n <= 1 {
         return 0.0;
     }
-    let h: f64 = (1..n).map(|i| 1.0 / i as f64).sum();
+    // Wave130: term-by-term H(n-1) made direct-API c_factor(1e12)
+    // effectively hang; Euler-Maclaurin asymptotic above 1e6
+    // (error < 1e-18 relative there), exact sum below.
+    let h: f64 = if n > 1_000_000 {
+        let m = (n - 1) as f64;
+        m.ln() + std::f64::consts::EULER_GAMMA + 1.0 / (2.0 * m) - 1.0 / (12.0 * m * m)
+            + 1.0 / (120.0 * m.powi(4))
+    } else {
+        (1..n).map(|i| 1.0 / i as f64).sum()
+    };
     2.0 * h - 2.0 * (n - 1) as f64 / n as f64
 }
 struct Rng(u64);
@@ -138,21 +183,31 @@ fn build(pts: &[Vec<f64>], idx: &[usize], depth: usize, limit: usize, rng: &mut 
         right: Box::new(build(pts, &r, depth + 1, limit, rng)),
     }
 }
-fn path(node: &Node, x: &[f64], depth: usize) -> f64 {
+fn path(node: &Node, x: &[f64], depth: usize, c_table: &[f64]) -> f64 {
     match node {
-        Node::Leaf(size) => depth as f64 + c_factor(*size),
+        // Wave130: c_factor(leaf) was recomputed per point per tree.
+        Node::Leaf(size) => depth as f64 + c_table[*size],
         Node::Split {
             feat,
             val,
             left,
             right,
-        } => path(if x[*feat] < *val { left } else { right }, x, depth + 1),
+        } => path(
+            if x[*feat] < *val { left } else { right },
+            x,
+            depth + 1,
+            c_table,
+        ),
     }
 }
 pub fn parse_points(input: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let arr = input["points"]
-        .as_array()
-        .ok_or_else(|| err("points: array required"))?;
+    let points_v = field(input, "points", "points")?;
+    let arr = points_v.as_array().ok_or_else(|| {
+        err(format!(
+            "points: array required, got {}",
+            type_name(points_v)
+        ))
+    })?;
     if arr.len() < 2 {
         return Err(err("points: at least 2 required"));
     }
@@ -161,10 +216,10 @@ pub fn parse_points(input: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     }
     let mut pts = Vec::with_capacity(arr.len());
     let mut dim = 0usize;
-    for p in arr {
+    for (i, p) in arr.iter().enumerate() {
         let row = p
             .as_array()
-            .ok_or_else(|| err("points[]: array required"))?;
+            .ok_or_else(|| err(format!("points[{i}]: array required, got {}", type_name(p))))?;
         if row.is_empty() || row.len() > MAX_DIM {
             return Err(err("points[]: 1..=1024 dimensions required"));
         }
@@ -174,7 +229,7 @@ pub fn parse_points(input: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
             return Err(err("points: ragged dimensions"));
         }
         let mut r = Vec::with_capacity(dim);
-        for v in row {
+        for (j, v) in row.iter().enumerate() {
             // Wave96: integer coordinates beyond 2^53 rounded silently
             // as f64, collapsing distinct points.
             if let Some(i) = v.as_i64() {
@@ -186,11 +241,14 @@ pub fn parse_points(input: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
                     return Err(err("points[][]: integer beyond exact f64 range"));
                 }
             }
-            let x = v
-                .as_f64()
-                .ok_or_else(|| err("points[][]: numeric required"))?;
+            let x = v.as_f64().ok_or_else(|| {
+                err(format!(
+                    "points[{i}][{j}]: numeric required, got {}",
+                    type_name(v)
+                ))
+            })?;
             if !x.is_finite() {
-                return Err(err("points[][]: finite required"));
+                return Err(err(format!("points[{i}][{j}]: finite required")));
             }
             r.push(x);
         }
@@ -206,9 +264,13 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     // and the work budget were validated only after converting every
     // point, so point-shape errors masked them.
     check_fields(input, &["points", "trees", "subsample", "seed"], "input")?;
-    let raw = input["points"]
-        .as_array()
-        .ok_or_else(|| err("points: array required"))?;
+    let points_v = field(input, "points", "points")?;
+    let raw = points_v.as_array().ok_or_else(|| {
+        err(format!(
+            "points: array required, got {}",
+            type_name(points_v)
+        ))
+    })?;
     if raw.len() < 2 {
         return Err(err("points: at least 2 required"));
     }
@@ -221,6 +283,7 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     let opt_u64 = |key: &str| -> Result<Option<u64>, OrganelleError> {
         match input.get(key) {
             None => Ok(None),
+            Some(Value::Null) => Err(err(format!("{key}: null not allowed"))),
             Some(v) => integral_u64(v, key).map(Some),
         }
     };
@@ -256,6 +319,7 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
         return Err(err("trees*subsample*dim: build work budget exceeded"));
     }
     let pts = parse_points(input)?;
+    let c_table: Vec<f64> = (0..=psi).map(c_factor).collect();
     let limit = (psi as f64).log2().ceil() as usize;
     let mut rng = Rng(seed);
     let mut total = vec![0.0f64; n];
@@ -268,7 +332,7 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
         }
         let tree = build(&pts, &idx[..psi], 0, limit, &mut rng);
         for (i, x) in pts.iter().enumerate() {
-            total[i] += path(&tree, x, 0);
+            total[i] += path(&tree, x, 0, &c_table);
         }
     }
     let cpsi = c_factor(psi);
@@ -305,7 +369,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "score" => score(input),
         "c_factor" => {
             check_fields(input, &["n"], "input")?;
-            let n = integral_u64(&input["n"], "n")? as usize;
+            let n = integral_u64(field(input, "n", "n")?, "n")? as usize;
             if n > 10_000_000 {
                 return Err(err("n: at most 10000000"));
             }
@@ -329,15 +393,15 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "score".to_string(),
                 description: "Anomaly scores s=2^(-E[h]/c(psi)) for points".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points"],"properties":{"points":{"type":"array","minItems":2,"maxItems":1000000,"items":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"number"}}},"trees":{"type":"integer","minimum":1,"maximum":10000},"subsample":{"type":"integer","minimum":2},"seed":{"type":"integer","minimum":1}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points"],"properties":{"points":{"type":"array","minItems":2,"maxItems":1000000,"description":"finite coordinates, uniform dimension (handler-enforced)","items":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"number"}}},"trees":{"type":"integer","minimum":1,"maximum":10000},"subsample":{"type":"integer","minimum":2,"description":"2..=n where n = points count (handler-enforced)"},"seed":{"type":"integer","minimum":1}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "c_factor".to_string(),
                 description: "c(n)=2H(n-1)-2(n-1)/n average BST path length".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","minimum":0,"maximum":10000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

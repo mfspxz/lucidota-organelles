@@ -21,27 +21,56 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
-/// Wave95: error echoes were unbounded and carried control/bidi/format
-/// characters verbatim (log/terminal spoofing, megabyte error strings).
+/// Wave130: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave94/95 set let these mint lookalike
+/// identities and leak through error echoes.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
 }
-fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
+/// Wave130: missing vs null vs mistyped were conflated into one
+/// message; distinguish them (schema `required` is not `null`).
+fn field<'a>(input: &'a Value, key: &str, path: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(key) {
+        None => Err(err(format!("{path}: missing (required)"))),
+        Some(Value::Null) => Err(err(format!("{path}: null not allowed"))),
+        Some(v) => Ok(v),
+    }
+}
+
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
@@ -54,12 +83,16 @@ fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), Organ
 fn canonical_name(v: &Value, what: &str) -> Result<String, OrganelleError> {
     let name = v
         .as_str()
-        .ok_or_else(|| err(format!("{what}: string required")))?;
+        .ok_or_else(|| err(format!("{what}: string required, got {}", type_name(v))))?;
     // Wave62: padded/blank/control names were distinct identities that
     // bypassed duplicate guards; bound promised chars but counted bytes.
+    // Wave130: non-ASCII spaces (NBSP/ideographic) minted lookalike
+    // identities duplicate detection could not see.
     if name.trim() != name
         || name.is_empty()
-        || name.chars().any(|c| c.is_control() || is_invisible(c))
+        || name
+            .chars()
+            .any(|c| c.is_control() || is_invisible(c) || (c.is_whitespace() && c != ' '))
     {
         return Err(err(format!("{what}: canonical name required")));
     }
@@ -71,7 +104,7 @@ fn canonical_name(v: &Value, what: &str) -> Result<String, OrganelleError> {
 fn prob(v: &Value, what: &str) -> Result<f64, OrganelleError> {
     let x = v
         .as_f64()
-        .ok_or_else(|| err(format!("{what}: numeric required")))?;
+        .ok_or_else(|| err(format!("{what}: numeric required, got {}", type_name(v))))?;
     if !(x > 0.0 && x < 1.0) {
         return Err(err(format!("{what}: (0,1) exclusive required")));
     }
@@ -81,24 +114,37 @@ fn prob(v: &Value, what: &str) -> Result<f64, OrganelleError> {
 pub fn weight(fields: &Value) -> Result<(f64, Vec<Value>), OrganelleError> {
     let arr = fields
         .as_array()
-        .ok_or_else(|| err("fields: array required"))?;
+        .ok_or_else(|| err(format!("fields: array required, got {}", type_name(fields))))?;
     if arr.is_empty() || arr.len() > 1024 {
         return Err(err("fields: 1..=1024 required"));
     }
-    let mut total = 0.0;
     let mut rows = Vec::with_capacity(arr.len());
     let mut names = std::collections::BTreeSet::new();
-    for f in arr {
+    let mut weighted: Vec<(String, f64)> = Vec::with_capacity(arr.len());
+    for (i, f) in arr.iter().enumerate() {
         check_fields(f, &["name", "m", "u", "agree"], "fields[]")?;
-        let name = canonical_name(&f["name"], "fields[].name")?;
+        let name = canonical_name(
+            field(f, "name", &format!("fields[{i}].name"))?,
+            &format!("fields[{i}].name"),
+        )?;
         if !names.insert(name.clone()) {
             return Err(err("fields[]: duplicate field name"));
         }
-        let m = prob(&f["m"], "fields[].m")?;
-        let u = prob(&f["u"], "fields[].u")?;
-        let agree = f["agree"]
-            .as_bool()
-            .ok_or_else(|| err("fields[].agree: boolean required"))?;
+        let m = prob(
+            field(f, "m", &format!("fields[{i}].m"))?,
+            &format!("fields[{i}].m"),
+        )?;
+        let u = prob(
+            field(f, "u", &format!("fields[{i}].u"))?,
+            &format!("fields[{i}].u"),
+        )?;
+        let agree_v = field(f, "agree", &format!("fields[{i}].agree"))?;
+        let agree = agree_v.as_bool().ok_or_else(|| {
+            err(format!(
+                "fields[{i}].agree: boolean required, got {}",
+                type_name(agree_v)
+            ))
+        })?;
         // Wave95: ratio over/underflowed f64 at extreme m/u while the
         // log2 weight itself is finite; compute in the log domain.
         let w = if agree {
@@ -109,18 +155,26 @@ pub fn weight(fields: &Value) -> Result<(f64, Vec<Value>), OrganelleError> {
         if !w.is_finite() {
             return Err(err("fields[]: weight overflow (m/u ratio)"));
         }
-        total += w;
-        if !total.is_finite() {
-            return Err(err("fields: total weight overflow"));
-        }
+        weighted.push((name.clone(), w));
         rows.push(serde_json::json!({"name": name, "m": m, "u": u, "agree": agree, "weight": w}));
+    }
+    // Wave130: summation in input order made the same field set
+    // total differ under permutation; names are unique, so sum in
+    // canonical name order.
+    weighted.sort_by(|a, b| a.0.cmp(&b.0));
+    let total: f64 = weighted.iter().map(|(_, w)| w).sum();
+    if !total.is_finite() {
+        return Err(err("fields: total weight overflow"));
     }
     Ok((total, rows))
 }
 pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["prior_match_prob", "fields"], "input")?;
-    let prior = prob(&input["prior_match_prob"], "prior_match_prob")?;
-    let (w, rows) = weight(&input["fields"])?;
+    let prior = prob(
+        field(input, "prior_match_prob", "prior_match_prob")?,
+        "prior_match_prob",
+    )?;
+    let (w, rows) = weight(field(input, "fields", "fields")?)?;
     let lr = 2f64.powf(w);
     let post_odds = prior / (1.0 - prior) * lr;
     if !lr.is_finite() || !post_odds.is_finite() {
@@ -135,31 +189,43 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn classify(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["upper", "lower", "pairs"], "input")?;
-    let upper = input["upper"]
-        .as_f64()
-        .ok_or_else(|| err("upper: numeric required"))?;
-    let lower = input["lower"]
-        .as_f64()
-        .ok_or_else(|| err("lower: numeric required"))?;
+    let upper_v = field(input, "upper", "upper")?;
+    let upper = upper_v.as_f64().ok_or_else(|| {
+        err(format!(
+            "upper: numeric required, got {}",
+            type_name(upper_v)
+        ))
+    })?;
+    let lower_v = field(input, "lower", "lower")?;
+    let lower = lower_v.as_f64().ok_or_else(|| {
+        err(format!(
+            "lower: numeric required, got {}",
+            type_name(lower_v)
+        ))
+    })?;
     if !upper.is_finite() || !lower.is_finite() || upper <= lower {
         return Err(err("thresholds: finite upper > lower required"));
     }
-    let pairs = input["pairs"]
+    let pairs_v = field(input, "pairs", "pairs")?;
+    let pairs = pairs_v
         .as_array()
-        .ok_or_else(|| err("pairs: array required"))?;
+        .ok_or_else(|| err(format!("pairs: array required, got {}", type_name(pairs_v))))?;
     if pairs.is_empty() || pairs.len() > 10_000 {
         return Err(err("pairs: 1..=10000 required"));
     }
     let (mut nm, mut np, mut nn) = (0u64, 0u64, 0u64);
     let mut rows = Vec::with_capacity(pairs.len());
     let mut ids = std::collections::BTreeSet::new();
-    for p in pairs {
+    for (i, p) in pairs.iter().enumerate() {
         check_fields(p, &["id", "fields"], "pairs[]")?;
-        let id = canonical_name(&p["id"], "pairs[].id")?;
+        let id = canonical_name(
+            field(p, "id", &format!("pairs[{i}].id"))?,
+            &format!("pairs[{i}].id"),
+        )?;
         if !ids.insert(id.clone()) {
             return Err(err("pairs[]: duplicate pair id"));
         }
-        let (w, _) = weight(&p["fields"])?;
+        let (w, _) = weight(field(p, "fields", &format!("pairs[{i}].fields"))?)?;
         let class = if w >= upper {
             nm += 1;
             "match"
@@ -203,8 +269,8 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "Total weight, likelihood ratio and posterior match probability for one pair"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior_match_prob","fields"],"properties":{"prior_match_prob":{"type":"number","minimum":0,"maximum":1},"fields":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"object","additionalProperties":false,"required":["name","m","u","agree"],"properties":{"name":{"type":"string","minLength":1,"maxLength":256},"m":{"type":"number","minimum":0,"maximum":1},"u":{"type":"number","minimum":0,"maximum":1},"agree":{"type":"boolean"}}}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior_match_prob","fields"],"properties":{"prior_match_prob":{"type":"number","minimum":0,"maximum":1,"description":"(0,1) exclusive (handler-enforced; validator subset refuses exclusiveMinimum)"},"fields":{"type":"array","minItems":1,"maxItems":1024,"description":"field names unique (handler-enforced; validator subset refuses uniqueItems)","items":{"type":"object","additionalProperties":false,"required":["name","m","u","agree"],"properties":{"name":{"type":"string","minLength":1,"maxLength":256},"m":{"type":"number","minimum":0,"maximum":1,"description":"(0,1) exclusive (handler-enforced)"},"u":{"type":"number","minimum":0,"maximum":1,"description":"(0,1) exclusive (handler-enforced)"},"agree":{"type":"boolean"}}}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -212,8 +278,8 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "Match/possible/non-match classification of pairs by weight thresholds"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["upper","lower","pairs"],"properties":{"upper":{"type":"number"},"lower":{"type":"number"},"pairs":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"object","additionalProperties":false,"required":["id","fields"],"properties":{"id":{"type":"string","minLength":1,"maxLength":256},"fields":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"object","additionalProperties":false,"required":["name","m","u","agree"],"properties":{"name":{"type":"string","minLength":1,"maxLength":256},"m":{"type":"number","minimum":0,"maximum":1},"u":{"type":"number","minimum":0,"maximum":1},"agree":{"type":"boolean"}}}}}}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["upper","lower","pairs"],"properties":{"upper":{"type":"number"},"lower":{"type":"number"},"pairs":{"type":"array","minItems":1,"maxItems":10000,"description":"pair ids unique (handler-enforced)","items":{"type":"object","additionalProperties":false,"required":["id","fields"],"properties":{"id":{"type":"string","minLength":1,"maxLength":256},"fields":{"type":"array","minItems":1,"maxItems":1024,"description":"field names unique (handler-enforced; validator subset refuses uniqueItems)","items":{"type":"object","additionalProperties":false,"required":["name","m","u","agree"],"properties":{"name":{"type":"string","minLength":1,"maxLength":256},"m":{"type":"number","minimum":0,"maximum":1,"description":"(0,1) exclusive (handler-enforced)"},"u":{"type":"number","minimum":0,"maximum":1,"description":"(0,1) exclusive (handler-enforced)"},"agree":{"type":"boolean"}}}}}}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

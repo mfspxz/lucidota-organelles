@@ -28,23 +28,56 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave95: error echoes were unbounded and carried control/bidi/format
-/// characters verbatim (log/terminal spoofing, megabyte error strings).
+/// Wave130: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave94/95 set let these mint lookalike
+/// identities and leak through error echoes.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
 }
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave130: missing vs null vs mistyped were conflated into one
+/// message; distinguish them (schema `required` is not `null`).
+fn field<'a>(input: &'a Value, key: &str, path: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(key) {
+        None => Err(err(format!("{path}: missing (required)"))),
+        Some(Value::Null) => Err(err(format!("{path}: null not allowed"))),
+        Some(v) => Ok(v),
+    }
+}
+
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
@@ -59,8 +92,9 @@ fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), Organ
 pub fn normalize_id(raw: &str) -> Result<String, OrganelleError> {
     // Wave62: raw length was unbounded (megabytes of separators scanned
     // for a short id); 4096 chars is generous over the 256-char output cap.
-    if raw.len() > 16_384 {
-        return Err(err("capability id: raw length at most 16384 bytes"));
+    // Wave130: cap counted bytes while schema maxLength counts chars.
+    if raw.chars().count() > 16_384 {
+        return Err(err("capability id: raw length at most 16384 chars"));
     }
     let mut out = String::with_capacity(raw.len());
     let mut last_dash = true; // suppress leading separator run
@@ -70,18 +104,19 @@ pub fn normalize_id(raw: &str) -> Result<String, OrganelleError> {
             // set hash ambiguous: {"a\nb"} vs {"a", "b"}.
             return Err(err("capability id: control characters rejected"));
         }
-        if matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2800}'
-            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{e0100}'..='\u{e01ef}' | '\u{e0020}'..='\u{e007f}')
-        {
+        if is_invisible(c) {
             // Wave62: invisible format chars made ids invisibly distinct.
             return Err(err("capability id: invisible format characters rejected"));
         }
         // Wave62: unicode whitespace (NBSP, em-space) is a separator too;
         // trim() already treated it as whitespace at the edges.
-        if matches!(c, '-' | '_' | ' ' | '\t') || c.is_whitespace() {
+        // Wave130: dash lookalikes (U+2010/U+2011/U+2212/U+FF0D) were
+        // distinct id characters, not separators.
+        if matches!(
+            c,
+            '-' | '_' | ' ' | '\t' | '\u{2010}' | '\u{2011}' | '\u{2212}' | '\u{ff0d}'
+        ) || c.is_whitespace()
+        {
             if !last_dash {
                 out.push('-');
                 last_dash = true;
@@ -113,9 +148,12 @@ pub fn normalize_id(raw: &str) -> Result<String, OrganelleError> {
 }
 
 fn id_list(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
-    let arr = v
-        .as_array()
-        .ok_or_else(|| err(format!("{key}: array of id strings required")))?;
+    let arr = v.as_array().ok_or_else(|| {
+        err(format!(
+            "{key}: array of id strings required, got {}",
+            type_name(v)
+        ))
+    })?;
     if arr.len() > MAX_IDS {
         return Err(err(format!("{key}: at most {MAX_IDS} ids")));
     }
@@ -126,9 +164,15 @@ fn id_list(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
         return Err(err(format!("{key}: total id text at most 4MiB")));
     }
     arr.iter()
-        .map(|x| {
+        .enumerate()
+        .map(|(i, x)| {
             x.as_str()
-                .ok_or_else(|| err(format!("{key}: every id must be a string")))
+                .ok_or_else(|| {
+                    err(format!(
+                        "{key}[{i}]: id string required, got {}",
+                        type_name(x)
+                    ))
+                })
                 .and_then(normalize_id)
         })
         .collect()
@@ -203,13 +247,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "gap" => {
             check_fields(input, &["required", "available"], "input")?;
-            let required = id_list(&input["required"], "required")?;
-            let available = id_list(&input["available"], "available")?;
+            let required = id_list(field(input, "required", "required")?, "required")?;
+            let available = id_list(field(input, "available", "available")?, "available")?;
             Ok(gap_json(&gap(&required, &available)))
         }
         "frequency" => {
             check_fields(input, &["items"], "input")?;
-            let items = id_list(&input["items"], "items")?;
+            let items = id_list(field(input, "items", "items")?, "items")?;
             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
             for it in &items {
                 *counts.entry(it.clone()).or_insert(0) += 1;
@@ -240,8 +284,8 @@ pub fn manifest() -> OrganelleManifest {
         version: "1.0.0".to_string(),
         description: "Capability-gap detection: normalized missing-set calculation + frequency counting (open-sable.capability-gap-detection)".to_string(),
         contracts: vec![
-            Contract { op: "gap".to_string(), description: "missing = required - available over normalized ids, with coverage and set hashes".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["required","available"],"properties":{"required":{"type":"array","maxItems":10000,"items":{"type":"string","maxLength":16384}},"available":{"type":"array","maxItems":10000,"items":{"type":"string","maxLength":16384}}}}), mutation_class: None, required_capability: None },
-            Contract { op: "frequency".to_string(), description: "frequency counting over normalized ids, count-desc/id-asc deterministic ranking".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","maxItems":10000,"items":{"type":"string","maxLength":16384}}}}), mutation_class: None, required_capability: None },
+            Contract { op: "gap".to_string(), description: "missing = required - available over normalized ids, with coverage and set hashes".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["required","available"],"properties":{"required":{"type":"array","maxItems":10000,"items":{"type":"string","maxLength":16384,"description":"raw id; normalized form at most 256 chars; total id text per list at most 4MiB (handler-enforced)"}},"available":{"type":"array","maxItems":10000,"items":{"type":"string","maxLength":16384,"description":"raw id; normalized form at most 256 chars; total id text per list at most 4MiB (handler-enforced)"}}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+            Contract { op: "frequency".to_string(), description: "frequency counting over normalized ids, count-desc/id-asc deterministic ranking".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","maxItems":10000,"items":{"type":"string","maxLength":16384,"description":"raw id; normalized form at most 256 chars; total id text per list at most 4MiB (handler-enforced)"}}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
         ],
         authority: Authority {
             mutation_class: MutationClass::ReadOnly,

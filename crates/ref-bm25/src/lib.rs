@@ -24,27 +24,56 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
-/// Wave95: error echoes were unbounded and carried control/bidi/format
-/// characters verbatim (log/terminal spoofing, megabyte error strings).
+/// Wave130: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave94/95 set let these mint lookalike
+/// identities and leak through error echoes.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
 }
-fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
+/// Wave130: missing vs null vs mistyped were conflated into one
+/// message; distinguish them (schema `required` is not `null`).
+fn field<'a>(input: &'a Value, key: &str, path: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(key) {
+        None => Err(err(format!("{path}: missing (required)"))),
+        Some(Value::Null) => Err(err(format!("{path}: null not allowed"))),
+        Some(v) => Ok(v),
+    }
+}
+
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
@@ -62,12 +91,24 @@ fn integral_u64(v: &Value, what: &str) -> Result<u64, OrganelleError> {
     }
     match v.as_f64() {
         Some(x) if x >= 0.0 && x.fract() == 0.0 && x <= 9_007_199_254_740_992.0 => Ok(x as u64),
-        _ => Err(err(format!("{what}: integer required"))),
+        _ => Err(err(format!(
+            "{what}: integer required, got {}",
+            type_name(v)
+        ))),
     }
 }
 
 pub fn tokenize(text: &str) -> Vec<String> {
-    text.to_lowercase()
+    // Wave130: invisible/format chars split one word into two
+    // tokens ("hel<ZWSP>lo" never matched "hello"); strip them.
+    // Final sigma folds to sigma so case variants coincide.
+    let cleaned: String = text
+        .to_lowercase()
+        .chars()
+        .filter(|c| !is_invisible(*c))
+        .map(|c| if c == '\u{03c2}' { '\u{03c3}' } else { c })
+        .collect();
+    cleaned
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
@@ -139,7 +180,9 @@ pub fn rank(
         // bypassing the duplicate-id guard.
         if id.trim() != id.as_str()
             || id.is_empty()
-            || id.chars().any(|c| c.is_control() || is_invisible(c))
+            || id
+                .chars()
+                .any(|c| c.is_control() || is_invisible(c) || (c.is_whitespace() && c != ' '))
             || !ids.insert(id.clone())
         {
             return Err(err(format!(
@@ -219,43 +262,64 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "rank" => {
             check_fields(input, &["documents", "query", "k1", "b", "top_k"], "input")?;
-            let arr = input["documents"]
-                .as_array()
-                .ok_or_else(|| err("documents: array required"))?;
+            let docs_v = field(input, "documents", "documents")?;
+            let arr = docs_v.as_array().ok_or_else(|| {
+                err(format!(
+                    "documents: array required, got {}",
+                    type_name(docs_v)
+                ))
+            })?;
             if arr.len() > MAX_DOCS {
                 return Err(err("documents: at most 5000 documents"));
             }
             let mut docs = Vec::new();
-            for d in arr {
+            for (i, d) in arr.iter().enumerate() {
                 check_fields(d, &["id", "text"], "documents[]")?;
+                let id_v = field(d, "id", &format!("documents[{i}].id"))?;
+                let text_v = field(d, "text", &format!("documents[{i}].text"))?;
                 docs.push((
-                    d["id"]
-                        .as_str()
-                        .ok_or_else(|| err("documents[].id required"))?
+                    id_v.as_str()
+                        .ok_or_else(|| {
+                            err(format!(
+                                "documents[{i}].id: string required, got {}",
+                                type_name(id_v)
+                            ))
+                        })?
                         .to_string(),
-                    d["text"]
+                    text_v
                         .as_str()
-                        .ok_or_else(|| err("documents[].text required"))?
+                        .ok_or_else(|| {
+                            err(format!(
+                                "documents[{i}].text: string required, got {}",
+                                type_name(text_v)
+                            ))
+                        })?
                         .to_string(),
                 ));
             }
             let opt_f64 = |key: &str, default: f64| -> Result<f64, OrganelleError> {
                 match input.get(key) {
                     None => Ok(default),
-                    Some(v) => v
-                        .as_f64()
-                        .ok_or_else(|| err(format!("{key}: numeric required"))),
+                    Some(Value::Null) => Err(err(format!("{key}: null not allowed"))),
+                    Some(v) => v.as_f64().ok_or_else(|| {
+                        err(format!("{key}: numeric required, got {}", type_name(v)))
+                    }),
                 }
             };
             let top_k = match input.get("top_k") {
                 None => 10usize,
+                Some(Value::Null) => return Err(err("top_k: null not allowed")),
                 Some(v) => integral_u64(v, "top_k")? as usize,
             };
+            let query_v = field(input, "query", "query")?;
             rank(
                 &docs,
-                input["query"]
-                    .as_str()
-                    .ok_or_else(|| err("query required"))?,
+                query_v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "query: string required, got {}",
+                        type_name(query_v)
+                    ))
+                })?,
                 opt_f64("k1", 1.2)?,
                 opt_f64("b", 0.75)?,
                 top_k,
@@ -263,8 +327,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "idf" => {
             check_fields(input, &["doc_count", "doc_freq"], "input")?;
-            let n = integral_u64(&input["doc_count"], "doc_count")? as usize;
-            let d = integral_u64(&input["doc_freq"], "doc_freq")? as usize;
+            let n = integral_u64(field(input, "doc_count", "doc_count")?, "doc_count")? as usize;
+            let d = integral_u64(field(input, "doc_freq", "doc_freq")?, "doc_freq")? as usize;
             Ok(serde_json::json!({"doc_count":n,"doc_freq":d,"idf":idf(n,d)?}))
         }
         _ => Err(OrganelleError::not_found(format!(
@@ -284,15 +348,15 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "rank".to_string(),
                 description: "Rank documents against a query by exact BM25".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["documents","query"],"properties":{"documents":{"type":"array","minItems":1,"maxItems":5000,"items":{"type":"object","additionalProperties":false,"required":["id","text"],"properties":{"id":{"type":"string","minLength":1,"maxLength":256},"text":{"type":"string","maxLength":100000}}}},"query":{"type":"string","maxLength":100000},"k1":{"type":"number","minimum":0,"maximum":1000},"b":{"type":"number","minimum":0,"maximum":1},"top_k":{"type":"integer","minimum":1,"maximum":10000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["documents","query"],"properties":{"documents":{"type":"array","minItems":1,"maxItems":5000,"items":{"type":"object","additionalProperties":false,"required":["id","text"],"properties":{"id":{"type":"string","minLength":1,"maxLength":256},"text":{"type":"string","maxLength":100000,"description":"at most 100000 bytes (handler-enforced; maxLength counts chars)"}}}},"query":{"type":"string","maxLength":100000,"description":"at most 100000 bytes (handler-enforced; maxLength counts chars)"},"k1":{"type":"number","minimum":0,"maximum":1000,"description":"(0,1000] (handler-enforced; validator subset refuses exclusiveMinimum)"},"b":{"type":"number","minimum":0,"maximum":1},"top_k":{"type":"integer","minimum":1,"maximum":10000}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "idf".to_string(),
                 description: "Non-negative Robertson IDF for doc_count/doc_freq".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["doc_count","doc_freq"],"properties":{"doc_count":{"type":"integer","minimum":1},"doc_freq":{"type":"integer","minimum":0}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
