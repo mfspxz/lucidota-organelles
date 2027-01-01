@@ -202,6 +202,23 @@ impl Drop for Mem0ApiKey {
     }
 }
 
+/// Wave131: extended invisible set for identity validation.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn canonical_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.trim() == s
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
+}
+
 // ---------------------------------------------------------------------
 // Scope — the entity IDs every call is scoped to.  Caller data on
 // every call; Mem0 requires at least one on add/search/list, and
@@ -255,6 +272,21 @@ impl Scope {
             return Err(Mem0Error::InvalidRequest(format!(
                 "{op} requires at least one of user_id / agent_id / run_id"
             )));
+        }
+        // Wave131: a stated-but-empty/padded/invisible id passed the
+        // presence check and was sent as a distinct scope identity.
+        for (name, id) in [
+            ("user_id", &self.user_id),
+            ("agent_id", &self.agent_id),
+            ("run_id", &self.run_id),
+        ] {
+            if let Some(id) = id {
+                if !canonical_id(id) {
+                    return Err(Mem0Error::InvalidRequest(format!(
+                        "{op} {name} must be a canonical id <=256 bytes"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -642,7 +674,18 @@ fn messages_json(messages: &[Message]) -> Value {
 /// debug with, never a full page of HTML.
 fn body_excerpt(body: &[u8]) -> String {
     let text = String::from_utf8_lossy(body);
-    let mut out: String = text.chars().take(512).collect();
+    // Wave131: mask control/invisible/format chars in server text.
+    let mut out: String = text
+        .chars()
+        .take(512)
+        .map(|c| {
+            if (c.is_control() && c != '\n' && c != '\t') || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
     if text.chars().count() > 512 {
         out.push('…');
     }
@@ -835,10 +878,24 @@ impl<T, S: ReceiptSink<Mem0Receipt>> Mem0Client<T, S> {
     }
 
     fn build_add(&self, req: &AddRequest) -> Result<(HttpsRequest, CallMeta), Mem0Error> {
-        if req.messages.is_empty() {
+        if req.messages.is_empty() || req.messages.len() > 1000 {
             return Err(Mem0Error::InvalidRequest(
-                "add requires at least one message".to_string(),
+                "add requires 1..=1000 messages".to_string(),
             ));
+        }
+        // Wave131: empty/padded/invisible roles and unbounded content
+        // were sent raw.
+        for (i, m) in req.messages.iter().enumerate() {
+            if m.role.is_empty()
+                || m.role.len() > 64
+                || m.role.trim() != m.role
+                || m.role.chars().any(|c| c.is_control() || is_invisible(c))
+                || m.content.len() > 1_000_000
+            {
+                return Err(Mem0Error::InvalidRequest(format!(
+                    "add messages[{i}] role must be canonical <=64 bytes, content <=1000000 bytes"
+                )));
+            }
         }
         req.scope.require_non_empty("add")?;
         let mut body = Map::new();
@@ -868,10 +925,25 @@ impl<T, S: ReceiptSink<Mem0Receipt>> Mem0Client<T, S> {
     }
 
     fn build_search(&self, req: &SearchRequest) -> Result<(HttpsRequest, CallMeta), Mem0Error> {
-        if req.query.trim().is_empty() {
+        if req.query.trim().is_empty()
+            || req
+                .query
+                .chars()
+                .all(|c| c.is_whitespace() || is_invisible(c))
+            || req.query.len() > 10_000
+        {
             return Err(Mem0Error::InvalidRequest(
-                "search requires a non-empty query".to_string(),
+                "search requires a non-empty query <=10000 bytes".to_string(),
             ));
+        }
+        // Wave131: non-finite threshold serialized as JSON null;
+        // out-of-range values were sent raw.
+        if let Some(threshold) = req.threshold {
+            if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+                return Err(Mem0Error::InvalidRequest(
+                    "search threshold must be finite in [0,1]".to_string(),
+                ));
+            }
         }
         req.scope.require_non_empty("search")?;
         let mut body = Map::new();
@@ -906,6 +978,12 @@ impl<T, S: ReceiptSink<Mem0Receipt>> Mem0Client<T, S> {
     }
 
     fn build_list(&self, req: &ListRequest) -> Result<(HttpsRequest, CallMeta), Mem0Error> {
+        // Wave131: page/page_size 0 were sent raw.
+        if req.page == Some(0) || req.page_size == Some(0) {
+            return Err(Mem0Error::InvalidRequest(
+                "list page/page_size must be >= 1 when stated".to_string(),
+            ));
+        }
         req.scope.require_non_empty("list")?;
         let (http_req, meta) = match self.config.version {
             ApiVersion::V1 => {
@@ -966,9 +1044,9 @@ impl<T, S: ReceiptSink<Mem0Receipt>> Mem0Client<T, S> {
     }
 
     fn build_get(&self, memory_id: &str) -> Result<(HttpsRequest, CallMeta), Mem0Error> {
-        if memory_id.trim().is_empty() {
+        if !canonical_id(memory_id) {
             return Err(Mem0Error::InvalidRequest(
-                "get requires a memory id".to_string(),
+                "get requires a canonical memory id <=256 bytes".to_string(),
             ));
         }
         // Get is a v1 management path under both versions
@@ -989,9 +1067,9 @@ impl<T, S: ReceiptSink<Mem0Receipt>> Mem0Client<T, S> {
     }
 
     fn build_delete(&self, memory_id: &str) -> Result<(HttpsRequest, CallMeta), Mem0Error> {
-        if memory_id.trim().is_empty() {
+        if !canonical_id(memory_id) {
             return Err(Mem0Error::InvalidRequest(
-                "delete requires a memory id".to_string(),
+                "delete requires a canonical memory id <=256 bytes".to_string(),
             ));
         }
         // Delete is a v1 management path under both versions
@@ -1059,9 +1137,17 @@ impl<T, S: ReceiptSink<Mem0Receipt>> Mem0Client<T, S> {
                 });
             }
             if !(200..300).contains(&resp.status) {
+                // Wave131: a server echoing the Authorization key in
+                // its error body leaked it into the error and the
+                // receipt derived from it; redact before either.
+                let key = self.key.expose();
+                let mut excerpt = body_excerpt(&resp.body);
+                if !key.is_empty() {
+                    excerpt = excerpt.replace(key, "<redacted>");
+                }
                 return Err(Mem0Error::Http {
                     status: resp.status,
-                    body: body_excerpt(&resp.body),
+                    body: excerpt,
                 });
             }
             let (out, facts) = parse(&resp)?;
@@ -1265,10 +1351,16 @@ impl<S: ReceiptSink<Mem0Receipt>> Mem0Client<ref_https_transport::HostTransport,
 
 #[cfg(feature = "organelle")]
 fn manifest() -> OrganelleManifest {
+    // Wave131: schemas were open objects with unbounded strings;
+    // handler-enforced constraints declared as descriptions where
+    // the validator subset cannot express them.
     let scope_props = json!({
-        "user_id": {"type": "string", "minLength": 1},
-        "agent_id": {"type": "string", "minLength": 1},
-        "run_id": {"type": "string", "minLength": 1}
+        "user_id": {"type": "string", "minLength": 1, "maxLength": 256,
+                    "description": "canonical id; at least one scope id required (handler-enforced)"},
+        "agent_id": {"type": "string", "minLength": 1, "maxLength": 256,
+                     "description": "canonical id; at least one scope id required (handler-enforced)"},
+        "run_id": {"type": "string", "minLength": 1, "maxLength": 256,
+                   "description": "canonical id; at least one scope id required (handler-enforced)"}
     });
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
@@ -1282,15 +1374,17 @@ fn manifest() -> OrganelleManifest {
                 description: "submit messages for server-side extraction; returns event receipts (PENDING + event_id), NOT stored memories — extraction is asynchronous".to_string(),
                 input_schema: json!({
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["messages"],
                     "properties": {
                         "messages": {
-                            "type": "array", "minItems": 1,
+                            "type": "array", "minItems": 1, "maxItems": 1000,
                             "items": {
-                                "type": "object", "required": ["role", "content"],
+                                "type": "object", "additionalProperties": false,
+                                "required": ["role", "content"],
                                 "properties": {
-                                    "role": {"type": "string", "minLength": 1},
-                                    "content": {"type": "string"}
+                                    "role": {"type": "string", "minLength": 1, "maxLength": 64},
+                                    "content": {"type": "string", "maxLength": 1000000}
                                 }
                             }
                         },
@@ -1308,13 +1402,14 @@ fn manifest() -> OrganelleManifest {
                 description: "search memories in a scope; returns records (id, memory, score, metadata) — a transport failure is an error, never an empty list".to_string(),
                 input_schema: json!({
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["query"],
                     "properties": {
-                        "query": {"type": "string", "minLength": 1},
+                        "query": {"type": "string", "minLength": 1, "maxLength": 10000},
                         "user_id": scope_props["user_id"],
                         "agent_id": scope_props["agent_id"],
                         "run_id": scope_props["run_id"],
-                        "threshold": {"type": "number"}
+                        "threshold": {"type": "number", "minimum": 0, "maximum": 1, "description": "handler-enforced: finite in [0,1]"}
                     }
                 }),
                 mutation_class: Some(MutationClass::ReadOnly),
@@ -1325,12 +1420,13 @@ fn manifest() -> OrganelleManifest {
                 description: "list memories in a scope; returns records plus envelope count/cursors when the server sends them".to_string(),
                 input_schema: json!({
                     "type": "object",
+                    "additionalProperties": false,
                     "properties": {
                         "user_id": scope_props["user_id"],
                         "agent_id": scope_props["agent_id"],
                         "run_id": scope_props["run_id"],
-                        "page": {"type": "integer", "minimum": 1},
-                        "page_size": {"type": "integer", "minimum": 1}
+                        "page": {"type": "integer", "minimum": 1, "maximum": 4294967295u64},
+                        "page_size": {"type": "integer", "minimum": 1, "maximum": 4294967295u64}
                     }
                 }),
                 mutation_class: Some(MutationClass::ReadOnly),
@@ -1341,8 +1437,9 @@ fn manifest() -> OrganelleManifest {
                 description: "fetch one memory by id (v1 management path under both API versions)".to_string(),
                 input_schema: json!({
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["memory_id"],
-                    "properties": {"memory_id": {"type": "string", "minLength": 1}}
+                    "properties": {"memory_id": {"type": "string", "minLength": 1, "maxLength": 256}}
                 }),
                 mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
@@ -1352,8 +1449,9 @@ fn manifest() -> OrganelleManifest {
                 description: "delete one memory by id (v1 management path under both API versions)".to_string(),
                 input_schema: json!({
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["memory_id"],
-                    "properties": {"memory_id": {"type": "string", "minLength": 1}}
+                    "properties": {"memory_id": {"type": "string", "minLength": 1, "maxLength": 256}}
                 }),
                 mutation_class: Some(MutationClass::ExternalEffect),
                 required_capability: Some("mem0.write".to_string()),
@@ -1430,24 +1528,104 @@ impl Organelle for UnconfiguredMem0 {
                 "ref-mem0-client: not configured — construct with organelle_with_client \
                  (config + key are caller-supplied; none are defaulted)",
             )),
-            other => Err(OrganelleError::not_found(format!("unknown op {other}"))),
+            other => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(other)
+            ))),
         }
     }
 }
 
 #[cfg(feature = "organelle")]
-fn scope_from(input: &Value) -> Scope {
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+#[cfg(feature = "organelle")]
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+#[cfg(feature = "organelle")]
+fn rejected(msg: String) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+/// Wave131: unknown/cross-op fields were ignored and mistyped scope
+/// ids silently dropped; missing vs null vs mistyped conflated.
+#[cfg(feature = "organelle")]
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| rejected(format!("{what}: object required, got {}", type_name(input))))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(rejected(format!("unknown field {}", echo(k))));
+    }
+    Ok(())
+}
+#[cfg(feature = "organelle")]
+fn req_str(input: &Value, field: &str) -> Result<String, OrganelleError> {
+    match input.get(field) {
+        None => Err(rejected(format!("{field}: missing required field"))),
+        Some(v) if v.is_null() => Err(rejected(format!("{field}: null not allowed"))),
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .ok_or_else(|| {
+                rejected(format!(
+                    "{field}: non-empty string required, got {}",
+                    type_name(v)
+                ))
+            }),
+    }
+}
+#[cfg(feature = "organelle")]
+fn scope_from(input: &Value) -> Result<Scope, OrganelleError> {
     let mut scope = Scope::new();
-    if let Some(u) = input["user_id"].as_str() {
-        scope.user_id = Some(u.to_string());
+    for (field, slot) in [
+        ("user_id", &mut scope.user_id),
+        ("agent_id", &mut scope.agent_id),
+        ("run_id", &mut scope.run_id),
+    ] {
+        if input.get(field).is_some() {
+            *slot = Some(req_str(input, field)?);
+        }
     }
-    if let Some(a) = input["agent_id"].as_str() {
-        scope.agent_id = Some(a.to_string());
+    Ok(scope)
+}
+#[cfg(feature = "organelle")]
+fn opt_page(input: &Value, field: &str) -> Result<Option<u32>, OrganelleError> {
+    match input.get(field) {
+        None => Ok(None),
+        Some(v) if v.is_null() => Err(rejected(format!("{field}: null not allowed"))),
+        // Wave131: u64->u32 cast silently truncated huge pages.
+        Some(v) => match v.as_u64() {
+            Some(n) if (1..=u32::MAX as u64).contains(&n) => Ok(Some(n as u32)),
+            _ => Err(rejected(format!(
+                "{field}: integer 1..=4294967295 required, got {}",
+                type_name(v)
+            ))),
+        },
     }
-    if let Some(r) = input["run_id"].as_str() {
-        scope.run_id = Some(r.to_string());
-    }
-    scope
 }
 
 #[cfg(feature = "organelle")]
@@ -1472,26 +1650,99 @@ where
         op: &str,
         input: Value,
     ) -> Result<Value, OrganelleError> {
+        // Wave131: unknown op answers before egress approval or
+        // payload parsing; per-op allowlists reject unknown/cross-op
+        // fields instead of silently dropping them.
+        let allowed: &[&str] = match op {
+            "add" => &["messages", "user_id", "agent_id", "run_id", "metadata"],
+            "search" => &["query", "user_id", "agent_id", "run_id", "threshold"],
+            "list" => &["user_id", "agent_id", "run_id", "page", "page_size"],
+            "get" | "delete" => &["memory_id"],
+            other => {
+                return Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    echo(other)
+                )))
+            }
+        };
+        check_fields(&input, allowed, op)?;
         // Egress: the configured endpoint must pass the host's
         // allowlist before any send (the org-023 / org-026
         // policy seam).
         host.approve_egress(&self.client.config().base_url)?;
         match op {
             "add" => {
-                let messages: Vec<Message> = input["messages"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|m| Message {
-                                role: m["role"].as_str().unwrap_or("").to_string(),
-                                content: m["content"].as_str().unwrap_or("").to_string(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut req = AddRequest::new(messages, scope_from(&input));
-                if !input["metadata"].is_null() {
-                    req = req.metadata(input["metadata"].clone());
+                let messages_v = match input.get("messages") {
+                    None => return Err(rejected("messages: missing required field".into())),
+                    Some(v) if v.is_null() => {
+                        return Err(rejected("messages: null not allowed".into()))
+                    }
+                    Some(v) => v,
+                };
+                let arr = messages_v.as_array().ok_or_else(|| {
+                    rejected(format!(
+                        "messages: array required, got {}",
+                        type_name(messages_v)
+                    ))
+                })?;
+                if arr.is_empty() || arr.len() > 1000 {
+                    return Err(rejected("messages: 1..=1000 required".into()));
+                }
+                let mut messages = Vec::with_capacity(arr.len());
+                for (i, m) in arr.iter().enumerate() {
+                    check_fields(m, &["role", "content"], &format!("messages[{i}]"))?;
+                    let role = match m.get("role") {
+                        None => {
+                            return Err(rejected(format!(
+                                "messages[{i}].role: missing required field"
+                            )))
+                        }
+                        Some(v) if v.is_null() => {
+                            return Err(rejected(format!("messages[{i}]: role null not allowed")))
+                        }
+                        Some(v) => v
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .ok_or_else(|| {
+                                rejected(format!(
+                                    "messages[{i}].role: non-empty string required, got {}",
+                                    type_name(v)
+                                ))
+                            })?,
+                    };
+                    let content = match m.get("content") {
+                        None => {
+                            return Err(rejected(format!(
+                                "messages[{i}].content: missing required field"
+                            )))
+                        }
+                        Some(v) if v.is_null() => {
+                            return Err(rejected(format!(
+                                "messages[{i}]: content null not allowed"
+                            )))
+                        }
+                        Some(v) => v.as_str().map(|s| s.to_string()).ok_or_else(|| {
+                            rejected(format!(
+                                "messages[{i}].content: string required, got {}",
+                                type_name(v)
+                            ))
+                        })?,
+                    };
+                    messages.push(Message { role, content });
+                }
+                let mut req = AddRequest::new(messages, scope_from(&input)?);
+                if let Some(metadata) = input.get("metadata") {
+                    if metadata.is_null() {
+                        return Err(rejected("metadata: null not allowed".into()));
+                    }
+                    if !metadata.is_object() {
+                        return Err(rejected(format!(
+                            "metadata: object required, got {}",
+                            type_name(metadata)
+                        )));
+                    }
+                    req = req.metadata(metadata.clone());
                 }
                 let out = self.client.add(&req).map_err(failed)?;
                 Ok(json!({
@@ -1501,10 +1752,16 @@ where
                 }))
             }
             "search" => {
-                let query = input["query"].as_str().unwrap_or("");
-                let mut req = SearchRequest::new(query, scope_from(&input));
-                if let Some(t) = input["threshold"].as_f64() {
-                    req = req.threshold(t);
+                let query = req_str(&input, "query")?;
+                let mut req = SearchRequest::new(query, scope_from(&input)?);
+                if let Some(v) = input.get("threshold") {
+                    if v.is_null() {
+                        return Err(rejected("threshold: null not allowed".into()));
+                    }
+                    let threshold = v.as_f64().ok_or_else(|| {
+                        rejected(format!("threshold: number required, got {}", type_name(v)))
+                    })?;
+                    req = req.threshold(threshold);
                 }
                 let records = self.client.search(&req).map_err(failed)?;
                 Ok(json!({
@@ -1514,12 +1771,12 @@ where
                 }))
             }
             "list" => {
-                let mut req = ListRequest::new(scope_from(&input));
-                if let Some(p) = input["page"].as_u64() {
-                    req = req.page(p as u32);
+                let mut req = ListRequest::new(scope_from(&input)?);
+                if let Some(p) = opt_page(&input, "page")? {
+                    req = req.page(p);
                 }
-                if let Some(ps) = input["page_size"].as_u64() {
-                    req = req.page_size(ps as u32);
+                if let Some(ps) = opt_page(&input, "page_size")? {
+                    req = req.page_size(ps);
                 }
                 let out = self.client.list(&req).map_err(failed)?;
                 Ok(json!({
@@ -1531,16 +1788,16 @@ where
                 }))
             }
             "get" => {
-                let id = input["memory_id"].as_str().unwrap_or("");
-                let record = self.client.get(id).map_err(failed)?;
+                let id = req_str(&input, "memory_id")?;
+                let record = self.client.get(&id).map_err(failed)?;
                 Ok(serde_json::to_value(&record).unwrap_or(Value::Null))
             }
             "delete" => {
-                let id = input["memory_id"].as_str().unwrap_or("");
-                let out = self.client.delete(id).map_err(failed)?;
+                let id = req_str(&input, "memory_id")?;
+                let out = self.client.delete(&id).map_err(failed)?;
                 Ok(json!({"deleted": true, "message": out.message, "stub": false}))
             }
-            other => Err(OrganelleError::not_found(format!("unknown op {other}"))),
+            _ => unreachable!("op validated above"),
         }
     }
 }

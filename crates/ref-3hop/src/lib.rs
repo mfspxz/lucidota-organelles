@@ -12,7 +12,8 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 }
 /// Wave96: bounded/masked error echo; invisible/format identity check.
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
             if c.is_control() || is_invisible(c) {
@@ -21,11 +22,42 @@ fn echo(s: &str) -> String {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
 }
+/// Wave131: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave96 set let these mint distinct identities
+/// and leak through error echoes.
 fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+/// Wave131: missing vs null vs mistyped are distinct error classes.
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn req_field<'a>(input: &'a Value, field: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(field) {
+        None => Err(err(format!("{field}: missing required field"))),
+        Some(v) if v.is_null() => Err(err(format!("{field}: null not allowed"))),
+        Some(v) => Ok(v),
+    }
 }
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
@@ -48,14 +80,18 @@ fn integral_u64(v: &Value) -> Option<u64> {
     }
 }
 
-fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+fn str_list(v: &Value, field: &str) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
-        .ok_or_else(|| err("string array required"))?
+        .ok_or_else(|| err(format!("{field}: array required, got {}", type_name(v))))?
         .iter()
-        .map(|x| {
-            x.as_str()
-                .map(|s| s.to_string())
-                .ok_or_else(|| err("string array required"))
+        .enumerate()
+        .map(|(i, x)| {
+            x.as_str().map(|s| s.to_string()).ok_or_else(|| {
+                err(format!(
+                    "{field}[{i}]: string required, got {}",
+                    type_name(x)
+                ))
+            })
         })
         .collect()
 }
@@ -229,13 +265,32 @@ fn generate_candidates_budgeted(
 ) -> Result<Vec<ScoredCandidate>, OrganelleError> {
     let mut work: u64 = 0;
     let mut acc: HashMap<(u32, u32), (u32, f64, f64)> = HashMap::new();
+    // Wave131: hand-built adjacency may be unsorted or carry duplicate
+    // neighbours/files; the binary_search exclusion and raw path
+    // counts assumed the sorted deduped shape build_adj produces.
+    // Fast path: build_adj output is sorted/deduped; only hand-built
+    // messy adjacency pays for seen-set dedup.
+    let canonical = imp_adj.iter().all(|l| l.windows(2).all(|w| w[0] < w[1]));
+    let mut seen_files: HashSet<u32> = HashSet::new();
     for &f in files {
+        if !seen_files.insert(f) {
+            continue;
+        }
         let fi = f as usize;
         if fi >= imp_adj.len() {
             continue;
         }
         let nf = &imp_adj[fi];
+        let nf_set: HashSet<u32> = if canonical {
+            HashSet::new()
+        } else {
+            nf.iter().copied().collect()
+        };
+        let mut seen_a: HashSet<u32> = HashSet::new();
         for &a in nf {
+            if !canonical && !seen_a.insert(a) {
+                continue;
+            }
             // Wave96: the a/b loops were uncounted — only the
             // innermost nb.len() charged the budget, so a hub
             // dependency's neighbour list was scanned per file for
@@ -251,7 +306,17 @@ fn generate_candidates_budgeted(
                 continue;
             }
             let na = &imp_adj[ai];
+            // Deduped degree once per visit, not per candidate.
+            let deg_a = if canonical {
+                na.len()
+            } else {
+                na.iter().collect::<HashSet<_>>().len()
+            };
+            let mut seen_b: HashSet<u32> = HashSet::new();
             for &b in na {
+                if !canonical && !seen_b.insert(b) {
+                    continue;
+                }
                 work += 1;
                 if work > budget {
                     return Err(err(format!(
@@ -272,16 +337,27 @@ fn generate_candidates_budgeted(
                         "candidates: work budget exceeded ({budget} path iterations)"
                     )));
                 }
+                let deg_b = if canonical {
+                    nb.len()
+                } else {
+                    nb.iter().collect::<HashSet<_>>().len()
+                };
+                let mut seen_d: HashSet<u32> = HashSet::new();
                 for &d in nb {
+                    if !canonical && !seen_d.insert(d) {
+                        continue;
+                    }
                     let di = d as usize;
                     if di >= node_types.len() || node_types[di] != "dependency" {
                         continue;
                     }
-                    if nf.binary_search(&d).is_ok() {
+                    if if canonical {
+                        nf.binary_search(&d).is_ok()
+                    } else {
+                        nf_set.contains(&d)
+                    } {
                         continue;
                     }
-                    let deg_a = na.len();
-                    let deg_b = nb.len();
                     let entry = acc.entry((f, d)).or_insert((0u32, 0.0, 0.0));
                     entry.0 += 1;
                     entry.1 += path_weight_l3_norm(deg_a, deg_b);
@@ -355,21 +431,28 @@ fn score_raw_l3(c: &ScoredCandidate) -> f64 {
 fn three_hop_input(
     input: &Value,
 ) -> Result<(usize, Vec<(u32, u32, u8)>, Vec<String>, Vec<u32>), OrganelleError> {
-    let n = integral_u64(&input["n"]).ok_or_else(|| err("n required"))? as usize;
+    let n_v = req_field(input, "n")?;
+    let n = integral_u64(n_v)
+        .ok_or_else(|| err(format!("n: integer required, got {}", type_name(n_v))))?
+        as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
     }
     // Cap and length before cloning every string (wave63).
-    let nt_arr = input["node_types"]
-        .as_array()
-        .ok_or_else(|| err("string array required"))?;
+    let nt_v = req_field(input, "node_types")?;
+    let nt_arr = nt_v.as_array().ok_or_else(|| {
+        err(format!(
+            "node_types: array required, got {}",
+            type_name(nt_v)
+        ))
+    })?;
     if nt_arr.len() > 1_000_000 {
         return Err(err("node_types: at most 1000000"));
     }
     if nt_arr.len() != n {
         return Err(err("node_types length must equal n"));
     }
-    let node_types = str_list(&input["node_types"])?;
+    let node_types = str_list(req_field(input, "node_types")?, "node_types")?;
     // Wave96: invisible/padded/control type strings silently stopped
     // matching "file"/"dependency", dropping candidates with no error.
     if node_types.iter().any(|t| {
@@ -383,15 +466,29 @@ fn three_hop_input(
     if input["edges"].as_array().map(|a| a.len()).unwrap_or(0) > 1_000_000 {
         return Err(err("edges: at most 1000000"));
     }
-    let mut edges = Vec::new();
-    for e in input["edges"]
+    let edges_v = req_field(input, "edges")?;
+    let edges_arr = edges_v
         .as_array()
-        .ok_or_else(|| err("edges required"))?
-    {
+        .ok_or_else(|| err(format!("edges: array required, got {}", type_name(edges_v))))?;
+    let mut edges = Vec::new();
+    for (ei, e) in edges_arr.iter().enumerate() {
         let a = e
             .as_array()
             .filter(|a| a.len() == 2 || a.len() == 3)
-            .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
+            .ok_or_else(|| {
+                err(format!(
+                    "edges[{ei}]: [a,b] or [a,b,pred] required, got {}",
+                    type_name(e)
+                ))
+            })?;
+        for (j, x) in a.iter().enumerate() {
+            if integral_u64(x).is_none() {
+                return Err(err(format!(
+                    "edges[{ei}][{j}]: integer required, got {}",
+                    type_name(x)
+                )));
+            }
+        }
         match (integral_u64(&a[0]), integral_u64(&a[1])) {
             (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
                 if x != y {
@@ -422,7 +519,7 @@ fn three_hop_input(
             }
             let mut seen = HashSet::new();
             let mut out = Vec::new();
-            for f in a {
+            for (fi, f) in a.iter().enumerate() {
                 match integral_u64(f) {
                     // Duplicates deduplicated: a repeated file must not
                     // double-count its 3-hop paths.
@@ -431,7 +528,12 @@ fn three_hop_input(
                             out.push(x as u32);
                         }
                     }
-                    _ => return Err(err("files[]: integer node id in range required")),
+                    _ => {
+                        return Err(err(format!(
+                            "files[{fi}]: integer node id in range required, got {}",
+                            type_name(f)
+                        )))
+                    }
                 }
             }
             out
@@ -474,39 +576,63 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     // masks the other (wave63).
     let top_k = match input.get("top_k") {
         None => 10usize,
+        Some(v) if v.is_null() => return Err(err("top_k: null not allowed")),
         Some(v) => match integral_u64(v) {
             Some(k) if (1..=10_000).contains(&k) => k as usize,
-            _ => return Err(err("top_k: integer 1..=10000 required")),
+            _ => {
+                return Err(err(format!(
+                    "top_k: integer 1..=10000 required, got {}",
+                    type_name(v)
+                )))
+            }
         },
     };
     let src = match input.get("src") {
         None if op == "distances" => return Err(err("src required")),
         None => None,
-        Some(v) => Some(integral_u64(v).ok_or_else(|| err("src required"))? as usize),
+        Some(v) if v.is_null() => return Err(err("src: null not allowed")),
+        Some(v) => Some(
+            integral_u64(v)
+                .ok_or_else(|| err(format!("src: integer required, got {}", type_name(v))))?
+                as usize,
+        ),
     };
     let max_depth = match input.get("max_depth") {
         None => 3usize,
+        Some(v) if v.is_null() => return Err(err("max_depth: null not allowed")),
         Some(v) => match integral_u64(v) {
             Some(d) if d <= 1_000_000 => d as usize,
             _ => return Err(err("max_depth: integer 0..=1000000 required")),
         },
     };
     let positives_raw: Vec<(u64, u64)> = if op == "evaluate" {
-        let arr = input["positives"]
-            .as_array()
-            .ok_or_else(|| err("positives required"))?;
+        let pos_v = req_field(input, "positives")?;
+        let arr = pos_v.as_array().ok_or_else(|| {
+            err(format!(
+                "positives: array required, got {}",
+                type_name(pos_v)
+            ))
+        })?;
         if arr.len() > 1_000_000 {
             return Err(err("positives: at most 1000000"));
         }
         let mut out = Vec::with_capacity(arr.len());
-        for p in arr {
-            let a = p
-                .as_array()
-                .filter(|a| a.len() == 2)
-                .ok_or_else(|| err("positive [file,dep]"))?;
+        for (pi, p) in arr.iter().enumerate() {
+            let a = p.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                err(format!(
+                    "positives[{pi}]: [file,dep] required, got {}",
+                    type_name(p)
+                ))
+            })?;
             match (integral_u64(&a[0]), integral_u64(&a[1])) {
                 (Some(x), Some(y)) => out.push((x, y)),
-                _ => return Err(err("positive must be node ids in range")),
+                _ => {
+                    return Err(err(format!(
+                        "positives[{pi}]: integer node ids required, got [{}, {}]",
+                        type_name(&a[0]),
+                        type_name(&a[1])
+                    )))
+                }
             }
         }
         out
@@ -613,24 +739,24 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "A24-A28 3-hop candidates scored L3-norm/L3-RA/Katz-3/raw; top_k optional"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":64}},"files":{"type":"array","maxItems":1000000,"items":{"type":"integer","minimum":0}},"top_k":{"type":"integer","minimum":1,"maximum":10000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"description":"handler-enforced: [a,b] or [a,b,pred], pred integer 0..=5, endpoints < n","items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":64}},"files":{"type":"array","maxItems":1000000,"description":"handler-enforced: unique node ids < n (duplicates deduplicated)","items":{"type":"integer","minimum":0}},"top_k":{"type":"integer","minimum":1,"maximum":10000}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "evaluate".to_string(),
                 description: "Precision/recall@k + AUC per 3-hop model vs supplied positives"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types","positives"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":64}},"files":{"type":"array","maxItems":1000000,"items":{"type":"integer","minimum":0}},"positives":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types","positives"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"description":"handler-enforced: [a,b] or [a,b,pred], pred integer 0..=5, endpoints < n","items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":64}},"files":{"type":"array","maxItems":1000000,"description":"handler-enforced: unique node ids < n (duplicates deduplicated)","items":{"type":"integer","minimum":0}},"positives":{"type":"array","maxItems":1000000,"description":"handler-enforced: [file,dep] node ids < n","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "distances".to_string(),
                 description: "A28 BFS distances from src, max_depth optional (default 3)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types","src"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":64}},"src":{"type":"integer","minimum":0},"max_depth":{"type":"integer","minimum":0,"maximum":1000000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types","src"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"description":"handler-enforced: [a,b] or [a,b,pred], pred integer 0..=5, endpoints < n","items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":64}},"src":{"type":"integer","minimum":0},"max_depth":{"type":"integer","minimum":0,"maximum":1000000}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

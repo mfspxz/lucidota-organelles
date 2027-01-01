@@ -12,7 +12,8 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 }
 /// Wave96: bounded/masked error echo; invisible/format identity check.
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
             if c.is_control() || is_invisible(c) {
@@ -21,11 +22,42 @@ fn echo(s: &str) -> String {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
 }
+/// Wave131: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave96 set let these mint distinct identities
+/// and leak through error echoes.
 fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+/// Wave131: missing vs null vs mistyped are distinct error classes.
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn req_field<'a>(input: &'a Value, field: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(field) {
+        None => Err(err(format!("{field}: missing required field"))),
+        Some(v) if v.is_null() => Err(err(format!("{field}: null not allowed"))),
+        Some(v) => Ok(v),
+    }
 }
 fn canonical_id(s: &str) -> bool {
     !s.is_empty() && s.trim() == s && !s.chars().any(|c| c.is_control() || is_invisible(c))
@@ -85,11 +117,13 @@ impl Graph {
         self.nodes.len()
     }
     pub fn und_degree(&self, v: usize) -> usize {
-        self.und_simple[v].len()
+        // Wave131: total accessors — out-of-range node panicked.
+        self.und_simple.get(v).map(|a| a.len()).unwrap_or(0)
     }
     pub fn type_name(&self, v: usize) -> &str {
-        self.type_names
-            .get(self.nodes[v].type_id as usize)
+        self.nodes
+            .get(v)
+            .and_then(|node| self.type_names.get(node.type_id as usize))
             .map(|s| s.as_str())
             .unwrap_or("?")
     }
@@ -99,22 +133,39 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     if !input.is_object() {
         return Err(err("input object required"));
     }
-    let n = integral_u64(&input["n"]).ok_or_else(|| err("n required"))? as usize;
+    let n_v = req_field(input, "n")?;
+    let n = integral_u64(n_v)
+        .ok_or_else(|| err(format!("n: integer required, got {}", type_name(n_v))))?
+        as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
     }
-    let edge_arr = input["edges"]
+    let edges_v = req_field(input, "edges")?;
+    let edge_arr = edges_v
         .as_array()
-        .ok_or_else(|| err("edges required"))?;
+        .ok_or_else(|| err(format!("edges: array required, got {}", type_name(edges_v))))?;
     if edge_arr.len() > MAX_EDGES {
         return Err(err("edges out of range"));
     }
     let mut edges: Vec<(u32, u32, u8)> = Vec::new();
-    for e in edge_arr {
+    for (ei, e) in edge_arr.iter().enumerate() {
         let a = e
             .as_array()
             .filter(|a| a.len() == 2 || a.len() == 3)
-            .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
+            .ok_or_else(|| {
+                err(format!(
+                    "edges[{ei}]: [a,b] or [a,b,pred] required, got {}",
+                    type_name(e)
+                ))
+            })?;
+        for (j, x) in a.iter().enumerate() {
+            if integral_u64(x).is_none() {
+                return Err(err(format!(
+                    "edges[{ei}][{j}]: integer required, got {}",
+                    type_name(x)
+                )));
+            }
+        }
         let (x, y) = (integral_u64(&a[0]), integral_u64(&a[1]));
         // Present pred must be an exact u8: mistyped/truncated values were
         // silently defaulted to 0 / wrapped modulo 256 (wave32).
@@ -140,6 +191,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     // absent keeps the historical defaults (type 0, id = index).
     let types: Vec<u8> = match input.get("node_types") {
         None => Vec::new(),
+        Some(v) if v.is_null() => return Err(err("node_types: null not allowed")),
         Some(v) => {
             let a = v
                 .as_array()
@@ -148,17 +200,24 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
                 return Err(err("node_types length must equal n"));
             }
             a.iter()
-                .map(|v| {
+                .enumerate()
+                .map(|(i, v)| {
                     integral_u64(v)
                         .filter(|t| *t <= 255)
                         .map(|t| t as u8)
-                        .ok_or_else(|| err("node_types must be integers 0..=255"))
+                        .ok_or_else(|| {
+                            err(format!(
+                                "node_types[{i}]: integer 0..=255 required, got {}",
+                                type_name(v)
+                            ))
+                        })
                 })
                 .collect::<Result<_, _>>()?
         }
     };
     let ids: Vec<String> = match input.get("node_ids") {
         None => Vec::new(),
+        Some(v) if v.is_null() => return Err(err("node_ids: null not allowed")),
         Some(v) => {
             let a = v.as_array().ok_or_else(|| err("node_ids array required"))?;
             if a.len() != n {
@@ -177,11 +236,17 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             }
             let ids: Vec<String> = a
                 .iter()
-                .map(|v| {
+                .enumerate()
+                .map(|(i, v)| {
                     v.as_str()
                         .filter(|s| s.len() <= 256)
                         .map(|s| s.to_string())
-                        .ok_or_else(|| err("node_ids must be strings <=256 bytes"))
+                        .ok_or_else(|| {
+                            err(format!(
+                                "node_ids[{i}]: string <=256 bytes required, got {}",
+                                type_name(v)
+                            ))
+                        })
                 })
                 .collect::<Result<_, _>>()?;
             let mut seen = std::collections::HashSet::new();
@@ -196,6 +261,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     let type_names_supplied = input.get("type_names").is_some();
     let type_names: Vec<String> = match input.get("type_names") {
         None => vec!["?".to_string()],
+        Some(v) if v.is_null() => return Err(err("type_names: null not allowed")),
         Some(v) => {
             let a = v
                 .as_array()
@@ -205,11 +271,17 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             }
             let names: Vec<String> = a
                 .iter()
-                .map(|v| {
+                .enumerate()
+                .map(|(i, v)| {
                     v.as_str()
                         .filter(|s| s.len() <= 256)
                         .map(|s| s.to_string())
-                        .ok_or_else(|| err("type_names must be strings <=256 bytes"))
+                        .ok_or_else(|| {
+                            err(format!(
+                                "type_names[{i}]: string <=256 bytes required, got {}",
+                                type_name(v)
+                            ))
+                        })
                 })
                 .collect::<Result<_, _>>()?;
             // Wave96: duplicate/invisible/padded type names minted
@@ -726,6 +798,13 @@ pub fn leiden(g: &Graph, gamma: f64, seed: u64) -> LeidenResult {
 /// Newman–Girvan modularity + m-scaled RB quality of a partition on the
 /// original undirected simple graph.
 pub fn quality(g: &Graph, membership: &[u32], gamma: f64) -> (f64, f64) {
+    // Wave131: same gamma sanitization as leiden() — non-finite or
+    // negative resolution emitted NaN rb_quality here.
+    let gamma = if gamma.is_finite() && gamma >= 0.0 {
+        gamma
+    } else {
+        1.0
+    };
     // Inconsistent graph/membership (public struct fields) must not panic.
     if membership.len() != g.und_simple.len()
         || g.und_simple
@@ -781,6 +860,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )?;
             let gamma = match input.get("gamma") {
                 None => 1.0,
+                Some(v) if v.is_null() => return Err(err("gamma: null not allowed")),
                 Some(v) => v
                     .as_f64()
                     .filter(|x| x.is_finite() && (0.0..=1000.0).contains(x))
@@ -790,7 +870,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let seed = match input.get("seed") {
                 None => 0x5EED,
-                Some(v) => integral_u64(v).ok_or_else(|| err("seed must be u64"))?,
+                Some(v) if v.is_null() => return Err(err("seed: null not allowed")),
+                Some(v) => integral_u64(v)
+                    .ok_or_else(|| err(format!("seed: u64 required, got {}", type_name(v))))?,
             };
             let g = graph_from_input(input)?;
             let r = leiden(&g, gamma, seed);
@@ -818,8 +900,8 @@ pub fn manifest() -> OrganelleManifest {
             op: "leiden".to_string(),
             description: "Leiden RB-configuration communities, undirected; gamma/seed optional"
                 .to_string(),
-            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"integer","minimum":0,"maximum":255}},"type_names":{"type":"array","maxItems":256,"items":{"type":"string","minLength":1,"maxLength":256}},"node_ids":{"type":"array","maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":256}},"gamma":{"type":"number","minimum":0,"maximum":1000},"seed":{"type":"integer","minimum":0}}}),
-            mutation_class: None,
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"integer","minimum":0,"maximum":255}},"type_names":{"type":"array","maxItems":256,"items":{"type":"string","minLength":1,"maxLength":256}},"node_ids":{"type":"array","maxItems":1000000,"description":"handler-enforced: unique canonical ids, total text <=8MiB","items":{"type":"string","minLength":1,"maxLength":256}},"gamma":{"type":"number","minimum":0,"maximum":1000,"description":"optional, default 1"},"seed":{"type":"integer","minimum":0,"description":"optional, default 24301"}}}),
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }],
         authority: Authority {

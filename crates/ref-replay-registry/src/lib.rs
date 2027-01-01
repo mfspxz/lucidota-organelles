@@ -146,9 +146,15 @@ impl SealScope {
                 || v.trim() != v.as_str()
                 || v.chars().any(|c| {
                     c.is_control()
-                        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}'
-                            | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                            | '\u{2060}'..='\u{2064}' | '\u{feff}')
+                        // Wave131: extended invisible set.
+                        || matches!(c,
+                            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                            | '\u{e0100}'..='\u{e01ef}')
                 })
             {
                 return Err(RegistryError::InvalidSeal(format!(
@@ -388,8 +394,17 @@ impl Store for MemoryStore {
     }
 
     fn update(&mut self, record: &Registration) -> Result<(), RegistryError> {
-        self.records.insert(record.seal.clone(), record.clone());
-        Ok(())
+        // Wave131: update replaces an existing record; inserting an
+        // absent one minted a registration (sqlite no-oped instead).
+        match self.records.get_mut(&record.seal) {
+            Some(slot) => {
+                *slot = record.clone();
+                Ok(())
+            }
+            None => Err(RegistryError::Store(
+                "update of absent registration".to_string(),
+            )),
+        }
     }
 
     fn remove(&mut self, seal: &str) -> Result<Option<Registration>, RegistryError> {
@@ -502,6 +517,17 @@ impl<S: Store> Registry<S> {
         self.store.get(&seal)
     }
 
+    /// Look up a scoped registration without presenting it
+    /// (wave131: scoped registrations were unfindable via `check`,
+    /// which only knew the unscoped seal).
+    pub fn check_scoped(
+        &mut self,
+        scope: &SealScope,
+        seal: &str,
+    ) -> Result<Option<Registration>, RegistryError> {
+        self.store.get(&scope.bound_key(seal)?)
+    }
+
     /// The only eviction path, and an explicit one. Evicts, in
     /// order of application:
     ///
@@ -607,6 +633,17 @@ impl<S: Store> SharedRegistry<S> {
         self.inner.lock().expect("registry lock").check(seal)
     }
 
+    pub fn check_scoped(
+        &self,
+        scope: &SealScope,
+        seal: &str,
+    ) -> Result<Option<Registration>, RegistryError> {
+        self.inner
+            .lock()
+            .expect("registry lock")
+            .check_scoped(scope, seal)
+    }
+
     pub fn sweep(&self, now_ms: i64) -> Result<Vec<Registration>, RegistryError> {
         self.inner.lock().expect("registry lock").sweep(now_ms)
     }
@@ -665,7 +702,7 @@ fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "present".to_string(),
-                description: "present {seal, now_ms} -> {verdict: first|replay, record}: registers a new seal or detects a replay; the record carries first_seen_ms and the presentation count; now_ms is a required caller input (the registry reads no clock); a new seal at capacity errors as saturated".to_string(),
+                description: "present {seal, now_ms} -> {verdict: first|replay, record}: registers a new seal or detects a replay; the record carries first_seen_ms and the presentation count; now_ms is a required caller input (the registry reads no clock); a new seal at capacity errors as saturated; scope fields domain/scope_caller/purpose/artifact_digest are all four or none (scoped presentation)".to_string(),
                 // Scope caller is `scope_caller`, not `caller`: `caller`
                 // is a transport envelope key (MCP grant identity claim)
                 // and a contract property of that name collides with it
@@ -678,8 +715,8 @@ fn manifest() -> OrganelleManifest {
             },
             Contract {
                 op: "check".to_string(),
-                description: "check {seal} -> the registration or null; registers nothing, counts nothing".to_string(),
-                input_schema: obj(&["seal"], vec![("seal".to_string(), serde_json::json!({"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-fA-F]{64}$"}))]),
+                description: "check {seal} -> the registration or null; registers nothing, counts nothing; scope fields domain/scope_caller/purpose/artifact_digest are all four or none (scoped lookup)".to_string(),
+                input_schema: obj(&["seal"], vec![("seal".to_string(), serde_json::json!({"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-fA-F]{64}$"})), prop_len("domain", 256), prop_len("scope_caller", 256), prop_len("purpose", 256), prop_len("artifact_digest", 256)]),
                 mutation_class: read,
                 required_capability: None,
             },
@@ -750,19 +787,42 @@ fn rejected<T>(msg: impl Into<String>) -> Result<T, OrganelleError> {
 /// unbounded with bidi.
 #[cfg(feature = "organelle")]
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
             if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+                // Wave131: extended invisible set + truncation marker.
+                || matches!(c,
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                    | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                    | '\u{e0100}'..='\u{e01ef}')
             {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+#[cfg(feature = "organelle")]
+fn type_name(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
 }
 
 #[cfg(feature = "organelle")]
@@ -781,20 +841,73 @@ fn check_fields(input: &serde_json::Value, allowed: &[&str]) -> Result<(), Organ
 
 #[cfg(feature = "organelle")]
 fn req_str(input: &serde_json::Value, field: &str) -> Result<String, OrganelleError> {
-    match input[field].as_str() {
-        Some(s) if !s.is_empty() => Ok(s.to_string()),
-        _ => rejected(format!("{field} must be a non-empty string")),
+    // Wave131: missing vs null vs mistyped are distinct classes.
+    match input.get(field) {
+        None => rejected(format!("{field}: missing required field")),
+        Some(v) if v.is_null() => rejected(format!("{field}: null not allowed")),
+        Some(v) => match v.as_str() {
+            Some(s) if !s.is_empty() => Ok(s.to_string()),
+            _ => rejected(format!(
+                "{field}: non-empty string required, got {}",
+                type_name(v)
+            )),
+        },
     }
 }
 
 #[cfg(feature = "organelle")]
 fn req_i64(input: &serde_json::Value, field: &str) -> Result<i64, OrganelleError> {
-    match input[field].as_i64() {
-        Some(n) => Ok(n),
-        None => rejected(format!(
-            "{field} must be an integer (time is a caller input; the registry reads no clock)"
-        )),
+    match input.get(field) {
+        None => rejected(format!("{field}: missing required field")),
+        Some(v) if v.is_null() => rejected(format!("{field}: null not allowed")),
+        Some(v) => match v.as_i64() {
+            Some(n) => Ok(n),
+            None => rejected(format!(
+                "{field}: integer required, got {} (time is a caller input; the registry reads no clock)",
+                type_name(v)
+            )),
+        },
     }
+}
+
+/// Row 18 scope parsing shared by present/check: any scope field
+/// present => all four required, bound presentation; none => legacy
+/// unscoped. `scope_caller` is the declared field (`caller` collides
+/// with the MCP envelope); legacy `caller` still accepted where the
+/// transport keeps envelope and input separate — but both together
+/// is rejected (wave131: one stated caller was silently ignored).
+#[cfg(feature = "organelle")]
+fn scope_from(input: &serde_json::Value) -> Result<Option<SealScope>, OrganelleError> {
+    let scoped = [
+        "domain",
+        "scope_caller",
+        "caller",
+        "purpose",
+        "artifact_digest",
+    ]
+    .iter()
+    .any(|f| input.get(f).is_some());
+    if !scoped {
+        return Ok(None);
+    }
+    if input.get("scope_caller").is_some() && input.get("caller").is_some() {
+        return rejected("scope_caller and legacy caller both present: state exactly one caller");
+    }
+    let scope_caller = if input.get("scope_caller").is_some() {
+        req_str(input, "scope_caller")?
+    } else if input.get("caller").is_some() {
+        req_str(input, "caller")?
+    } else {
+        return rejected("scope_caller: missing required field");
+    };
+    let scope = SealScope::new(
+        &req_str(input, "domain")?,
+        &scope_caller,
+        &req_str(input, "purpose")?,
+        &req_str(input, "artifact_digest")?,
+    )
+    .map_err(|e| OrganelleError::new("rejected", e.to_string()))?;
+    Ok(Some(scope))
 }
 
 #[cfg(feature = "organelle")]
@@ -845,34 +958,9 @@ impl Organelle for ReplayRegistryOrganelle {
                 // `scope_caller` is the declared field (`caller` collides
                 // with the MCP envelope); legacy `caller` still accepted
                 // where the transport keeps envelope and input separate.
-                let scoped = [
-                    "domain",
-                    "scope_caller",
-                    "caller",
-                    "purpose",
-                    "artifact_digest",
-                ]
-                .iter()
-                .any(|f| input.get(f).is_some());
-                let verdict = if scoped {
-                    let scope_caller = input
-                        .get("scope_caller")
-                        .or_else(|| input.get("caller"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            OrganelleError::new("rejected", "missing required input: scope_caller")
-                        })?;
-                    let scope = SealScope::new(
-                        &req_str(&input, "domain")?,
-                        scope_caller,
-                        &req_str(&input, "purpose")?,
-                        &req_str(&input, "artifact_digest")?,
-                    )
-                    .map_err(|e| OrganelleError::new("rejected", e.to_string()))?;
-                    self.inner.present_scoped(&scope, &seal, now_ms)
-                } else {
-                    self.inner.present(&seal, now_ms)
+                let verdict = match scope_from(&input)? {
+                    Some(scope) => self.inner.present_scoped(&scope, &seal, now_ms),
+                    None => self.inner.present(&seal, now_ms),
                 };
                 match verdict {
                     Ok(verdict) => to_json(&verdict),
@@ -880,9 +968,24 @@ impl Organelle for ReplayRegistryOrganelle {
                 }
             }
             "check" => {
-                check_fields(&input, &["seal"])?;
+                check_fields(
+                    &input,
+                    &[
+                        "seal",
+                        "domain",
+                        "scope_caller",
+                        "caller",
+                        "purpose",
+                        "artifact_digest",
+                    ],
+                )?;
                 let seal = req_str(&input, "seal")?;
-                match self.inner.check(&seal) {
+                // Wave131: scoped lookup (all four scope fields or none).
+                let found = match scope_from(&input)? {
+                    Some(scope) => self.inner.check_scoped(&scope, &seal),
+                    None => self.inner.check(&seal),
+                };
+                match found {
                     Ok(Some(record)) => to_json(&record),
                     Ok(None) => Ok(serde_json::Value::Null),
                     Err(e) => fail(e),

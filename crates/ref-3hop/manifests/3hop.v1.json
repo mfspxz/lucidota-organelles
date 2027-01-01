@@ -13,6 +13,7 @@
     "additionalProperties": false,
     "properties": {
      "edges": {
+      "description": "handler-enforced: [a,b] or [a,b,pred], pred integer 0..=5, endpoints < n",
       "items": {
        "items": {
         "minimum": 0,
@@ -26,6 +27,7 @@
       "type": "array"
      },
      "files": {
+      "description": "handler-enforced: unique node ids < n (duplicates deduplicated)",
       "items": {
        "minimum": 0,
        "type": "integer"
@@ -60,6 +62,7 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "candidates"
   },
   {
@@ -68,6 +71,7 @@
     "additionalProperties": false,
     "properties": {
      "edges": {
+      "description": "handler-enforced: [a,b] or [a,b,pred], pred integer 0..=5, endpoints < n",
       "items": {
        "items": {
         "minimum": 0,
@@ -81,6 +85,7 @@
       "type": "array"
      },
      "files": {
+      "description": "handler-enforced: unique node ids < n (duplicates deduplicated)",
       "items": {
        "minimum": 0,
        "type": "integer"
@@ -103,6 +108,7 @@
       "type": "array"
      },
      "positives": {
+      "description": "handler-enforced: [file,dep] node ids < n",
       "items": {
        "items": {
         "minimum": 0,
@@ -124,6 +130,7 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "evaluate"
   },
   {
@@ -132,6 +139,7 @@
     "additionalProperties": false,
     "properties": {
      "edges": {
+      "description": "handler-enforced: [a,b] or [a,b,pred], pred integer 0..=5, endpoints < n",
       "items": {
        "items": {
         "minimum": 0,
@@ -176,6 +184,7 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "distances"
   }
  ],

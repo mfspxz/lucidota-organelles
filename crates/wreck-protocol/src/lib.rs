@@ -16,7 +16,8 @@ use serde_json::{Map, Value};
 /// Wave96: bounded/masked error echo (invalid ids/shas echoed whole,
 /// unbounded, with bidi/format characters).
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
             if c.is_control() || is_invisible(c) {
@@ -25,11 +26,23 @@ fn echo(s: &str) -> String {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
 }
+/// Wave131: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave96 set let these mint distinct identities.
 fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// A git SHA (full 40-hex). Validated on construction and on
@@ -62,12 +75,86 @@ impl Sha {
 }
 
 /// Something the change touches: a file path, a symbol, or a contract.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScopeItem {
     File { path: String },
     Symbol { name: String },
     Contract { id: String },
+}
+
+// Wave131: derived Deserialize silently dropped unknown variant
+// fields (serde has no deny_unknown_fields for these variant
+// shapes); manual strict-key deserialization for the three
+// payload-carrying enums.
+fn strict_obj<'de, D>(
+    deserializer: D,
+    what: &str,
+) -> Result<serde_json::Map<String, Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Value::deserialize(deserializer)? {
+        Value::Object(m) => Ok(m),
+        _ => Err(serde::de::Error::custom(format!(
+            "wreck-protocol: {what} must be an object"
+        ))),
+    }
+}
+fn exact_keys<E: serde::de::Error>(
+    m: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    what: &str,
+) -> Result<(), E> {
+    if m.len() == allowed.len() && allowed.iter().all(|k| m.contains_key(*k)) {
+        Ok(())
+    } else {
+        Err(E::custom(format!(
+            "wreck-protocol: {what} fields must be exactly {allowed:?}"
+        )))
+    }
+}
+fn take_string<E: serde::de::Error>(
+    m: &serde_json::Map<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<String, E> {
+    m.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| E::custom(format!("wreck-protocol: {what}.{key} must be a string")))
+}
+
+impl<'de> Deserialize<'de> for ScopeItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let m = strict_obj(deserializer, "scope item")?;
+        match m.get("kind").and_then(|v| v.as_str()) {
+            Some("file") => {
+                exact_keys::<D::Error>(&m, &["kind", "path"], "scope item")?;
+                Ok(ScopeItem::File {
+                    path: take_string(&m, "path", "scope item")?,
+                })
+            }
+            Some("symbol") => {
+                exact_keys::<D::Error>(&m, &["kind", "name"], "scope item")?;
+                Ok(ScopeItem::Symbol {
+                    name: take_string(&m, "name", "scope item")?,
+                })
+            }
+            Some("contract") => {
+                exact_keys::<D::Error>(&m, &["kind", "id"], "scope item")?;
+                Ok(ScopeItem::Contract {
+                    id: take_string(&m, "id", "scope item")?,
+                })
+            }
+            _ => Err(serde::de::Error::custom(
+                "wreck-protocol: scope item kind must be file|symbol|contract",
+            )),
+        }
+    }
 }
 
 /// A semantic claim the agent makes about its change.
@@ -80,7 +167,7 @@ pub struct Claim {
     pub kind: ClaimKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimKind {
     PreservesApi,
@@ -88,6 +175,61 @@ pub enum ClaimKind {
     PassesInvariant { invariant: String },
     NoPolicyViolation { policy: String },
     Custom { label: String },
+}
+
+impl<'de> Deserialize<'de> for ClaimKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let v = Value::deserialize(deserializer)?;
+        match &v {
+            Value::String(s) => match s.as_str() {
+                "preserves_api" => Ok(ClaimKind::PreservesApi),
+                "eliminates_race" => Ok(ClaimKind::EliminatesRace),
+                _ => Err(serde::de::Error::custom(
+                    "wreck-protocol: unknown claim kind",
+                )),
+            },
+            Value::Object(m) if m.len() == 1 => {
+                let (tag, payload) = m.iter().next().unwrap();
+                let payload = match payload {
+                    Value::Object(p) => p,
+                    _ => {
+                        return Err(serde::de::Error::custom(
+                            "wreck-protocol: claim kind payload must be an object",
+                        ))
+                    }
+                };
+                match tag.as_str() {
+                    "passes_invariant" => {
+                        exact_keys::<D::Error>(payload, &["invariant"], "claim kind")?;
+                        Ok(ClaimKind::PassesInvariant {
+                            invariant: take_string(payload, "invariant", "claim kind")?,
+                        })
+                    }
+                    "no_policy_violation" => {
+                        exact_keys::<D::Error>(payload, &["policy"], "claim kind")?;
+                        Ok(ClaimKind::NoPolicyViolation {
+                            policy: take_string(payload, "policy", "claim kind")?,
+                        })
+                    }
+                    "custom" => {
+                        exact_keys::<D::Error>(payload, &["label"], "claim kind")?;
+                        Ok(ClaimKind::Custom {
+                            label: take_string(payload, "label", "claim kind")?,
+                        })
+                    }
+                    _ => Err(serde::de::Error::custom(
+                        "wreck-protocol: unknown claim kind",
+                    )),
+                }
+            }
+            _ => Err(serde::de::Error::custom(
+                "wreck-protocol: claim kind must be a string or single-tag object",
+            )),
+        }
+    }
 }
 
 /// Evidence backing a claim. The digest pins the artifact.
@@ -373,13 +515,63 @@ impl ChangeClaim {
 }
 
 /// The governor's verdict on one change claim.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Verdict {
     Accept,
     Reject { reason: String, rule: String },
     NeedsRebase { onto: String },
     Blocked { by: Vec<String> },
+}
+
+impl<'de> Deserialize<'de> for Verdict {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let m = strict_obj(deserializer, "verdict")?;
+        match m.get("verdict").and_then(|v| v.as_str()) {
+            Some("accept") => {
+                exact_keys::<D::Error>(&m, &["verdict"], "verdict")?;
+                Ok(Verdict::Accept)
+            }
+            Some("reject") => {
+                exact_keys::<D::Error>(&m, &["verdict", "reason", "rule"], "verdict")?;
+                Ok(Verdict::Reject {
+                    reason: take_string(&m, "reason", "verdict")?,
+                    rule: take_string(&m, "rule", "verdict")?,
+                })
+            }
+            Some("needs_rebase") => {
+                exact_keys::<D::Error>(&m, &["verdict", "onto"], "verdict")?;
+                Ok(Verdict::NeedsRebase {
+                    onto: take_string(&m, "onto", "verdict")?,
+                })
+            }
+            Some("blocked") => {
+                exact_keys::<D::Error>(&m, &["verdict", "by"], "verdict")?;
+                let by = m
+                    .get("by")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        serde::de::Error::custom("wreck-protocol: verdict.by must be an array")
+                    })?
+                    .iter()
+                    .map(|v| {
+                        v.as_str().map(|s| s.to_string()).ok_or_else(|| {
+                            serde::de::Error::custom(
+                                "wreck-protocol: verdict.by entries must be strings",
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>, D::Error>>()?;
+                Ok(Verdict::Blocked { by })
+            }
+            _ => Err(serde::de::Error::custom(
+                "wreck-protocol: verdict must be accept|reject|needs_rebase|blocked",
+            )),
+        }
+    }
 }
 
 /// The merge outcome. Sealed INTO the decision record before sealing —
@@ -519,6 +711,14 @@ fn real_rfc3339(s: &str) -> bool {
     {
         return false;
     }
+    // Wave131: u32 parsing accepts a leading '+', so sign spellings
+    // passed as canonical timestamps; digits only in numeric fields.
+    if ![0..4, 5..7, 8..10, 11..13, 14..16, 17..19]
+        .iter()
+        .all(|r| s[r.clone()].bytes().all(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
     let num = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<u32>().ok());
     let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(sec)) = (
         num(0..4),
@@ -635,6 +835,10 @@ impl DecisionRecord {
         for c in &conflicts {
             check_text("conflict with_change", &c.with_change, 256, true)?;
             check_text("conflict detail", &c.detail, 4096, false)?;
+            // Wave131: a change cannot conflict with itself.
+            if c.with_change == change.change_id {
+                return Err("wreck-protocol: conflict with self".into());
+            }
             if !conflict_seen.insert((c.with_change.as_str(), c.kind, c.detail.as_str())) {
                 return Err("wreck-protocol: duplicate conflict".into());
             }
@@ -832,9 +1036,19 @@ impl DecisionRecord {
                 }
             }
         }
+        // Wave131: draft() rejects duplicate/self conflicts and
+        // with_provenance dedupes, but pub-field mutation bypassed
+        // both at seal time.
+        let mut conflict_seen = std::collections::HashSet::new();
         for c in &self.conflicts {
             check_text("conflict with_change", &c.with_change, 256, true)?;
             check_text("conflict detail", &c.detail, 4096, false)?;
+            if c.with_change == self.change_id {
+                return Err("wreck-protocol: conflict with self".into());
+            }
+            if !conflict_seen.insert((c.with_change.as_str(), c.kind, c.detail.as_str())) {
+                return Err("wreck-protocol: duplicate conflict".into());
+            }
         }
         check_text("parent_decision", &self.parent_decision, 256, true)?;
         if let Some(m) = &self.merge {
@@ -843,9 +1057,13 @@ impl DecisionRecord {
             }
             check_text("merge port", &m.port, 256, true)?;
         }
+        let mut prov_seen = std::collections::HashSet::new();
         for e in &self.provenance {
             check_text("provenance id", &e.id, 1024, false)?;
             check_text("provenance hash", &e.hash, 256, true)?;
+            if !prov_seen.insert((e.kind, e.id.as_str(), e.hash.as_str())) {
+                return Err("wreck-protocol: duplicate provenance entry".into());
+            }
         }
         Ok(())
     }

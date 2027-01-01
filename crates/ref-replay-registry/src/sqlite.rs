@@ -100,7 +100,10 @@ impl Store for SqliteStore {
     }
 
     fn update(&mut self, record: &Registration) -> Result<(), RegistryError> {
-        self.conn
+        // Wave131: update replaces an existing record; absent is an
+        // error on both backends (was a silent no-op here).
+        let changed = self
+            .conn
             .execute(
                 "UPDATE registrations SET first_seen_ms = ?2, presentations = ?3 WHERE seal = ?1",
                 params![
@@ -110,6 +113,11 @@ impl Store for SqliteStore {
                 ],
             )
             .map_err(|e| RegistryError::Store(format!("update: {e}")))?;
+        if changed == 0 {
+            return Err(RegistryError::Store(
+                "update of absent registration".to_string(),
+            ));
+        }
         Ok(())
     }
 
