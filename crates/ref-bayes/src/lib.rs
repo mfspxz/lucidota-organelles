@@ -14,40 +14,90 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave98: bounded/masked error echo.
+/// Wave134: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave134: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave134: missing vs null vs mistyped are distinct error classes.
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+fn req_array<'a>(input: &'a Value, key: &str) -> Result<&'a Vec<Value>, OrganelleError> {
+    let v = field(input, key)?;
     v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+        .ok_or_else(|| err(format!("{key}: expected array, got {}", shape(v))))
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name}: expected array, got {}", shape(v))))?;
+    arr.iter()
+        .enumerate()
+        .map(|(i, x)| {
+            x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}]: expected finite number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    let v = field(input, key)?;
+    // Integers beyond 2^53 round through f64; reject rather than
+    // silently accept the rounded value.
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
+    }
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -59,7 +109,7 @@ fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError>
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
-    let a = f64_list(v)?;
+    let a = f64_list(v, "point")?;
     if a.len() != 2 {
         return Err(err("point must be [x, y]"));
     }
@@ -69,7 +119,7 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
@@ -167,22 +217,22 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "marginal".to_string(),
                 description: "P(E) = likelihood*prior + false_positive*(1-prior)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior","likelihood","false_positive"],"properties":{"prior":{"type":"number","minimum":0,"maximum":1},"likelihood":{"type":"number","minimum":0,"maximum":1},"false_positive":{"type":"number","minimum":0,"maximum":1}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior","likelihood","false_positive"],"properties":{"prior":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"likelihood":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"false_positive":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "update".to_string(),
                 description: "Posterior = prior*likelihood/marginal".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior","likelihood","marginal"],"properties":{"prior":{"type":"number","minimum":0,"maximum":1},"likelihood":{"type":"number","minimum":0,"maximum":1},"marginal":{"type":"number","minimum":0,"maximum":1}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior","likelihood","marginal"],"properties":{"prior":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"likelihood":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"marginal":{"type":"number","minimum":0,"maximum":1,"description":"finite in (0,1]; posterior > 1 rejected as inconsistent (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "posterior".to_string(),
                 description: "Composition: marginal then update in one call".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior","likelihood","false_positive"],"properties":{"prior":{"type":"number","minimum":0,"maximum":1},"likelihood":{"type":"number","minimum":0,"maximum":1},"false_positive":{"type":"number","minimum":0,"maximum":1}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior","likelihood","false_positive"],"properties":{"prior":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"likelihood":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"},"false_positive":{"type":"number","minimum":0,"maximum":1,"description":"finite probability in [0,1] (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

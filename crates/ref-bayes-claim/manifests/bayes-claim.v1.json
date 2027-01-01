@@ -1,24 +1,26 @@
 {
-    "authority": {
-        "declared_valence": "proven",
-        "granted_capabilities": [],
-        "mutation_class": "read_only",
-        "required_capability": null
-    },
+    "schema_version": "1",
+    "name": "bayes-claim",
     "codon": "bc",
+    "version": "1.0.0",
+    "description": "Reference Bayes claim kernel organelle (ALGOS bayes_claim_kernel.py port)",
     "contracts": [
         {
+            "op": "update",
             "description": "Odds-form posterior update appending evidence id",
             "input_schema": {
                 "additionalProperties": false,
                 "properties": {
                     "evidence_id": {
+                        "description": "canonical identity, not already in evidence_ids (handler-enforced)",
                         "maxLength": 4096,
                         "minLength": 1,
                         "type": "string"
                     },
                     "evidence_ids": {
+                        "description": "unique canonical ids (handler-enforced)",
                         "items": {
+                            "description": "canonical identity (handler-enforced)",
                             "maxLength": 4096,
                             "minLength": 1,
                             "type": "string"
@@ -27,15 +29,18 @@
                         "type": "array"
                     },
                     "id": {
+                        "description": "canonical identity: non-blank, unpadded, no control/invisible characters (handler-enforced)",
                         "maxLength": 4096,
                         "minLength": 1,
                         "type": "string"
                     },
                     "likelihood_ratio": {
+                        "description": "finite >= 0 (handler-enforced)",
                         "minimum": 0,
                         "type": "number"
                     },
                     "posterior": {
+                        "description": "finite, in [0,1] (handler-enforced)",
                         "maximum": 1,
                         "minimum": 0,
                         "type": "number"
@@ -49,14 +54,16 @@
                 ],
                 "type": "object"
             },
-            "op": "update"
+            "mutation_class": "read_only"
         },
         {
+            "op": "llr",
             "description": "Claim-specific LLR: NotImplemented in source, always rejected",
             "input_schema": {
                 "additionalProperties": false,
                 "properties": {
                     "claim_id": {
+                        "description": "canonical identity (handler-enforced)",
                         "maxLength": 4096,
                         "minLength": 1,
                         "type": "string"
@@ -67,22 +74,24 @@
                 ],
                 "type": "object"
             },
-            "op": "llr"
+            "mutation_class": "read_only"
         }
     ],
-    "description": "Reference Bayes claim kernel organelle (ALGOS bayes_claim_kernel.py port)",
-    "name": "bayes-claim",
-    "receipt_policy": {
-        "algorithm": "sha256",
-        "chain": true,
-        "content_addressed": true
+    "authority": {
+        "mutation_class": "read_only",
+        "declared_valence": "proven",
+        "required_capability": null,
+        "granted_capabilities": []
     },
-    "schema_version": "1",
     "transports": [
         "native",
         "unix_socket",
         "mcp",
         "rest"
     ],
-    "version": "1.0.0"
+    "receipt_policy": {
+        "content_addressed": true,
+        "algorithm": "sha256",
+        "chain": true
+    }
 }

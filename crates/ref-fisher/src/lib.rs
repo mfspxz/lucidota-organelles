@@ -14,64 +14,97 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave99: bounded/masked error echo.
+/// Wave134: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave134: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave134: missing vs null vs mistyped are distinct error classes.
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+fn req_array<'a>(input: &'a Value, key: &str) -> Result<&'a Vec<Value>, OrganelleError> {
+    let v = field(input, key)?;
     v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
-        .map(|x| {
-            // Integers beyond 2^53 round through f64; distinct values
-            // looked identical. Reject (wave65, as ssim/auc/gini).
-            if let Some(u) = x.as_u64() {
-                if u > (1u64 << 53) {
-                    return Err(err("integer beyond exact f64 range"));
-                }
+        .ok_or_else(|| err(format!("{key}: expected array, got {}", shape(v))))
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name}: expected array, got {}", shape(v))))?;
+    arr.iter()
+        .enumerate()
+        .map(|(i, x)| {
+            if x.as_u64().is_some_and(|u| u > (1u64 << 53))
+                || x.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+            {
+                return Err(err(format!(
+                    "{name}[{i}]: integer beyond exact f64 range (2^53)"
+                )));
             }
-            if let Some(i) = x.as_i64() {
-                if i.unsigned_abs() > (1u64 << 53) {
-                    return Err(err("integer beyond exact f64 range"));
-                }
-            }
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+            x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}]: expected finite number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    let v = field(input, key)?;
     // Integers beyond 2^53 round through f64; reject rather than
-    // silently accept the rounded value (wave65, as ssim).
-    if let Some(u) = input[key].as_u64() {
-        if u > (1u64 << 53) {
-            return Err(err("integer beyond exact f64 range"));
-        }
+    // silently accept the rounded value.
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
     }
-    if let Some(i) = input[key].as_i64() {
-        if i.unsigned_abs() > (1u64 << 53) {
-            return Err(err("integer beyond exact f64 range"));
-        }
-    }
-    input[key]
-        .as_f64()
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -83,7 +116,7 @@ fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError>
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
-    let a = f64_list(v)?;
+    let a = f64_list(v, "point")?;
     if a.len() != 2 {
         return Err(err("point must be [x, y]"));
     }
@@ -93,7 +126,7 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
@@ -164,16 +197,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // not be masked by candidate errors) and cap checked before
             // converting candidates.
             let (center, width) = (num(input, "center")?, num(input, "width")?);
-            let cands_arr = input["candidates"]
-                .as_array()
-                .ok_or_else(|| err("number array required"))?;
+            let cands_arr = req_array(input, "candidates")?;
             if cands_arr.len() > 100_000 {
                 return Err(err("candidates out of range"));
             }
             if cands_arr.is_empty() {
                 return Err(err("candidates required"));
             }
-            let cands = f64_list(&input["candidates"])?;
+            let cands = f64_list(&input["candidates"], "candidates")?;
             let mut best = cands[0];
             let mut best_key = (
                 fisher_score(best, center, width, 1e-12)?,
@@ -213,22 +244,22 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "beam".to_string(),
                 description: "Gaussian beam intensity".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["theta","center","width"],"properties":{"theta":{"type":"number"},"center":{"type":"number"},"width":{"type":"number","minimum":0}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["theta","center","width"],"properties":{"theta":{"type":"number","description":"finite (handler-enforced)"},"center":{"type":"number","description":"finite (handler-enforced)"},"width":{"type":"number","minimum":0,"description":"finite > 0 (handler-enforced exclusive bound)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "score".to_string(),
                 description: "Fisher score".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["theta","center","width"],"properties":{"theta":{"type":"number"},"center":{"type":"number"},"width":{"type":"number","minimum":0},"eps":{"type":"number","minimum":0,"maximum":1}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["theta","center","width"],"properties":{"theta":{"type":"number","description":"finite (handler-enforced)"},"center":{"type":"number","description":"finite (handler-enforced)"},"width":{"type":"number","minimum":0,"description":"finite > 0 (handler-enforced exclusive bound)"},"eps":{"type":"number","minimum":0,"maximum":1,"description":"finite in (0,1], default 1e-12 (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "best_angle".to_string(),
                 description: "Candidate maximizing Fisher score".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["candidates","center","width"],"properties":{"candidates":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"center":{"type":"number"},"width":{"type":"number","minimum":0}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["candidates","center","width"],"properties":{"candidates":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"},"description":"finite numbers, integers within 2^53 exact range (handler-enforced)"},"center":{"type":"number","description":"finite (handler-enforced)"},"width":{"type":"number","minimum":0,"description":"finite > 0 (handler-enforced exclusive bound)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

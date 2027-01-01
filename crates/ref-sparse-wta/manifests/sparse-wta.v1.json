@@ -1,109 +1,118 @@
 {
-  "authority": {
-    "declared_valence": "proven",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
-    "required_capability": null
-  },
-  "codon": "sw",
-  "contracts": [
-    {
-      "description": "Hash-expand values into m dims (sha256 salt:i:r, 3 rounds)",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "m": {
-            "maximum": 10000000,
-            "minimum": 1,
-            "type": "integer"
-          },
-          "salt": {
-            "maxLength": 4096,
-            "type": "string"
-          },
-          "values": {
-            "items": {
-              "type": "number"
+    "schema_version": "1",
+    "name": "sparse-wta",
+    "codon": "sw",
+    "version": "1.0.0",
+    "description": "Reference sparse winner-take-all organelle (ALGOS sparse_wta.py port)",
+    "contracts": [
+        {
+            "op": "expand",
+            "description": "Hash-expand values into m dims (sha256 salt:i:r, 3 rounds)",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "m": {
+                        "maximum": 10000000,
+                        "minimum": 1,
+                        "type": "integer"
+                    },
+                    "salt": {
+                        "description": "default empty; values.len()*salt bytes <= 10000000 work budget (handler-enforced)",
+                        "maxLength": 4096,
+                        "type": "string"
+                    },
+                    "values": {
+                        "description": "finite numbers, integers within 2^53 exact range (handler-enforced)",
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 1000000,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "values",
+                    "m"
+                ],
+                "type": "object"
             },
-            "maxItems": 1000000,
-            "type": "array"
-          }
+            "mutation_class": "read_only"
         },
-        "required": [
-          "values",
-          "m"
-        ],
-        "type": "object"
-      },
-      "op": "expand"
+        {
+            "op": "top_k_mask",
+            "description": "1/0 mask of the k largest values (ties by index)",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "k": {
+                        "description": "clamped to values length (handler-enforced)",
+                        "minimum": 0,
+                        "type": "integer"
+                    },
+                    "values": {
+                        "description": "finite numbers, integers within 2^53 exact range (handler-enforced)",
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 1000000,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "values",
+                    "k"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only"
+        },
+        {
+            "op": "hamming",
+            "description": "Hamming distance of two equal-length vectors",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "a": {
+                        "description": "finite numbers, same length as b, exact integer comparison beyond 2^53 (handler-enforced)",
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 1000000,
+                        "type": "array"
+                    },
+                    "b": {
+                        "description": "finite numbers, same length as a (handler-enforced)",
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 1000000,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "a",
+                    "b"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only"
+        }
+    ],
+    "authority": {
+        "mutation_class": "read_only",
+        "declared_valence": "proven",
+        "required_capability": null,
+        "granted_capabilities": []
     },
-    {
-      "description": "1/0 mask of the k largest values (ties by index)",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "k": {
-            "minimum": 0,
-            "type": "integer"
-          },
-          "values": {
-            "items": {
-              "type": "number"
-            },
-            "maxItems": 1000000,
-            "type": "array"
-          }
-        },
-        "required": [
-          "values",
-          "k"
-        ],
-        "type": "object"
-      },
-      "op": "top_k_mask"
-    },
-    {
-      "description": "Hamming distance of two equal-length vectors",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "a": {
-            "items": {
-              "type": "number"
-            },
-            "maxItems": 1000000,
-            "type": "array"
-          },
-          "b": {
-            "items": {
-              "type": "number"
-            },
-            "maxItems": 1000000,
-            "type": "array"
-          }
-        },
-        "required": [
-          "a",
-          "b"
-        ],
-        "type": "object"
-      },
-      "op": "hamming"
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "receipt_policy": {
+        "content_addressed": true,
+        "algorithm": "sha256",
+        "chain": true
     }
-  ],
-  "description": "Reference sparse winner-take-all organelle (ALGOS sparse_wta.py port)",
-  "name": "sparse-wta",
-  "receipt_policy": {
-    "algorithm": "sha256",
-    "chain": true,
-    "content_addressed": true
-  },
-  "schema_version": "1",
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "version": "1.0.0"
 }

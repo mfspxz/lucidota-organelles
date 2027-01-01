@@ -14,37 +14,97 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave101: bounded/masked error echo.
+/// Wave134: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave134: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave134: missing vs null vs mistyped are distinct error classes.
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+fn req_array<'a>(input: &'a Value, key: &str) -> Result<&'a Vec<Value>, OrganelleError> {
+    let v = field(input, key)?;
     v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
-        .map(|x| {
-            // Integers beyond 2^53 round through f64; reject rather
-            // than silently accept the rounded value (wave68).
+        .ok_or_else(|| err(format!("{key}: expected array, got {}", shape(v))))
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name}: expected array, got {}", shape(v))))?;
+    arr.iter()
+        .enumerate()
+        .map(|(i, x)| {
             if x.as_u64().is_some_and(|u| u > (1u64 << 53))
                 || x.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
             {
-                return Err(err("integer beyond exact f64 range"));
+                return Err(err(format!(
+                    "{name}[{i}]: integer beyond exact f64 range (2^53)"
+                )));
             }
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+            x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}]: expected finite number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    let v = field(input, key)?;
+    // Integers beyond 2^53 round through f64; reject rather than
+    // silently accept the rounded value.
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
+    }
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -56,17 +116,32 @@ fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError>
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
-    let a = f64_list(v)?;
+    let a = f64_list(v, "point")?;
     if a.len() != 2 {
         return Err(err("point must be [x, y]"));
     }
     Ok((a[0], a[1]))
 }
 
+/// Wave134: missing vs null vs mistyped integers are distinct.
+fn req_u64(input: &Value, key: &str) -> Result<u64, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_u64().ok_or_else(|| {
+        err(format!(
+            "{key}: expected unsigned integer, got {}",
+            shape(v)
+        ))
+    })
+}
+fn req_i64(input: &Value, key: &str) -> Result<i64, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_i64()
+        .ok_or_else(|| err(format!("{key}: expected integer, got {}", shape(v))))
+}
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
@@ -125,44 +200,44 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "expand" => {
             check_keys(input, &["values", "m", "salt"])?;
-            let m = input["m"].as_u64().ok_or_else(|| err("m required"))? as usize;
+            let m = req_u64(input, "m")? as usize;
             if m == 0 || m > 10_000_000 {
                 return Err(err("m out of range"));
             }
             let salt = match input.get("salt") {
                 None => "",
-                Some(v) => v.as_str().ok_or_else(|| err("salt must be a string"))?,
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| err(format!("salt: expected string, got {}", shape(v))))?,
             };
             // Salt is re-hashed per value per round (wave68).
             if salt.len() > 4096 {
                 return Err(err("salt exceeds 4096 cap"));
             }
-            if input["values"].as_array().map(|a| a.len()).unwrap_or(0) > 1_000_000 {
+            let values = req_array(input, "values")?;
+            if values.len() > 1_000_000 {
                 return Err(err("values out of range"));
             }
             Ok(serde_json::json!({"vector":
-                expand(&f64_list(&input["values"])?, m, salt)?, "m": m}))
+                expand(&f64_list(&input["values"], "values")?, m, salt)?, "m": m}))
         }
         "top_k_mask" => {
             check_keys(input, &["values", "k"])?;
-            if input["values"].as_array().map(|a| a.len()).unwrap_or(0) > 1_000_000 {
+            let values = req_array(input, "values")?;
+            if values.len() > 1_000_000 {
                 return Err(err("values out of range"));
             }
-            let k = input["k"].as_i64().ok_or_else(|| err("k required"))?;
+            let k = req_i64(input, "k")?;
             if k < 0 {
                 return Err(err("k must be non-negative"));
             }
             Ok(serde_json::json!({"mask":
-                top_k_mask(&f64_list(&input["values"])?, k)}))
+                top_k_mask(&f64_list(&input["values"], "values")?, k)}))
         }
         "hamming" => {
             check_keys(input, &["a", "b"])?;
-            let a = input["a"]
-                .as_array()
-                .ok_or_else(|| err("a array required"))?;
-            let b = input["b"]
-                .as_array()
-                .ok_or_else(|| err("b array required"))?;
+            let a = req_array(input, "a")?;
+            let b = req_array(input, "b")?;
             // Wave101: cap before length mismatch; mismatch masked it.
             if a.len() > 1_000_000 || b.len() > 1_000_000 {
                 return Err(err("vectors out of range"));
@@ -176,12 +251,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // Not f64_list: hamming compares exactly, so integers
             // beyond 2^53 are valid here (pinned wave35); only
             // non-numbers / non-finite floats are rejected (wave68).
-            for v in a.iter().chain(b.iter()) {
-                let ok = v.as_i64().is_some()
-                    || v.as_u64().is_some()
-                    || v.as_f64().is_some_and(|f| f.is_finite());
-                if !ok {
-                    return Err(err("finite numbers required"));
+            for (name, arr) in [("a", a), ("b", b)] {
+                for (i, v) in arr.iter().enumerate() {
+                    let ok = v.as_i64().is_some()
+                        || v.as_u64().is_some()
+                        || v.as_f64().is_some_and(|f| f.is_finite());
+                    if !ok {
+                        return Err(err(format!(
+                            "{name}[{i}]: expected finite number, got {}",
+                            shape(v)
+                        )));
+                    }
                 }
             }
             // Exact numeric equality: large integers must not collapse
@@ -233,22 +313,22 @@ pub fn manifest() -> OrganelleManifest {
                 op: "expand".to_string(),
                 description: "Hash-expand values into m dims (sha256 salt:i:r, 3 rounds)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values","m"],"properties":{"values":{"type":"array","items":{"type":"number"},"maxItems":1000000},"m":{"type":"integer","minimum":1,"maximum":10000000},"salt":{"type":"string","maxLength":4096}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values","m"],"properties":{"values":{"type":"array","items":{"type":"number"},"maxItems":1000000,"description":"finite numbers, integers within 2^53 exact range (handler-enforced)"},"m":{"type":"integer","minimum":1,"maximum":10000000},"salt":{"type":"string","maxLength":4096,"description":"default empty; values.len()*salt bytes <= 10000000 work budget (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "top_k_mask".to_string(),
                 description: "1/0 mask of the k largest values (ties by index)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values","k"],"properties":{"values":{"type":"array","items":{"type":"number"},"maxItems":1000000},"k":{"type":"integer","minimum":0}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values","k"],"properties":{"values":{"type":"array","items":{"type":"number"},"maxItems":1000000,"description":"finite numbers, integers within 2^53 exact range (handler-enforced)"},"k":{"type":"integer","minimum":0,"description":"clamped to values length (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "hamming".to_string(),
                 description: "Hamming distance of two equal-length vectors".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","items":{"type":"number"},"maxItems":1000000},"b":{"type":"array","items":{"type":"number"},"maxItems":1000000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","items":{"type":"number"},"maxItems":1000000,"description":"finite numbers, same length as b, exact integer comparison beyond 2^53 (handler-enforced)"},"b":{"type":"array","items":{"type":"number"},"maxItems":1000000,"description":"finite numbers, same length as a (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
