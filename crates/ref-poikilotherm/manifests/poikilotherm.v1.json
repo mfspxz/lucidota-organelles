@@ -26,6 +26,7 @@
           },
           "r_cal": {
             "default": 1.987,
+            "description": "r_cal > 0",
             "minimum": 0,
             "type": "number"
           },
@@ -41,10 +42,12 @@
           },
           "t_low": {
             "default": 283.15,
+            "description": "0 < t_low < t_high for rate",
             "minimum": 0,
             "type": "number"
           },
           "temp_k": {
+            "description": "temp_k > 0 for rate",
             "minimum": 0,
             "type": "number"
           }
@@ -54,6 +57,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "rate"
     },
     {
@@ -85,6 +89,7 @@
           },
           "r_cal": {
             "default": 1.987,
+            "description": "r_cal > 0",
             "minimum": 0,
             "type": "number"
           },
@@ -109,6 +114,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "activity"
     },
     {
@@ -126,6 +132,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "c_to_k"
     }
   ],

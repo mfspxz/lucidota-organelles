@@ -22,26 +22,75 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
-#[allow(dead_code)]
+/// Wave140: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave140: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 /// Wave107: canonical identity (non-blank unpadded, <=4096 chars, no
 /// control/invisible/bidi lookalikes).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
-    let o = input
-        .as_object()
-        .ok_or_else(|| err("input object required"))?;
+    check_fields_at(input, allowed, "input")
+}
+fn check_fields_at(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let o = input.as_object().ok_or_else(|| {
+        err(format!(
+            "{what}: expected object input, got {}",
+            shape(input)
+        ))
+    })?;
     for k in o.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("{what}: unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -62,14 +111,14 @@ fn exact(v: &Value) -> Option<f64> {
     v.as_f64()
 }
 fn pos(v: &Value, what: &str) -> Result<f64, OrganelleError> {
-    let x = exact(v).ok_or_else(|| err(format!("{what}: numeric required")))?;
+    let x = exact(v).ok_or_else(|| err(format!("{what}: expected numeric, got {}", shape(v))))?;
     if !(x > 0.0 && x.is_finite()) {
         return Err(err(format!("{what}: finite >0 required")));
     }
     Ok(x)
 }
 fn prob(v: &Value, what: &str) -> Result<f64, OrganelleError> {
-    let x = exact(v).ok_or_else(|| err(format!("{what}: numeric required")))?;
+    let x = exact(v).ok_or_else(|| err(format!("{what}: expected numeric, got {}", shape(v))))?;
     if !(x > 0.0 && x < 1.0) {
         return Err(err(format!("{what}: (0,1) exclusive required")));
     }
@@ -78,7 +127,12 @@ fn prob(v: &Value, what: &str) -> Result<f64, OrganelleError> {
 fn count(v: &Value, what: &str) -> Result<u64, OrganelleError> {
     v.as_u64()
         .filter(|u| *u <= 9_007_199_254_740_992)
-        .ok_or_else(|| err(format!("{what}: non-negative integer <=2^53 required")))
+        .ok_or_else(|| {
+            err(format!(
+                "{what}: expected non-negative integer <=2^53, got {}",
+                shape(v)
+            ))
+        })
 }
 /// Lanczos log-gamma (g=7, 9 coefficients), reflection below 0.5.
 pub fn lgamma(x: f64) -> f64 {
@@ -235,10 +289,10 @@ pub fn posterior(input: &Value) -> Result<Value, OrganelleError> {
         Some(v) => prob(v, "level")?,
         None => 0.95,
     };
-    let a0 = pos(&input["alpha"], "alpha")?;
-    let b0 = pos(&input["beta"], "beta")?;
-    let m = count(&input["matches"], "matches")? as f64;
-    let n = count(&input["nonmatches"], "nonmatches")? as f64;
+    let a0 = pos(field(input, "alpha")?, "alpha")?;
+    let b0 = pos(field(input, "beta")?, "beta")?;
+    let m = count(field(input, "matches")?, "matches")? as f64;
+    let n = count(field(input, "nonmatches")?, "nonmatches")? as f64;
     let (a, b) = (a0 + m, b0 + n);
     if !(a.is_finite() && b.is_finite() && (a + b).is_finite()) || a > 1e15 || b > 1e15 {
         return Err(err(
@@ -287,11 +341,14 @@ pub fn evidence(input: &Value) -> Result<Value, OrganelleError> {
         }
         (None, None) => None,
     };
-    let a = pos(&input["alpha"], "alpha")?;
-    let b = pos(&input["beta"], "beta")?;
-    let fields = input["fields"]
-        .as_array()
-        .ok_or_else(|| err("fields: array required"))?;
+    let a = pos(field(input, "alpha")?, "alpha")?;
+    let b = pos(field(input, "beta")?, "beta")?;
+    let fields = field(input, "fields")?.as_array().ok_or_else(|| {
+        err(format!(
+            "fields: expected array, got {}",
+            shape(&input["fields"])
+        ))
+    })?;
     if fields.is_empty() || fields.len() > 100_000 {
         return Err(err("fields: 1..=100000 required"));
     }
@@ -307,19 +364,37 @@ pub fn evidence(input: &Value) -> Result<Value, OrganelleError> {
     let mut log_lr = 0.0f64;
     let mut rows = Vec::with_capacity(fields.len());
     let mut seen = std::collections::HashSet::new();
-    for f in fields {
-        check_fields(f, &["name", "m", "u", "agree"])?;
-        let name = f["name"]
-            .as_str()
-            .ok_or_else(|| err("fields[].name: string required"))?;
+    for (fi, f) in fields.iter().enumerate() {
+        check_fields_at(f, &["name", "m", "u", "agree"], &format!("fields[{fi}]"))?;
+        let name_v = field(f, "name")
+            .map_err(|_| err(format!("fields[{fi}].name: missing required field")))?;
+        let name = name_v.as_str().ok_or_else(|| {
+            err(format!(
+                "fields[{fi}].name: expected string, got {}",
+                shape(name_v)
+            ))
+        })?;
         if !canonical(name) || !seen.insert(name.to_string()) {
-            return Err(err("fields[].name: non-blank, unpadded, unique required"));
+            return Err(err(format!(
+                "fields[{fi}].name: non-blank, unpadded, unique, no invisible required"
+            )));
         }
-        let m = prob(&f["m"], "fields[].m")?;
-        let u = prob(&f["u"], "fields[].u")?;
-        let agree = f["agree"]
-            .as_bool()
-            .ok_or_else(|| err("fields[].agree: boolean required"))?;
+        let m = prob(
+            field(f, "m").map_err(|_| err(format!("fields[{fi}].m: missing required field")))?,
+            &format!("fields[{fi}].m"),
+        )?;
+        let u = prob(
+            field(f, "u").map_err(|_| err(format!("fields[{fi}].u: missing required field")))?,
+            &format!("fields[{fi}].u"),
+        )?;
+        let agree_v = field(f, "agree")
+            .map_err(|_| err(format!("fields[{fi}].agree: missing required field")))?;
+        let agree = agree_v.as_bool().ok_or_else(|| {
+            err(format!(
+                "fields[{fi}].agree: expected boolean, got {}",
+                shape(agree_v)
+            ))
+        })?;
         let lr = if agree { m / u } else { (1.0 - m) / (1.0 - u) };
         if !lr.is_finite() {
             return Err(err("fields[]: likelihood ratio overflow"));
@@ -378,8 +453,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "beta-record-linkage".to_string(), codon: "sa".to_string(),
         version: "1.0.0".to_string(), description: "Sadinle beta record linkage conjugate core: Beta posterior/predictive/credible interval, beta-binomial marginal, m/u field evidence".to_string(),
-        contracts: vec![Contract { op: "posterior".to_string(), description: "Beta-Bernoulli conjugate posterior with credible interval and predictive".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["alpha","beta","matches","nonmatches"],"properties":{"alpha":{"type":"number","minimum":0},"beta":{"type":"number","minimum":0},"matches":{"type":"integer","minimum":0,"maximum":9007199254740992u64},"nonmatches":{"type":"integer","minimum":0,"maximum":9007199254740992u64},"level":{"type":"number","minimum":0,"maximum":1,"default":0.95}}}), mutation_class: None, required_capability: None },
-            Contract { op: "evidence".to_string(), description: "Field m/u likelihood ratio against beta prior predictive + beta-binomial batch marginal".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["alpha","beta","fields"],"properties":{"alpha":{"type":"number","minimum":0},"beta":{"type":"number","minimum":0},"fields":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["name","m","u","agree"],"properties":{"name":{"type":"string","minLength":1,"maxLength":4096},"m":{"type":"number","minimum":0,"maximum":1},"u":{"type":"number","minimum":0,"maximum":1},"agree":{"type":"boolean"}}}},"trials":{"type":"integer","minimum":0,"maximum":9007199254740992u64},"batch_matches":{"type":"integer","minimum":0,"maximum":9007199254740992u64}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "posterior".to_string(), description: "Beta-Bernoulli conjugate posterior with credible interval and predictive".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["alpha","beta","matches","nonmatches"],"properties":{"alpha":{"description":"finite > 0","type":"number","minimum":0},"beta":{"description":"finite > 0","type":"number","minimum":0},"matches":{"type":"integer","minimum":0,"maximum":9007199254740992u64},"nonmatches":{"type":"integer","minimum":0,"maximum":9007199254740992u64},"level":{"description":"(0,1) exclusive","type":"number","minimum":0,"maximum":1,"default":0.95}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+            Contract { op: "evidence".to_string(), description: "Field m/u likelihood ratio against beta prior predictive + beta-binomial batch marginal".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["alpha","beta","fields"],"properties":{"alpha":{"description":"finite > 0","type":"number","minimum":0},"beta":{"description":"finite > 0","type":"number","minimum":0},"fields":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["name","m","u","agree"],"properties":{"name":{"description":"unique canonical name, no control/invisible; total name text <= 10000000 bytes","type":"string","minLength":1,"maxLength":4096},"m":{"description":"(0,1) exclusive","type":"number","minimum":0,"maximum":1},"u":{"description":"(0,1) exclusive","type":"number","minimum":0,"maximum":1},"agree":{"type":"boolean"}}}},"trials":{"description":"trials and batch_matches must be given together, batch_matches <= trials","type":"integer","minimum":0,"maximum":9007199254740992u64},"batch_matches":{"type":"integer","minimum":0,"maximum":9007199254740992u64}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

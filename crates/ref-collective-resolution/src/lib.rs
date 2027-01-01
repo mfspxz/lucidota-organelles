@@ -20,13 +20,71 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+/// Wave140: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave140: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
+        }
+    }
+    Ok(())
+}
+fn check_fields_at(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{what}: expected object, got {}", shape(input))))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("{what}: unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -68,10 +126,7 @@ fn ident_ok(s: &str) -> bool {
     !s.trim().is_empty()
         && s.trim() == s
         && s.chars().count() <= 4096
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-        })
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 // Wave110: objective sums in plain f64 rounded 1 + 1e-17 to 1.0, so the
 // fewer-merges tie-break chose a strictly worse partition and margin
@@ -102,9 +157,12 @@ fn parse_op(input: &Value, allow_clusters: bool) -> Result<Problem, OrganelleErr
     } else {
         check_fields(input, &["records", "pairs"])?;
     }
-    let recs = input["records"]
-        .as_array()
-        .ok_or_else(|| err("records: array required"))?;
+    let recs = field(input, "records")?.as_array().ok_or_else(|| {
+        err(format!(
+            "records: expected array, got {}",
+            shape(&input["records"])
+        ))
+    })?;
     if recs.is_empty() || recs.len() > MAX_N {
         return Err(err(format!(
             "records: 1..={MAX_N} required (exact enumeration bound)"
@@ -112,14 +170,14 @@ fn parse_op(input: &Value, allow_clusters: bool) -> Result<Problem, OrganelleErr
     }
     let mut records = Vec::with_capacity(recs.len());
     let mut idx: HashMap<String, usize> = HashMap::new();
-    for r in recs {
+    for (ri, r) in recs.iter().enumerate() {
         let s = r
             .as_str()
-            .ok_or_else(|| err("records[]: string required"))?;
+            .ok_or_else(|| err(format!("records[{ri}]: expected string, got {}", shape(r))))?;
         if !ident_ok(s) || idx.contains_key(s) {
-            return Err(err(
-                "records[]: non-blank unpadded unique <=4096 chars, no control characters required",
-            ));
+            return Err(err(format!(
+                "records[{ri}]: non-blank unpadded unique <=4096 chars, no control/invisible characters required"
+            )));
         }
         idx.insert(s.to_string(), records.len());
         records.push(s.to_string());
@@ -127,41 +185,58 @@ fn parse_op(input: &Value, allow_clusters: bool) -> Result<Problem, OrganelleErr
     let n = records.len();
     let mut w = vec![vec![0.0f64; n]; n];
     let mut given = Vec::new();
-    let pairs = input["pairs"]
-        .as_array()
-        .ok_or_else(|| err("pairs: array required"))?;
+    let pairs = field(input, "pairs")?.as_array().ok_or_else(|| {
+        err(format!(
+            "pairs: expected array, got {}",
+            shape(&input["pairs"])
+        ))
+    })?;
     if pairs.len() > 100_000 {
         return Err(err("pairs: exceeds 100000 entries"));
     }
     let mut raw: Vec<(usize, usize, f64)> = Vec::new();
-    for p in pairs {
-        check_fields(p, &["a", "b", "weight"])?;
+    for (pi, p) in pairs.iter().enumerate() {
+        check_fields_at(p, &["a", "b", "weight"], &format!("pairs[{pi}]"))?;
         // Wave110: oversized endpoints were hashed for lookup uncapped.
         for end in ["a", "b"] {
             if p[end].as_str().is_some_and(|s| s.chars().count() > 4096) {
-                return Err(err("pairs[] endpoints: <=4096 chars required"));
+                return Err(err(format!("pairs[{pi}].{end}: <=4096 chars required")));
             }
         }
-        let a = p["a"]
-            .as_str()
-            .and_then(|s| idx.get(s))
-            .ok_or_else(|| err("pairs[].a: known record required"))?;
-        let b = p["b"]
-            .as_str()
-            .and_then(|s| idx.get(s))
-            .ok_or_else(|| err("pairs[].b: known record required"))?;
+        let a_v =
+            field(p, "a").map_err(|_| err(format!("pairs[{pi}].a: missing required field")))?;
+        let a = a_v.as_str().and_then(|s| idx.get(s)).ok_or_else(|| {
+            err(format!(
+                "pairs[{pi}].a: expected known record string, got {}",
+                shape(a_v)
+            ))
+        })?;
+        let b_v =
+            field(p, "b").map_err(|_| err(format!("pairs[{pi}].b: missing required field")))?;
+        let b = b_v.as_str().and_then(|s| idx.get(s)).ok_or_else(|| {
+            err(format!(
+                "pairs[{pi}].b: expected known record string, got {}",
+                shape(b_v)
+            ))
+        })?;
         if a == b {
-            return Err(err("pairs[]: a != b required"));
+            return Err(err(format!("pairs[{pi}]: a != b required")));
         }
-        let weight = exact(&p["weight"])
-            .ok_or_else(|| err("pairs[].weight: numeric (integers <=2^53) required"))?;
+        let w_v = field(p, "weight")
+            .map_err(|_| err(format!("pairs[{pi}].weight: missing required field")))?;
+        let weight = exact(w_v).ok_or_else(|| {
+            err(format!(
+                "pairs[{pi}].weight: expected numeric (integers <=2^53), got {}",
+                shape(w_v)
+            ))
+        })?;
         if !weight.is_finite() {
-            return Err(err("pairs[].weight: finite required"));
+            return Err(err(format!("pairs[{pi}].weight: finite required")));
         }
         let weight = nz(weight);
         let (a, b) = if a < b { (*a, *b) } else { (*b, *a) };
         if given.iter().any(|&(x, y, _)| x == a && y == b) {
-            return Err(err("pairs[]: duplicate pair"));
+            return Err(err(format!("pairs[{pi}]: duplicate pair")));
         }
         given.push((a, b, weight));
         raw.push((a, b, weight));
@@ -292,32 +367,38 @@ pub fn resolve(input: &Value) -> Result<Value, OrganelleError> {
 pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     // clusters shape validated before records/pairs (no masking)
     check_fields(input, &["records", "pairs", "clusters"])?;
-    let clusters = input["clusters"]
-        .as_array()
-        .ok_or_else(|| err("clusters: array required"))?;
+    let clusters = field(input, "clusters")?.as_array().ok_or_else(|| {
+        err(format!(
+            "clusters: expected array, got {}",
+            shape(&input["clusters"])
+        ))
+    })?;
     if clusters.len() > 100_000 {
         return Err(err("clusters: exceeds 100000 entries"));
     }
     // Wave110: total members unbounded; every member was ident-checked
     // before duplicate/coverage detection could fire.
     let mut total_members = 0usize;
-    for c in clusters {
+    for (ci, c) in clusters.iter().enumerate() {
         let members = c
             .as_array()
-            .ok_or_else(|| err("clusters[]: array required"))?;
+            .ok_or_else(|| err(format!("clusters[{ci}]: expected array, got {}", shape(c))))?;
         if members.is_empty() {
-            return Err(err("clusters[]: non-empty required"));
+            return Err(err(format!("clusters[{ci}]: non-empty required")));
         }
         total_members = total_members.saturating_add(members.len());
         if total_members > 100_000 {
             return Err(err("clusters: total members exceeds 100000"));
         }
-        for m in members {
-            let s = m
-                .as_str()
-                .ok_or_else(|| err("clusters[][]: string required"))?;
+        for (mi, m) in members.iter().enumerate() {
+            let s = m.as_str().ok_or_else(|| {
+                err(format!(
+                    "clusters[{ci}][{mi}]: expected string, got {}",
+                    shape(m)
+                ))
+            })?;
             if !ident_ok(s) {
-                return Err(err("clusters[][]: known record required"));
+                return Err(err(format!("clusters[{ci}][{mi}]: known record required")));
             }
         }
     }
@@ -330,15 +411,18 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
         if members.is_empty() {
             return Err(err("clusters[]: non-empty required"));
         }
-        for m in members {
-            let s = m
-                .as_str()
-                .ok_or_else(|| err("clusters[][]: string required"))?;
+        for (mi, m) in members.iter().enumerate() {
+            let s = m.as_str().ok_or_else(|| {
+                err(format!(
+                    "clusters[{ci}][{mi}]: expected string, got {}",
+                    shape(m)
+                ))
+            })?;
             let i = p
                 .records
                 .iter()
                 .position(|r| r == s)
-                .ok_or_else(|| err("clusters[][]: known record required"))?;
+                .ok_or_else(|| err(format!("clusters[{ci}][{mi}]: known record required")))?;
             if assign[i] != usize::MAX {
                 return Err(err("clusters: record in two clusters"));
             }
@@ -388,8 +472,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "collective-resolution".to_string(), codon: "co".to_string(),
         version: "1.0.0".to_string(), description: "Graph-based collective entity resolution: exact MAP partition (correlation clustering) over pairwise log-odds, n<=11".to_string(),
-        contracts: vec![Contract { op: "resolve".to_string(), description: "Exact optimal partition maximizing intra-cluster log-odds".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records","pairs"],"properties":{"records":{"type":"array","minItems":1,"maxItems":11,"items":{"type":"string","minLength":1,"maxLength":4096}},"pairs":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["a","b","weight"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096},"weight":{"type":"number"}}}}}}), mutation_class: None, required_capability: None },
-            Contract { op: "score".to_string(), description: "Score a proposed partition and its gap to the exact optimum".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records","pairs","clusters"],"properties":{"records":{"type":"array","minItems":1,"maxItems":11,"items":{"type":"string","minLength":1,"maxLength":4096}},"pairs":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["a","b","weight"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096},"weight":{"type":"number"}}}},"clusters":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":11,"items":{"type":"string","minLength":1,"maxLength":4096}}}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "resolve".to_string(), description: "Exact optimal partition maximizing intra-cluster log-odds".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records","pairs"],"properties":{"records":{"description":"unique canonical record ids (non-blank unpadded, no control/invisible)","type":"array","minItems":1,"maxItems":11,"items":{"type":"string","minLength":1,"maxLength":4096}},"pairs":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["a","b","weight"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096},"weight":{"description":"finite, integers within 2^53; pairs are a!=b and duplicate-free","type":"number"}}}}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+            Contract { op: "score".to_string(), description: "Score a proposed partition and its gap to the exact optimum".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records","pairs","clusters"],"properties":{"records":{"description":"unique canonical record ids (non-blank unpadded, no control/invisible)","type":"array","minItems":1,"maxItems":11,"items":{"type":"string","minLength":1,"maxLength":4096}},"pairs":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["a","b","weight"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096},"weight":{"description":"finite, integers within 2^53; pairs are a!=b and duplicate-free","type":"number"}}}},"clusters":{"description":"partition that must cover every record exactly once","type":"array","maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":11,"items":{"type":"string","minLength":1,"maxLength":4096}}}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

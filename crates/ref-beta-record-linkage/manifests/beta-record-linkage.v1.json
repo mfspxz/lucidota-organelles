@@ -13,15 +13,18 @@
         "additionalProperties": false,
         "properties": {
           "alpha": {
+            "description": "finite > 0",
             "minimum": 0,
             "type": "number"
           },
           "beta": {
+            "description": "finite > 0",
             "minimum": 0,
             "type": "number"
           },
           "level": {
             "default": 0.95,
+            "description": "(0,1) exclusive",
             "maximum": 1,
             "minimum": 0,
             "type": "number"
@@ -45,6 +48,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "posterior"
     },
     {
@@ -53,6 +57,7 @@
         "additionalProperties": false,
         "properties": {
           "alpha": {
+            "description": "finite > 0",
             "minimum": 0,
             "type": "number"
           },
@@ -62,6 +67,7 @@
             "type": "integer"
           },
           "beta": {
+            "description": "finite > 0",
             "minimum": 0,
             "type": "number"
           },
@@ -73,16 +79,19 @@
                   "type": "boolean"
                 },
                 "m": {
+                  "description": "(0,1) exclusive",
                   "maximum": 1,
                   "minimum": 0,
                   "type": "number"
                 },
                 "name": {
+                  "description": "unique canonical name, no control/invisible; total name text <= 10000000 bytes",
                   "maxLength": 4096,
                   "minLength": 1,
                   "type": "string"
                 },
                 "u": {
+                  "description": "(0,1) exclusive",
                   "maximum": 1,
                   "minimum": 0,
                   "type": "number"
@@ -101,6 +110,7 @@
             "type": "array"
           },
           "trials": {
+            "description": "trials and batch_matches must be given together, batch_matches <= trials",
             "maximum": 9007199254740992,
             "minimum": 0,
             "type": "integer"
@@ -113,6 +123,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "evidence"
     }
   ],

@@ -14,11 +14,13 @@
         "properties": {
           "alpha": {
             "default": 0.1,
+            "description": "finite > 0",
             "minimum": 0,
             "type": "number"
           },
           "beta": {
             "default": 1.0,
+            "description": "finite > 0",
             "minimum": 0,
             "type": "number"
           },
@@ -27,6 +29,7 @@
               "additionalProperties": false,
               "properties": {
                 "from": {
+                  "description": "canonical node id, no control/invisible; total node text <= 10000000 bytes",
                   "maxLength": 4096,
                   "minLength": 1,
                   "type": "string"
@@ -38,6 +41,7 @@
                 },
                 "weight": {
                   "default": 1.0,
+                  "description": "finite > 0",
                   "minimum": 0,
                   "type": "number"
                 }
@@ -53,6 +57,7 @@
             "type": "array"
           },
           "nodes": {
+            "description": "unique canonical node ids",
             "items": {
               "maxLength": 4096,
               "minLength": 1,
@@ -67,6 +72,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "centrality"
     },
     {
@@ -76,11 +82,13 @@
         "properties": {
           "alpha": {
             "default": 0.1,
+            "description": "finite > 0",
             "minimum": 0,
             "type": "number"
           },
           "beta": {
             "default": 1.0,
+            "description": "finite > 0",
             "minimum": 0,
             "type": "number"
           },
@@ -89,6 +97,7 @@
               "additionalProperties": false,
               "properties": {
                 "from": {
+                  "description": "canonical node id, no control/invisible; total node text <= 10000000 bytes",
                   "maxLength": 4096,
                   "minLength": 1,
                   "type": "string"
@@ -100,6 +109,7 @@
                 },
                 "weight": {
                   "default": 1.0,
+                  "description": "finite > 0",
                   "minimum": 0,
                   "type": "number"
                 }
@@ -115,6 +125,7 @@
             "type": "array"
           },
           "nodes": {
+            "description": "unique canonical node ids",
             "items": {
               "maxLength": 4096,
               "minLength": 1,
@@ -129,6 +140,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "spectral_radius"
     }
   ],

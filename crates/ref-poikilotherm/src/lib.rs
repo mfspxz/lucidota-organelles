@@ -40,7 +40,13 @@ fn exact_f64(v: &Value) -> Option<f64> {
     v.as_f64().filter(|f| f.is_finite())
 }
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact_f64(v).ok_or_else(|| {
+        err(format!(
+            "{key}: expected finite number (integers within 2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -59,23 +65,67 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+/// Wave140: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave140: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 /// Wave107: canonical identity (non-blank unpadded, <=4096 chars, no
 /// control/invisible/bidi lookalikes).
 #[allow(dead_code)]
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
@@ -343,7 +393,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(v) => v
                     .as_i64()
                     .filter(|n| (2..=1_000_000).contains(n))
-                    .ok_or_else(|| err("samples must be an integer in [2, 1000000]"))?,
+                    .ok_or_else(|| {
+                        err(format!(
+                            "samples: expected integer in [2, 1000000], got {}",
+                            shape(v)
+                        ))
+                    })?,
             };
             let temp_c = num(input, "temp_c")?;
             if temp_c < -273.15 {
@@ -385,22 +440,22 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "rate".to_string(),
                 description: "Developmental rate at temp_k".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"temp_k":{"type":"number","minimum":0},"rho_25":{"type":"number","minimum":0,"default":1},"delta_h_activation":{"type":"number","default":12000},"t_low":{"type":"number","minimum":0,"default":283.15},"t_high":{"type":"number","minimum":0,"default":307.15},"delta_h_low":{"type":"number","default":-45000},"delta_h_high":{"type":"number","default":65000},"r_cal":{"type":"number","minimum":0,"default":1.987}},"required":["temp_k"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"temp_k":{"description":"temp_k > 0 for rate","type":"number","minimum":0},"rho_25":{"type":"number","minimum":0,"default":1},"delta_h_activation":{"type":"number","default":12000},"t_low":{"description":"0 < t_low < t_high for rate","type":"number","minimum":0,"default":283.15},"t_high":{"type":"number","minimum":0,"default":307.15},"delta_h_low":{"type":"number","default":-45000},"delta_h_high":{"type":"number","default":65000},"r_cal":{"description":"r_cal > 0","type":"number","minimum":0,"default":1.987}},"required":["temp_k"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "activity".to_string(),
                 description: "Normalized activity gate 0..1".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"temp_c":{"type":"number","minimum":-273.15},"low_c":{"type":"number","minimum":-273.15,"default":5},"high_c":{"type":"number","minimum":-273.15,"default":40},"samples":{"type":"integer","minimum":2,"maximum":1000000,"default":141},"rho_25":{"type":"number","minimum":0,"default":1},"delta_h_activation":{"type":"number","default":12000},"delta_h_low":{"type":"number","default":-45000},"delta_h_high":{"type":"number","default":65000},"r_cal":{"type":"number","minimum":0,"default":1.987}},"required":["temp_c"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"temp_c":{"type":"number","minimum":-273.15},"low_c":{"type":"number","minimum":-273.15,"default":5},"high_c":{"type":"number","minimum":-273.15,"default":40},"samples":{"type":"integer","minimum":2,"maximum":1000000,"default":141},"rho_25":{"type":"number","minimum":0,"default":1},"delta_h_activation":{"type":"number","default":12000},"delta_h_low":{"type":"number","default":-45000},"delta_h_high":{"type":"number","default":65000},"r_cal":{"description":"r_cal > 0","type":"number","minimum":0,"default":1.987}},"required":["temp_c"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "c_to_k".to_string(),
                 description: "Celsius to Kelvin".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"celsius":{"type":"number","minimum":-273.15}},"required":["celsius"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

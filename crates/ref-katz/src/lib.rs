@@ -24,13 +24,66 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
+/// Wave140: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave140: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
-    let o = input
-        .as_object()
-        .ok_or_else(|| err("input object required"))?;
+    check_fields_at(input, allowed, "input")
+}
+fn check_fields_at(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let o = input.as_object().ok_or_else(|| {
+        err(format!(
+            "{what}: expected object input, got {}",
+            shape(input)
+        ))
+    })?;
     for k in o.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("{what}: unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -38,13 +91,13 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
 fn node_str<'a>(v: &'a Value, what: &str) -> Result<&'a str, OrganelleError> {
     let s = v
         .as_str()
-        .ok_or_else(|| err(format!("{what}: string required")))?;
+        .ok_or_else(|| err(format!("{what}: expected string, got {}", shape(v))))?;
     // Canonical identity (Wave108): bidi/invisible lookalikes were
     // distinct node identities.
     if s.is_empty()
         || s.trim() != s
         || s.chars().count() > 4096
-        || s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+        || s.chars().any(|c| c.is_control() || is_invisible(c))
     {
         return Err(err(format!(
             "{what}: non-blank, unpadded, <=4096 chars, no control/invisible/bidi characters required"
@@ -63,9 +116,12 @@ struct Graph {
     wmax: f64,
 }
 fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
-    let edges = input["edges"]
-        .as_array()
-        .ok_or_else(|| err("edges: array required"))?;
+    let edges = field(input, "edges")?.as_array().ok_or_else(|| {
+        err(format!(
+            "edges: expected array, got {}",
+            shape(&input["edges"])
+        ))
+    })?;
     if edges.is_empty() || edges.len() > 100_000 {
         return Err(err("edges: 1..=100000 required"));
     }
@@ -81,33 +137,43 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     };
     let mut set: BTreeSet<String> = BTreeSet::new();
     if let Some(ns) = input.get("nodes") {
-        let ns = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
+        let ns = ns
+            .as_array()
+            .ok_or_else(|| err(format!("nodes: expected array, got {}", shape(ns))))?;
         if ns.len() > 100_000 {
             return Err(err("nodes: <=100000 required"));
         }
-        for n in ns {
-            budget(node_str(n, "nodes[]")?)?;
-            if !set.insert(node(n, "nodes[]")?) {
-                return Err(err("nodes[]: duplicates not allowed"));
+        for (ni, n) in ns.iter().enumerate() {
+            budget(node_str(n, &format!("nodes[{ni}]"))?)?;
+            if !set.insert(node(n, &format!("nodes[{ni}]"))?) {
+                return Err(err(format!("nodes[{ni}]: duplicates not allowed")));
             }
         }
     }
     let mut wmap: BTreeMap<(String, String), f64> = BTreeMap::new();
-    for e in edges {
-        check_fields(e, &["from", "to", "weight"])?;
-        budget(node_str(&e["from"], "edges[].from")?)?;
-        budget(node_str(&e["to"], "edges[].to")?)?;
-        let f = node(&e["from"], "edges[].from")?;
-        let t = node(&e["to"], "edges[].to")?;
+    for (ei, e) in edges.iter().enumerate() {
+        check_fields_at(e, &["from", "to", "weight"], &format!("edges[{ei}]"))?;
+        let from_v = field(e, "from")
+            .map_err(|_| err(format!("edges[{ei}].from: missing required field")))?;
+        let to_v =
+            field(e, "to").map_err(|_| err(format!("edges[{ei}].to: missing required field")))?;
+        budget(node_str(from_v, &format!("edges[{ei}].from"))?)?;
+        budget(node_str(to_v, &format!("edges[{ei}].to"))?)?;
+        let f = node(from_v, &format!("edges[{ei}].from"))?;
+        let t = node(to_v, &format!("edges[{ei}].to"))?;
         if f == t {
-            return Err(err("edges[]: from != to required"));
+            return Err(err(format!("edges[{ei}]: from != to required")));
         }
         let w = match e.get("weight") {
             Some(v) => {
-                let w = exact(v)
-                    .ok_or_else(|| err("edges[].weight: numeric (integers <=2^53) required"))?;
+                let w = exact(v).ok_or_else(|| {
+                    err(format!(
+                        "edges[{ei}].weight: expected numeric (integers <=2^53), got {}",
+                        shape(v)
+                    ))
+                })?;
                 if !w.is_finite() || w <= 0.0 {
-                    return Err(err("edges[].weight: >0 finite required"));
+                    return Err(err(format!("edges[{ei}].weight: >0 finite required")));
                 }
                 w
             }
@@ -118,7 +184,7 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
         let summed = wmap.entry((f, t)).or_insert(0.0);
         *summed += w;
         if !summed.is_finite() {
-            return Err(err("edges[]: summed weight overflow"));
+            return Err(err(format!("edges[{ei}]: summed weight overflow")));
         }
     }
     if set.len() > 100_000 {
@@ -154,21 +220,26 @@ fn exact(v: &Value) -> Option<f64> {
 }
 fn validate_nodes_shape(input: &Value) -> Result<(), OrganelleError> {
     if let Some(ns) = input.get("nodes") {
-        let ns = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
+        let ns = ns
+            .as_array()
+            .ok_or_else(|| err(format!("nodes: expected array, got {}", shape(ns))))?;
         if ns.len() > 100_000 {
             return Err(err("nodes: <=100000 required"));
         }
-        for n in ns {
-            node(n, "nodes[]")?;
+        for (ni, n) in ns.iter().enumerate() {
+            node(n, &format!("nodes[{ni}]"))?;
         }
     }
     Ok(())
 }
 fn positive(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
     let x = match input.get(key) {
-        Some(v) => {
-            exact(v).ok_or_else(|| err(format!("{key}: numeric (integers <=2^53) required")))?
-        }
+        Some(v) => exact(v).ok_or_else(|| {
+            err(format!(
+                "{key}: expected numeric (integers <=2^53), got {}",
+                shape(v)
+            ))
+        })?,
         None => default,
     };
     if !x.is_finite() || x <= 0.0 {
@@ -356,8 +427,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "katz".to_string(), codon: "kz".to_string(),
         version: "1.0.0".to_string(), description: "Katz centrality full infinite series (fail-closed alpha*sigma_max bound) + spectral radius estimate".to_string(),
-        contracts: vec![Contract { op: "centrality".to_string(), description: "Katz x = alpha A^T x + beta, all walks attenuated, residual reported".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["from","to"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096},"weight":{"type":"number","minimum":0,"default":1.0}}}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"alpha":{"type":"number","minimum":0,"default":0.1},"beta":{"type":"number","minimum":0,"default":1.0}}}), mutation_class: None, required_capability: None },
-            Contract { op: "spectral_radius".to_string(), description: "rho(A) by power iteration with converged flag, plus sigma_max sufficient alpha bound".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["from","to"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096},"weight":{"type":"number","minimum":0,"default":1.0}}}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"alpha":{"type":"number","minimum":0,"default":0.1},"beta":{"type":"number","minimum":0,"default":1.0}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "centrality".to_string(), description: "Katz x = alpha A^T x + beta, all walks attenuated, residual reported".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["from","to"],"properties":{"from":{"description":"canonical node id, no control/invisible; total node text <= 10000000 bytes","type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096},"weight":{"description":"finite > 0","type":"number","minimum":0,"default":1.0}}}},"nodes":{"description":"unique canonical node ids","type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"alpha":{"description":"finite > 0","type":"number","minimum":0,"default":0.1},"beta":{"description":"finite > 0","type":"number","minimum":0,"default":1.0}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+            Contract { op: "spectral_radius".to_string(), description: "rho(A) by power iteration with converged flag, plus sigma_max sufficient alpha bound".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["from","to"],"properties":{"from":{"description":"canonical node id, no control/invisible; total node text <= 10000000 bytes","type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096},"weight":{"description":"finite > 0","type":"number","minimum":0,"default":1.0}}}},"nodes":{"description":"unique canonical node ids","type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"alpha":{"description":"finite > 0","type":"number","minimum":0,"default":0.1},"beta":{"description":"finite > 0","type":"number","minimum":0,"default":1.0}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

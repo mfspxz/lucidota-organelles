@@ -13,6 +13,7 @@
         "additionalProperties": false,
         "properties": {
           "phase": {
+            "description": "positive integer",
             "minimum": 1,
             "type": "integer"
           },
@@ -27,6 +28,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "broadcast"
     },
     {
@@ -41,6 +43,7 @@
               },
               "type": "array"
             },
+            "description": "canonical integer node-id keys within +/-(2^53-1), symmetric adjacency, no self-loops, total adjacency <= 100000, work budget ((nodes+edges)*8*phases) <= 10000000",
             "type": "object"
           },
           "phases": {
@@ -50,6 +53,7 @@
             "type": "integer"
           },
           "seed": {
+            "description": "integer seed",
             "type": "integer"
           }
         },
@@ -59,6 +63,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "mis"
     }
   ],

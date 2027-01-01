@@ -13,13 +13,60 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+/// Wave140: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave140: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -39,10 +86,12 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    {
+        let v = field(input, key)?;
+        v.as_f64()
+            .filter(|f| f.is_finite())
+            .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
+    }
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -262,8 +311,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "broadcast" => {
             check_fields(input, &["phase", "step"])?;
             Ok(serde_json::json!({"p": broadcast_probability(
-                input["phase"].as_i64().ok_or_else(|| err("phase required"))?,
-                input["step"].as_i64().ok_or_else(|| err("step required"))?)?}))
+                field(input, "phase")?.as_i64().ok_or_else(|| err(format!("phase: expected integer, got {}", shape(&input["phase"]))))?,
+                field(input, "step")?.as_i64().ok_or_else(|| err(format!("step: expected integer, got {}", shape(&input["step"]))))?)?}))
         }
         "mis" => {
             check_fields(input, &["graph", "seed", "phases"])?;
@@ -271,17 +320,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // graph/seed errors.
             let phases = match input.get("phases") {
                 None => 8,
-                Some(v) => v.as_i64().ok_or_else(|| err("phases must be an integer"))?,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| err(format!("phases: expected integer, got {}", shape(v))))?,
             };
             if !(0..=1024).contains(&phases) {
                 return Err(err("phases must be in 0..=1024"));
             }
-            let graph = input["graph"]
-                .as_object()
-                .ok_or_else(|| err("graph object required"))?;
-            let seed = input["seed"]
-                .as_i64()
-                .ok_or_else(|| err("seed required (integer; Python str/None seeds rejected)"))?;
+            let graph = field(input, "graph")?.as_object().ok_or_else(|| {
+                err(format!(
+                    "graph: expected object, got {}",
+                    shape(&input["graph"])
+                ))
+            })?;
+            let seed = field(input, "seed")?.as_i64().ok_or_else(|| {
+                err(format!(
+                    "seed: expected integer, got {}",
+                    shape(&input["seed"])
+                ))
+            })?;
             if graph.len() > 100_000 {
                 return Err(err("graph exceeds 100000 nodes"));
             }
@@ -324,16 +381,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("node ids must be canonical integers"));
                 }
                 nodes.push(n);
-                let arr = v
-                    .as_array()
-                    .ok_or_else(|| err("adjacency arrays required"))?;
+                let arr = v.as_array().ok_or_else(|| {
+                    err(format!(
+                        "graph[{k:?}]: expected adjacency array, got {}",
+                        shape(v)
+                    ))
+                })?;
                 total_edges = total_edges.saturating_add(arr.len());
                 if total_edges > 100_000 {
                     return Err(err("adjacency exceeds 100000 entries"));
                 }
                 let mut s = PyIntSet::new();
-                for x in arr {
-                    let x = x.as_i64().ok_or_else(|| err("integer node ids required"))?;
+                for (ai, x) in arr.iter().enumerate() {
+                    let x = x.as_i64().ok_or_else(|| {
+                        err(format!(
+                            "graph[{k:?}][{ai}]: expected integer node id, got {}",
+                            shape(x)
+                        ))
+                    })?;
                     if x.unsigned_abs() > 9_007_199_254_740_991 {
                         return Err(err("node ids must be within +/-(2^53-1)"));
                     }
@@ -425,7 +490,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             out.sort();
             Ok(serde_json::json!({"leaders": out, "n_leaders": out.len()}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -434,8 +502,8 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "leader-election".to_string(), codon: "le".to_string(),
         version: "1.0.0".to_string(), description: "Reference distributed leader election organelle (ALGOS distributed_leader_election.py port)".to_string(),
-        contracts: vec![Contract { op: "broadcast".to_string(), description: "Broadcast probability 1/2^(phase-step)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["phase","step"],"properties":{"phase":{"type":"integer","minimum":1},"step":{"type":"integer","minimum":1}}}), mutation_class: None, required_capability: None },
-Contract { op: "mis".to_string(), description: "Randomized maximal independent set, integer nodes, CPython set order".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["graph","seed"],"properties":{"graph":{"type":"object","additionalProperties":{"type":"array","items":{"type":"integer"}}},"seed":{"type":"integer"},"phases":{"type":"integer","minimum":0,"maximum":1024,"default":8}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "broadcast".to_string(), description: "Broadcast probability 1/2^(phase-step)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["phase","step"],"properties":{"phase":{"description":"positive integer","type":"integer","minimum":1},"step":{"type":"integer","minimum":1}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "mis".to_string(), description: "Randomized maximal independent set, integer nodes, CPython set order".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["graph","seed"],"properties":{"graph":{"description":"canonical integer node-id keys within +/-(2^53-1), symmetric adjacency, no self-loops, total adjacency <= 100000, work budget ((nodes+edges)*8*phases) <= 10000000","type":"object","additionalProperties":{"type":"array","items":{"type":"integer"}}},"seed":{"description":"integer seed","type":"integer"},"phases":{"type":"integer","minimum":0,"maximum":1024,"default":8}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

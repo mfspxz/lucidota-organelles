@@ -27,6 +27,7 @@
                   "type": "string"
                 },
                 "weight": {
+                  "description": "finite, integers within 2^53; pairs are a!=b and duplicate-free",
                   "type": "number"
                 }
               },
@@ -41,6 +42,7 @@
             "type": "array"
           },
           "records": {
+            "description": "unique canonical record ids (non-blank unpadded, no control/invisible)",
             "items": {
               "maxLength": 4096,
               "minLength": 1,
@@ -57,6 +59,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "resolve"
     },
     {
@@ -65,6 +68,7 @@
         "additionalProperties": false,
         "properties": {
           "clusters": {
+            "description": "partition that must cover every record exactly once",
             "items": {
               "items": {
                 "maxLength": 4096,
@@ -93,6 +97,7 @@
                   "type": "string"
                 },
                 "weight": {
+                  "description": "finite, integers within 2^53; pairs are a!=b and duplicate-free",
                   "type": "number"
                 }
               },
@@ -107,6 +112,7 @@
             "type": "array"
           },
           "records": {
+            "description": "unique canonical record ids (non-blank unpadded, no control/invisible)",
             "items": {
               "maxLength": 4096,
               "minLength": 1,
@@ -124,6 +130,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "score"
     }
   ],

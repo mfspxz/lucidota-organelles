@@ -32,9 +32,11 @@
       "type": "number"
      },
      "seed": {
+      "description": "integer seed (i64/u64 range); required when the draw value is absent",
       "type": "integer"
      },
      "x": {
+      "description": "finite elements, integers within 2^53; x and g_best equal non-empty length where both present",
       "items": {
        "type": "number"
       },
@@ -49,6 +51,7 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "social"
   },
   {
@@ -67,6 +70,7 @@
       "type": "number"
      },
      "t": {
+      "description": "integer within 2^53",
       "minimum": 0,
       "type": "integer"
      },
@@ -81,6 +85,7 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "evasion_delta"
   },
   {
@@ -98,9 +103,11 @@
       "type": "number"
      },
      "seed": {
+      "description": "integer seed (i64/u64 range); required when the draw value is absent",
       "type": "integer"
      },
      "x": {
+      "description": "finite elements, integers within 2^53; x and g_best equal non-empty length where both present",
       "items": {
        "type": "number"
       },
@@ -115,6 +122,7 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "predator"
   },
   {
@@ -129,6 +137,7 @@
       "type": "number"
      },
      "x": {
+      "description": "finite elements, integers within 2^53; x and g_best equal non-empty length where both present",
       "items": {
        "type": "number"
       },
@@ -144,6 +153,7 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "clamp"
   }
  ],
