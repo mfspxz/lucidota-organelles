@@ -11,6 +11,7 @@
       "description": "Fast-path rule findings for a candidate",
       "input_schema": {
         "additionalProperties": false,
+        "description": "rule scan covers notes display_name family candidate_key; extended invisible identity rejected; substantive benchmark evidence suppresses fast-path findings",
         "properties": {
           "candidate": {
             "additionalProperties": false,
@@ -74,12 +75,14 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "enforce"
     },
     {
       "description": "Validate vendor classifications",
       "input_schema": {
         "additionalProperties": false,
+        "description": "duplicate candidate_key rejected; vendors aggregate budget 1000000 nodes 10000000 chars; extended invisible identity rejected",
         "properties": {
           "manifest": {
             "additionalProperties": false,
@@ -157,12 +160,14 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "validate_manifest"
     },
     {
       "description": "Build audit report (hits supplied)",
       "input_schema": {
         "additionalProperties": false,
+        "description": "local_hits capped at 100000; duplicate candidate_key rejected; substantive benchmark evidence suppresses fast-path findings; rule scan covers notes",
         "properties": {
           "created_at": {
             "maxLength": 4096,
@@ -252,6 +257,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "report"
     }
   ],

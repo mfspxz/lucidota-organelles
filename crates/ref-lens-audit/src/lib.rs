@@ -13,13 +13,60 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+/// Wave148: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave148: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -102,11 +149,7 @@ fn contains_ci(hay: &str, needle: &str) -> bool {
 fn identity_ok(s: &str) -> bool {
     // Wave109: control-only check let bidi/invisible lookalikes through
     // as distinct candidate/family/license identities.
-    s.chars().count() <= 4096
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-        })
+    s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 /// Iterative passthrough budget: nodes/depth/total string+key chars.
 fn budget_ok(v: &Value) -> bool {
@@ -176,6 +219,12 @@ fn substantive(v: &Value) -> bool {
     false
 }
 fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
+    if !candidate.is_object() {
+        return Err(err(format!(
+            "candidate must be an object, got {}",
+            shape(candidate)
+        )));
+    }
     check_fields(
         candidate,
         &[
@@ -190,8 +239,7 @@ fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
             "benchmark_required",
             "benchmark_evidence",
         ],
-    )
-    .map_err(|_| err("candidate must be an object with known fields only"))?;
+    )?;
     // field types/bounds (optionals included) before key/classification semantics
     for key in [
         "candidate_key",
@@ -204,7 +252,8 @@ fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
         if let Some(v) = candidate.get(key) {
             if !v.is_string() || !v.as_str().map(identity_ok).unwrap_or(false) {
                 return Err(err(format!(
-                    "{key} must be a string <=4096 chars, no control characters"
+                    "{key} must be a string <=4096 chars, no control characters, got {}",
+                    shape(v)
                 )));
             }
         }
@@ -226,13 +275,16 @@ fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
                 .map(|s| s.chars().count() > 1_000_000)
                 .unwrap_or(false)
         {
-            return Err(err("notes must be a string <= 1000000 chars"));
+            return Err(err(format!(
+                "notes must be a string <= 1000000 chars, got {}",
+                shape(v)
+            )));
         }
     }
     for key in ["fast_path_compatible", "benchmark_required"] {
         if let Some(v) = candidate.get(key) {
             if !v.is_boolean() {
-                return Err(err(format!("{key} must be a boolean")));
+                return Err(err(format!("{key} must be a boolean, got {}", shape(v))));
             }
         }
     }
@@ -240,9 +292,10 @@ fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
         match ev {
             Value::Null | Value::String(_) | Value::Array(_) | Value::Object(_) => {}
             _ => {
-                return Err(err(
-                    "benchmark_evidence must be a string, array, object, or null",
-                ))
+                return Err(err(format!(
+                    "benchmark_evidence must be a string, array, object, or null, got {}",
+                    shape(ev)
+                )))
             }
         }
         if !budget_ok(ev) {
@@ -250,6 +303,9 @@ fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
                 "benchmark_evidence exceeds budget (100000 nodes, depth 100, 1000000 chars)",
             ));
         }
+    }
+    for key in ["candidate_key", "classification"] {
+        field(candidate, key)?;
     }
     let key0 = candidate["candidate_key"].as_str().unwrap_or("");
     if key0.trim().is_empty() || key0.trim() != key0 {
@@ -263,26 +319,38 @@ fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
     let family = candidate["family"].as_str().unwrap_or("");
     let notes = candidate["notes"].as_str().unwrap_or("");
     // Wave109: scan covered key+family only; display_name evaded it.
+    // Wave148: notes evaded it too — a candidate described only in
+    // notes as standard LoRA/QLoRA was clean.
     let display = candidate["display_name"].as_str().unwrap_or("");
-    let kf = format!("{key} {family} {display}");
+    let kf = format!("{key} {family} {display} {notes}");
     // re standard.*lora|peft|qlora (case-insensitive, . excludes newline)
     let standard_lora = kf.to_lowercase().split('\n').any(|line| {
         line.find("standard")
             .map(|i| line[i..].contains("lora"))
             .unwrap_or(false)
     });
+    let evidence_missing = !substantive(&candidate["benchmark_evidence"]);
+    // Wave148: finding text says "unless benchmark proves hot-path
+    // safety" but fired even with substantive evidence present.
     if (standard_lora || contains_ci(&kf, "peft") || contains_ci(&kf, "qlora"))
         && (candidate["classification"].as_str() != Some("unsafe_for_fastpath")
             || candidate["fast_path_compatible"].as_bool().unwrap_or(false))
+        && evidence_missing
     {
         findings.push("STANDARD_LORA_RULE_VIOLATION: normal PEFT/QLoRA must be unsafe_for_fastpath unless benchmark proves hot-path safety".into());
     }
-    let evidence_missing = !substantive(&candidate["benchmark_evidence"]);
     // Wave109: fp-16/float16 spellings evaded the substring scan, and the
     // finding fired even with substantive evidence present.
-    if ["fp16", "fp-16", "float16", "fp32", "fp-32", "float32"]
+    // Wave148: fp_16/float_32 spellings and display_name evaded it;
+    // scan the same descriptive haystack with separators removed.
+    let squashed: String = kf
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    if ["fp16", "float16", "fp32", "float32", "halfprecision"]
         .iter()
-        .any(|p| contains_ci(notes, p))
+        .any(|p| squashed.contains(p))
         && candidate["fast_path_compatible"].as_bool().unwrap_or(false)
         && evidence_missing
     {
@@ -297,15 +365,21 @@ fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
     Ok(findings)
 }
 fn vendors(input: &Value) -> Result<&Vec<Value>, OrganelleError> {
-    check_fields(&input["manifest"], &["vendors", "fast_path_contract"])
-        .map_err(|_| err("manifest must be an object with known fields only"))?;
-    let manifest = input
-        .get("manifest")
-        .filter(|m| m.is_object())
-        .ok_or_else(|| err("manifest object required"))?;
-    let list = manifest["vendors"]
-        .as_array()
-        .ok_or_else(|| err("manifest.vendors array required"))?;
+    let manifest = field(input, "manifest")?;
+    if !manifest.is_object() {
+        return Err(err(format!(
+            "manifest must be an object, got {}",
+            shape(manifest)
+        )));
+    }
+    check_fields(manifest, &["vendors", "fast_path_contract"])?;
+    let vendors_v = field(manifest, "vendors")?;
+    let list = vendors_v.as_array().ok_or_else(|| {
+        err(format!(
+            "vendors must be an array, got {}",
+            shape(vendors_v)
+        ))
+    })?;
     if list.len() > 100_000 {
         return Err(err("manifest.vendors exceeds 100000 entries"));
     }
@@ -323,11 +397,11 @@ fn vendors(input: &Value) -> Result<&Vec<Value>, OrganelleError> {
         }
     }
     let mut seen = std::collections::HashSet::new();
-    for c in list {
-        enforce(c)?;
+    for (i, c) in list.iter().enumerate() {
+        enforce(c).map_err(|e| err(format!("vendors[{i}]: {}", e.message)))?;
         let k = c["candidate_key"].as_str().unwrap_or("");
         if !seen.insert(k.to_string()) {
-            return Err(err("duplicate candidate_key"));
+            return Err(err(format!("duplicate candidate_key {}", echo(k))));
         }
     }
     Ok(list)
@@ -337,8 +411,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "enforce" => {
             check_fields(input, &["candidate"])?;
             Ok(serde_json::json!({"findings":
-            enforce(input.get("candidate")
-                .ok_or_else(|| err("candidate required"))?)?}))
+            enforce(field(input, "candidate")?)?}))
         }
         "validate_manifest" => {
             check_fields(input, &["manifest"])?;
@@ -352,7 +425,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if let Some(v) = input.get(key) {
                     if !v.is_string() || !v.as_str().map(identity_ok).unwrap_or(false) {
                         return Err(err(format!(
-                            "{key} must be a string <=4096 chars, no control characters"
+                            "{key} must be a string <=4096 chars, no control characters, got {}",
+                            shape(v)
                         )));
                     }
                 }
@@ -360,9 +434,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let hits: &[Value] = match input.get("local_hits") {
                 None => &[],
                 Some(v) => {
-                    let a = v
-                        .as_array()
-                        .ok_or_else(|| err("local_hits must be an array"))?;
+                    let a = v.as_array().ok_or_else(|| {
+                        err(format!("local_hits must be an array, got {}", shape(v)))
+                    })?;
                     if a.len() > 100_000 {
                         return Err(err("local_hits exceeds 100000 entries"));
                     }
@@ -431,7 +505,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "Benchmark any adapter candidate before setting fast_path_compatible=true.",
                     "Build tiny Command Envelope Router backend before attempting general ternary LoRA."] }))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -447,22 +524,22 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "enforce".to_string(),
                 description: "Fast-path rule findings for a candidate".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["candidate"],"properties":{"candidate":{"type":"object","additionalProperties":false,"required":["candidate_key","classification"],"properties":{"candidate_key":{"type":"string","minLength":1,"maxLength":4096},"family":{"type":"string","minLength":1,"maxLength":4096},"display_name":{"type":"string","minLength":1,"maxLength":4096},"license_id":{"type":"string","minLength":1,"maxLength":4096},"source_uri":{"type":"string","minLength":1,"maxLength":4096},"notes":{"type":"string","maxLength":1000000},"classification":{"type":"string","enum":["usable_now","research_only","needs_conversion","unsafe_for_fastpath","unsupported"]},"fast_path_compatible":{"type":"boolean"},"benchmark_required":{"type":"boolean"},"benchmark_evidence":{}}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","description":"rule scan covers notes display_name family candidate_key; extended invisible identity rejected; substantive benchmark evidence suppresses fast-path findings","additionalProperties":false,"required":["candidate"],"properties":{"candidate":{"type":"object","additionalProperties":false,"required":["candidate_key","classification"],"properties":{"candidate_key":{"type":"string","minLength":1,"maxLength":4096},"family":{"type":"string","minLength":1,"maxLength":4096},"display_name":{"type":"string","minLength":1,"maxLength":4096},"license_id":{"type":"string","minLength":1,"maxLength":4096},"source_uri":{"type":"string","minLength":1,"maxLength":4096},"notes":{"type":"string","maxLength":1000000},"classification":{"type":"string","enum":["usable_now","research_only","needs_conversion","unsafe_for_fastpath","unsupported"]},"fast_path_compatible":{"type":"boolean"},"benchmark_required":{"type":"boolean"},"benchmark_evidence":{}}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "validate_manifest".to_string(),
                 description: "Validate vendor classifications".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["manifest"],"properties":{"manifest":{"type":"object","additionalProperties":false,"required":["vendors"],"properties":{"vendors":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["candidate_key","classification"],"properties":{"candidate_key":{"type":"string","minLength":1,"maxLength":4096},"family":{"type":"string","minLength":1,"maxLength":4096},"display_name":{"type":"string","minLength":1,"maxLength":4096},"license_id":{"type":"string","minLength":1,"maxLength":4096},"source_uri":{"type":"string","minLength":1,"maxLength":4096},"notes":{"type":"string","maxLength":1000000},"classification":{"type":"string","enum":["usable_now","research_only","needs_conversion","unsafe_for_fastpath","unsupported"]},"fast_path_compatible":{"type":"boolean"},"benchmark_required":{"type":"boolean"},"benchmark_evidence":{}}}},"fast_path_contract":{}}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","description":"duplicate candidate_key rejected; vendors aggregate budget 1000000 nodes 10000000 chars; extended invisible identity rejected","additionalProperties":false,"required":["manifest"],"properties":{"manifest":{"type":"object","additionalProperties":false,"required":["vendors"],"properties":{"vendors":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["candidate_key","classification"],"properties":{"candidate_key":{"type":"string","minLength":1,"maxLength":4096},"family":{"type":"string","minLength":1,"maxLength":4096},"display_name":{"type":"string","minLength":1,"maxLength":4096},"license_id":{"type":"string","minLength":1,"maxLength":4096},"source_uri":{"type":"string","minLength":1,"maxLength":4096},"notes":{"type":"string","maxLength":1000000},"classification":{"type":"string","enum":["usable_now","research_only","needs_conversion","unsafe_for_fastpath","unsupported"]},"fast_path_compatible":{"type":"boolean"},"benchmark_required":{"type":"boolean"},"benchmark_evidence":{}}}},"fast_path_contract":{}}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "report".to_string(),
                 description: "Build audit report (hits supplied)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["manifest"],"properties":{"manifest":{"type":"object","additionalProperties":false,"required":["vendors"],"properties":{"vendors":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["candidate_key","classification"],"properties":{"candidate_key":{"type":"string","minLength":1,"maxLength":4096},"family":{"type":"string","minLength":1,"maxLength":4096},"display_name":{"type":"string","minLength":1,"maxLength":4096},"license_id":{"type":"string","minLength":1,"maxLength":4096},"source_uri":{"type":"string","minLength":1,"maxLength":4096},"notes":{"type":"string","maxLength":1000000},"classification":{"type":"string","enum":["usable_now","research_only","needs_conversion","unsafe_for_fastpath","unsupported"]},"fast_path_compatible":{"type":"boolean"},"benchmark_required":{"type":"boolean"},"benchmark_evidence":{}}}},"fast_path_contract":{}}},"local_hits":{"type":"array","maxItems":100000},"root":{"type":"string","maxLength":4096},"created_at":{"type":"string","maxLength":4096}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","description":"local_hits capped at 100000; duplicate candidate_key rejected; substantive benchmark evidence suppresses fast-path findings; rule scan covers notes","additionalProperties":false,"required":["manifest"],"properties":{"manifest":{"type":"object","additionalProperties":false,"required":["vendors"],"properties":{"vendors":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["candidate_key","classification"],"properties":{"candidate_key":{"type":"string","minLength":1,"maxLength":4096},"family":{"type":"string","minLength":1,"maxLength":4096},"display_name":{"type":"string","minLength":1,"maxLength":4096},"license_id":{"type":"string","minLength":1,"maxLength":4096},"source_uri":{"type":"string","minLength":1,"maxLength":4096},"notes":{"type":"string","maxLength":1000000},"classification":{"type":"string","enum":["usable_now","research_only","needs_conversion","unsafe_for_fastpath","unsupported"]},"fast_path_compatible":{"type":"boolean"},"benchmark_required":{"type":"boolean"},"benchmark_evidence":{}}}},"fast_path_contract":{}}},"local_hits":{"type":"array","maxItems":100000},"root":{"type":"string","maxLength":4096},"created_at":{"type":"string","maxLength":4096}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

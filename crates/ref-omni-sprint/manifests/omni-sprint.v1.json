@@ -8,9 +8,10 @@
   "codon": "om",
   "contracts": [
     {
-      "description": "Seismic ray trace BFS over supplied graph rows",
+      "description": "Seismic ray trace BFS over supplied graph rows; parent_uuid must differ from item_uuid; 10000 link cap with truncated flag; unreachable_nodes disclosed; identities no invisible/format characters",
       "input_schema": {
         "additionalProperties": false,
+        "description": "10000 link cap; unreachable_nodes disclosed; identities no invisible/format characters",
         "properties": {
           "root": {
             "maxLength": 4096,
@@ -43,6 +44,7 @@
                   "type": "string"
                 },
                 "parent_uuid": {
+                  "description": "parent_uuid must differ from item_uuid; null means no parent",
                   "maxLength": 4096,
                   "minLength": 1,
                   "type": "string"
@@ -67,12 +69,14 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "seismic"
     },
     {
-      "description": "Fluidic triage pressure cells over event stream",
+      "description": "Fluidic triage pressure cells over event stream; high pressure > 50 bypassed; identities no invisible/format characters",
       "input_schema": {
         "additionalProperties": false,
+        "description": "high pressure > 50 bypassed; identities no invisible/format characters",
         "properties": {
           "events": {
             "items": {
@@ -108,12 +112,14 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "triage"
     },
     {
-      "description": "Non-parametric triad narrative lines from claims",
+      "description": "Non-parametric triad narrative lines from claims; raw_evidence truncated at 400 chars disclosed; identities no invisible/format characters",
       "input_schema": {
         "additionalProperties": false,
+        "description": "raw_evidence truncated at 400 chars disclosed; identities no invisible/format characters",
         "properties": {
           "claims": {
             "items": {
@@ -167,6 +173,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "triad"
     }
   ],

@@ -8,7 +8,7 @@
   "codon": "tu",
   "contracts": [
     {
-      "description": "Parse context JSON object string",
+      "description": "Parse context JSON object string; text optional, missing or empty text gives empty context; duplicate JSON keys rejected at any depth; context must be a JSON object; integer literals must fit exact range i64..u64; context budget 100000 nodes, 1000000 total string/key chars, nesting depth 100",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -20,10 +20,11 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "parse_context"
     },
     {
-      "description": "Normalize packet + merge supplied backend route",
+      "description": "Normalize packet + merge supplied backend route; packet and route required objects; packet string fields may be null; identity fields unpadded at most 4096 chars with no control/invisible characters; ontology_terms unique non-blank unpadded, total at most 1000000 chars; payload object or null; route and payload budget 100000 nodes, 1000000 total string/key chars, nesting depth 100; backend_text truncated to 4096 chars; intent defaults to bytewax_rete_bandit; engine_channel and outbound_state overwritten",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -87,10 +88,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "route_packet"
     },
     {
-      "description": "Daemon heartbeat receipt shape",
+      "description": "Daemon heartbeat receipt shape; created_at and status non-blank unpadded at most 4096 chars with no control/invisible characters; cycle integer 0..9007199254740991; pid integer 1..9007199254740991",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -123,6 +125,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "heartbeat"
     }
   ],

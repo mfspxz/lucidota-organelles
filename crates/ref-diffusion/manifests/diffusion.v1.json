@@ -8,9 +8,10 @@
   "codon": "df",
   "contracts": [
     {
-      "description": "Cosine/linear alpha_bars",
+      "description": "Cosine/linear alpha_bars; schedule default cosine; alpha_bars non-increasing in [0, 1]",
       "input_schema": {
         "additionalProperties": false,
+        "description": "handler-enforced constraints declared in contract description",
         "properties": {
           "T": {
             "maximum": 100000,
@@ -31,12 +32,14 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "schedule"
     },
     {
-      "description": "Noise sequence with supplied epsilon",
+      "description": "Noise sequence with supplied epsilon; alpha_bars non-increasing in [0, 1]; integers within 2^53; matrices capped at 100000 elements; x0 and epsilon same rectangular shape",
       "input_schema": {
         "additionalProperties": false,
+        "description": "handler-enforced constraints declared in contract description",
         "properties": {
           "alpha_bars": {
             "items": {
@@ -89,12 +92,14 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "add_noise"
     },
     {
-      "description": "SNR weighting lambda",
+      "description": "SNR weighting lambda; lambda clamped to [0.01, 100]; alpha_bars non-increasing in [0, 1]; give alpha_bars or T, not both",
       "input_schema": {
         "additionalProperties": false,
+        "description": "handler-enforced constraints declared in contract description",
         "properties": {
           "T": {
             "maximum": 100000,
@@ -121,12 +126,14 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "weighting"
     },
     {
-      "description": "Diffusion forcing loss, supplied epsilon",
+      "description": "Diffusion forcing loss, supplied epsilon; lambda clamped to [0.01, 100]; alpha_bars non-increasing in [0, 1]; integers within 2^53; matrices capped at 100000 elements",
       "input_schema": {
         "additionalProperties": false,
+        "description": "handler-enforced constraints declared in contract description",
         "properties": {
           "alpha_bars": {
             "items": {
@@ -192,12 +199,14 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "loss"
     },
     {
-      "description": "Causal t_seq from supplied draws",
+      "description": "Causal t_seq from supplied draws; clean_prefix default 0; draws in [0, T] with length N - clean_prefix",
       "input_schema": {
         "additionalProperties": false,
+        "description": "handler-enforced constraints declared in contract description",
         "properties": {
           "N": {
             "maximum": 100000,
@@ -231,6 +240,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "sample_t"
     }
   ],

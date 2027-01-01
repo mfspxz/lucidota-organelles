@@ -103,14 +103,50 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
-    let obj = input
-        .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave148: extended invisibles (variation selectors, hangul/braille
+/// fillers, grapheme joiner, NBSP-class spaces) passed as distinct ids
+/// and leaked verbatim into echoed error messages.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00a0}' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{1680}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180e}'
+            | '\u{2000}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{202f}'
+            | '\u{205f}' | '\u{2060}'..='\u{2064}' | '\u{206a}'..='\u{206f}'
+            | '\u{2800}' | '\u{3000}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}' | '\u{ffa0}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn mask_echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(32)
+        .map(|c| if invisible(c) { '\u{fffd}' } else { c })
+        .collect();
+    if s.chars().count() > 32 {
+        out.push('\u{2026}');
+    }
+    out
+}
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input.as_object().ok_or_else(|| {
+        err(format!(
+            "{what} must be an object, got {}",
+            type_name(input)
+        ))
+    })?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            let _ = k;
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {:?} in {what}", mask_echo(k))));
         }
     }
     Ok(())
@@ -126,24 +162,34 @@ fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
 }
 fn ident_ok(s: &str) -> bool {
     // Wave110: C1/bidi/invisible lookalikes passed as distinct ids.
-    !s.trim().is_empty()
-        && !padded(s)
-        && s.chars().count() <= 4096
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-        })
+    !s.trim().is_empty() && !padded(s) && s.chars().count() <= 4096 && !s.chars().any(invisible)
 }
-fn ident(v: Option<&Value>, what: &str) -> Result<String, OrganelleError> {
+/// Wave148: missing / null / mistyped were one generic message.
+fn field<'a>(input: &'a Value, key: &str, path: &str) -> Result<&'a Value, OrganelleError> {
+    input.get(key).ok_or_else(|| err(format!("{path} missing")))
+}
+fn array_field<'a>(
+    input: &'a Value,
+    key: &str,
+    path: &str,
+) -> Result<&'a Vec<Value>, OrganelleError> {
+    let v = field(input, key, path)?;
+    v.as_array()
+        .ok_or_else(|| err(format!("{path} must be array, got {}", type_name(v))))
+}
+fn ident_value(v: &Value, path: &str) -> Result<String, OrganelleError> {
     let s = v
-        .and_then(|x| x.as_str())
-        .filter(|s| ident_ok(s))
-        .ok_or_else(|| {
-            err(format!(
-                "{what} required (non-blank unpadded string <=4096 chars, no control characters)"
-            ))
-        })?;
+        .as_str()
+        .ok_or_else(|| err(format!("{path} must be string, got {}", type_name(v))))?;
+    if !ident_ok(s) {
+        return Err(err(format!(
+            "{path} required (non-blank unpadded string <=4096 chars, no control/invisible characters)"
+        )));
+    }
     Ok(s.to_string())
+}
+fn ident_field(input: &Value, key: &str, path: &str) -> Result<String, OrganelleError> {
+    ident_value(field(input, key, path)?, path)
 }
 fn budget(total: &mut usize, s: &str, what: &str) -> Result<(), OrganelleError> {
     *total = total.saturating_add(s.chars().count());
@@ -152,7 +198,7 @@ fn budget(total: &mut usize, s: &str, what: &str) -> Result<(), OrganelleError> 
     }
     Ok(())
 }
-fn flag_of(v: Option<&Value>) -> Result<&str, OrganelleError> {
+fn flag_of<'a>(v: Option<&'a Value>, path: &str) -> Result<&'a str, OrganelleError> {
     match v {
         None => Ok("SURE_MAYBE"),
         Some(f) => {
@@ -160,15 +206,15 @@ fn flag_of(v: Option<&Value>) -> Result<&str, OrganelleError> {
             // default impedance/pressure class.
             let s = f
                 .as_str()
-                .filter(|s| {
-                    matches!(
-                        *s,
-                        "FACT" | "PROBABLE" | "POSSIBLE" | "BULLSHIT" | "SURE_MAYBE"
-                    )
-                })
-                .ok_or_else(|| {
-                    err("epistemic_flag must be FACT/PROBABLE/POSSIBLE/BULLSHIT/SURE_MAYBE")
-                })?;
+                .ok_or_else(|| err(format!("{path} must be string, got {}", type_name(f))))?;
+            if !matches!(
+                s,
+                "FACT" | "PROBABLE" | "POSSIBLE" | "BULLSHIT" | "SURE_MAYBE"
+            ) {
+                return Err(err(format!(
+                    "{path} must be FACT/PROBABLE/POSSIBLE/BULLSHIT/SURE_MAYBE"
+                )));
+            }
             Ok(s)
         }
     }
@@ -176,7 +222,12 @@ fn flag_of(v: Option<&Value>) -> Result<&str, OrganelleError> {
 fn table_missing(input: &Value) -> Result<bool, OrganelleError> {
     match input.get("table_missing") {
         None => Ok(false),
-        Some(v) => v.as_bool().ok_or_else(|| err("table_missing must be bool")),
+        Some(v) => v.as_bool().ok_or_else(|| {
+            err(format!(
+                "table_missing must be boolean, got {}",
+                type_name(v)
+            ))
+        }),
     }
 }
 fn no_newline(s: &str, what: &str) -> Result<(), OrganelleError> {
@@ -191,36 +242,41 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "seismic" => &["rows", "root", "table_missing"],
         "triage" => &["events"],
         "triad" => &["claims", "compiled_at", "table_missing"],
-        _ => return Err(OrganelleError::new("not_found", "unknown op")),
+        _ => {
+            return Err(OrganelleError::new(
+                "not_found",
+                format!("unknown op {:?}", mask_echo(op)),
+            ))
+        }
     };
-    check_fields(input, allowed)?;
+    check_fields(input, allowed, "input")?;
     match op {
         "seismic" => {
-            let rows = input["rows"]
-                .as_array()
-                .ok_or_else(|| err("rows required"))?;
+            let rows = array_field(input, "rows", "rows")?;
             if rows.len() > 100_000 {
                 return Err(err("rows exceeds 100000 entries"));
             }
             // Validate root/rows before MISSING_TABLE/EMPTY bypasses:
             // malformed input must not be suppressed by those statuses.
-            let root = ident(input.get("root"), "root")?;
+            let root = ident_field(input, "root", "root")?;
             let missing = table_missing(input)?;
             let mut total_chars = 0usize;
             budget(&mut total_chars, &root, "row identities")?;
             let mut adj: std::collections::BTreeMap<String, Vec<(String, i64)>> =
                 Default::default();
-            for r in rows {
-                check_fields(r, &["item_uuid", "parent_uuid", "detail"])
-                    .map_err(|_| err("rows must be objects with known fields"))?;
-                let u = ident(r.get("item_uuid"), "item_uuid")?;
+            for (i, r) in rows.iter().enumerate() {
+                let rp = format!("rows[{i}]");
+                check_fields(r, &["item_uuid", "parent_uuid", "detail"], &rp)?;
+                let u = ident_field(r, "item_uuid", &format!("{rp}.item_uuid"))?;
                 budget(&mut total_chars, &u, "row identities")?;
                 let flag = match r.get("detail") {
                     None => "SURE_MAYBE",
                     Some(d) => {
-                        check_fields(d, &["epistemic_flag"])
-                            .map_err(|_| err("detail must be object with known fields"))?;
-                        flag_of(d.get("epistemic_flag"))?
+                        check_fields(d, &["epistemic_flag"], &format!("{rp}.detail"))?;
+                        flag_of(
+                            d.get("epistemic_flag"),
+                            &format!("{rp}.detail.epistemic_flag"),
+                        )?
                     }
                 };
                 budget(&mut total_chars, flag, "row identities")?;
@@ -235,7 +291,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 match r.get("parent_uuid") {
                     Some(Value::Null) | None => {}
                     Some(v) => {
-                        let vs_owned = ident(Some(v), "parent_uuid")?;
+                        let vs_owned = ident_value(v, &format!("{rp}.parent_uuid"))?;
                         if vs_owned == u {
                             return Err(err("parent_uuid must differ from item_uuid"));
                         }
@@ -292,27 +348,31 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 }
             }
+            // Wave148: disconnected nodes were silently omitted.
+            let unreachable: Vec<&String> = adj
+                .keys()
+                .filter(|k| !velocities.contains_key(*k))
+                .collect();
             Ok(serde_json::json!({"status": "FACT_SEISMIC_PROPAGATED",
                 "truncated": truncated,
                 "links_evaluated": links,
                 "total_nodes_vibrated": velocities.len(),
+                "unreachable_nodes": unreachable,
                 "wavefront_velocities": Value::Object(velocities)}))
         }
         "triage" => {
-            let events = input["events"]
-                .as_array()
-                .ok_or_else(|| err("events required"))?;
+            let events = array_field(input, "events", "events")?;
             if events.len() > 100_000 {
                 return Err(err("events exceeds 100000 entries"));
             }
             let mut pressure: std::collections::BTreeMap<String, i64> = Default::default();
             let mut total_chars = 0usize;
-            for ev in events {
-                check_fields(ev, &["voronoi_cell_id", "epistemic_flag"])
-                    .map_err(|_| err("events must be objects with known fields"))?;
-                let cell = ident(ev.get("voronoi_cell_id"), "voronoi_cell_id")?;
+            for (i, ev) in events.iter().enumerate() {
+                let ep = format!("events[{i}]");
+                check_fields(ev, &["voronoi_cell_id", "epistemic_flag"], &ep)?;
+                let cell = ident_field(ev, "voronoi_cell_id", &format!("{ep}.voronoi_cell_id"))?;
                 budget(&mut total_chars, &cell, "event identities")?;
-                let flag = flag_of(ev.get("epistemic_flag"))?;
+                let flag = flag_of(ev.get("epistemic_flag"), &format!("{ep}.epistemic_flag"))?;
                 budget(&mut total_chars, flag, "event identities")?;
                 let inc = if flag == "BULLSHIT" {
                     10
@@ -336,14 +396,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "memory_limit_applied": "1536MB"}))
         }
         "triad" => {
-            let claims = input["claims"]
-                .as_array()
-                .ok_or_else(|| err("claims required"))?;
+            let claims = array_field(input, "claims", "claims")?;
             if claims.len() > 100_000 {
                 return Err(err("claims exceeds 100000 entries"));
             }
             // Validate compiled_at/claims before MISSING_TABLE/EMPTY.
-            let compiled = ident(input.get("compiled_at"), "compiled_at")?;
+            let compiled = ident_field(input, "compiled_at", "compiled_at")?;
             no_newline(&compiled, "compiled_at")?;
             let missing = table_missing(input)?;
             let mut total_chars = 0usize;
@@ -356,7 +414,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "outbound_application_state: draft_only".to_string(),
                 String::new(),
             ];
+            let mut raw_truncated = 0usize;
             for (i, c) in claims.iter().enumerate() {
+                let cp = format!("claims[{i}]");
                 check_fields(
                     c,
                     &[
@@ -365,39 +425,56 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         "trust_weight",
                         "raw_evidence",
                     ],
-                )
-                .map_err(|_| err("claims must be objects with known fields"))?;
-                let ts_owned = ident(c.get("candidate_timestamp"), "candidate_timestamp")?;
-                no_newline(&ts_owned, "candidate_timestamp")?;
+                    &cp,
+                )?;
+                let ts_owned = ident_field(
+                    c,
+                    "candidate_timestamp",
+                    &format!("{cp}.candidate_timestamp"),
+                )?;
+                no_newline(&ts_owned, &format!("{cp}.candidate_timestamp"))?;
                 budget(&mut total_chars, &ts_owned, "claim identities")?;
                 let ts = ts_owned.as_str();
-                let source_owned = ident(c.get("evidence_source"), "evidence_source")?;
-                no_newline(&source_owned, "evidence_source")?;
+                let source_owned =
+                    ident_field(c, "evidence_source", &format!("{cp}.evidence_source"))?;
+                no_newline(&source_owned, &format!("{cp}.evidence_source"))?;
                 budget(&mut total_chars, &source_owned, "claim identities")?;
                 let source = source_owned.as_str();
-                let weight = c["trust_weight"]
-                    .as_f64()
-                    .filter(|w| (0.0..=1.0).contains(w))
-                    .ok_or_else(|| err("trust_weight must be number in [0,1]"))?;
-                let raw_str = c["raw_evidence"]
-                    .as_str()
-                    .ok_or_else(|| err("raw_evidence required (string)"))?;
-                no_newline(raw_str, "raw_evidence")?;
+                let wv = field(c, "trust_weight", &format!("{cp}.trust_weight"))?;
+                let weight = wv.as_f64().ok_or_else(|| {
+                    err(format!(
+                        "{cp}.trust_weight must be number, got {}",
+                        type_name(wv)
+                    ))
+                })?;
+                if !(0.0..=1.0).contains(&weight) {
+                    return Err(err(format!("{cp}.trust_weight must be number in [0,1]")));
+                }
+                let rv = field(c, "raw_evidence", &format!("{cp}.raw_evidence"))?;
+                let raw_str = rv.as_str().ok_or_else(|| {
+                    err(format!(
+                        "{cp}.raw_evidence must be string, got {}",
+                        type_name(rv)
+                    ))
+                })?;
+                no_newline(raw_str, &format!("{cp}.raw_evidence"))?;
                 // Wave110: control/bidi bytes and blank evidence were
                 // embedded verbatim in the compiled lines.
                 if raw_str.trim().is_empty()
-                    || raw_str.chars().any(|ch| {
-                        (ch.is_control() && ch != '\t')
-                            || matches!(ch, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-                    })
+                    || raw_str.chars().any(|ch| ch != '\t' && invisible(ch))
                 {
-                    return Err(err(
-                        "raw_evidence must be non-blank, no control/bidi characters",
-                    ));
+                    return Err(err(format!(
+                        "{cp}.raw_evidence must be non-blank, no control/bidi characters"
+                    )));
                 }
                 budget(&mut raw_chars, raw_str, "raw_evidence")?;
                 let raw_full = raw_str.trim();
-                let raw: String = raw_full.chars().take(400).collect();
+                // Wave148: >400-char evidence was silently cut.
+                let mut raw: String = raw_full.chars().take(400).collect();
+                if raw_full.chars().count() > 400 {
+                    raw_truncated += 1;
+                    raw.push('\u{2026}');
+                }
                 let flag = if weight >= 0.99 {
                     "FACT"
                 } else if weight >= 0.80 {
@@ -418,6 +495,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"status": "FACT_SNAPSHOT_WRITTEN",
                 "lines_compiled": lines.len(), "lines": lines,
+                "raw_evidence_truncated_count": raw_truncated,
                 "output_path": "05_OUTPUTS/chaotic_sprint/CHRONO_TRIAD_NARRATIVE_OUTPUT.txt"}))
         }
         _ => unreachable!("op checked above"),
@@ -435,23 +513,23 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "seismic".to_string(),
-                description: "Seismic ray trace BFS over supplied graph rows".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["rows","root"],"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["item_uuid"],"properties":{"item_uuid":{"type":"string","minLength":1,"maxLength":4096},"parent_uuid":{"type":"string","minLength":1,"maxLength":4096},"detail":{"type":"object","additionalProperties":false,"properties":{"epistemic_flag":{"type":"string","enum":["FACT","PROBABLE","POSSIBLE","BULLSHIT","SURE_MAYBE"]}}}}}},"root":{"type":"string","minLength":1,"maxLength":4096},"table_missing":{"type":"boolean","default":false}}}),
-                mutation_class: None,
+                description: "Seismic ray trace BFS over supplied graph rows; parent_uuid must differ from item_uuid; 10000 link cap with truncated flag; unreachable_nodes disclosed; identities no invisible/format characters".to_string(),
+                input_schema: serde_json::json!({"type":"object","description":"10000 link cap; unreachable_nodes disclosed; identities no invisible/format characters","additionalProperties":false,"required":["rows","root"],"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["item_uuid"],"properties":{"item_uuid":{"type":"string","minLength":1,"maxLength":4096},"parent_uuid":{"type":"string","minLength":1,"maxLength":4096,"description":"parent_uuid must differ from item_uuid; null means no parent"},"detail":{"type":"object","additionalProperties":false,"properties":{"epistemic_flag":{"type":"string","enum":["FACT","PROBABLE","POSSIBLE","BULLSHIT","SURE_MAYBE"]}}}}}},"root":{"type":"string","minLength":1,"maxLength":4096},"table_missing":{"type":"boolean","default":false}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "triage".to_string(),
-                description: "Fluidic triage pressure cells over event stream".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["voronoi_cell_id"],"properties":{"voronoi_cell_id":{"type":"string","minLength":1,"maxLength":4096},"epistemic_flag":{"type":"string","enum":["FACT","PROBABLE","POSSIBLE","BULLSHIT","SURE_MAYBE"]}}}}}}),
-                mutation_class: None,
+                description: "Fluidic triage pressure cells over event stream; high pressure > 50 bypassed; identities no invisible/format characters".to_string(),
+                input_schema: serde_json::json!({"type":"object","description":"high pressure > 50 bypassed; identities no invisible/format characters","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["voronoi_cell_id"],"properties":{"voronoi_cell_id":{"type":"string","minLength":1,"maxLength":4096},"epistemic_flag":{"type":"string","enum":["FACT","PROBABLE","POSSIBLE","BULLSHIT","SURE_MAYBE"]}}}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "triad".to_string(),
-                description: "Non-parametric triad narrative lines from claims".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["claims","compiled_at"],"properties":{"claims":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["candidate_timestamp","evidence_source","trust_weight","raw_evidence"],"properties":{"candidate_timestamp":{"type":"string","minLength":1,"maxLength":4096},"evidence_source":{"type":"string","minLength":1,"maxLength":4096},"trust_weight":{"type":"number","minimum":0,"maximum":1.0},"raw_evidence":{"type":"string","minLength":1,"maxLength":1000000}}}},"compiled_at":{"type":"string","minLength":1,"maxLength":4096},"table_missing":{"type":"boolean","default":false}}}),
-                mutation_class: None,
+                description: "Non-parametric triad narrative lines from claims; raw_evidence truncated at 400 chars disclosed; identities no invisible/format characters".to_string(),
+                input_schema: serde_json::json!({"type":"object","description":"raw_evidence truncated at 400 chars disclosed; identities no invisible/format characters","additionalProperties":false,"required":["claims","compiled_at"],"properties":{"claims":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["candidate_timestamp","evidence_source","trust_weight","raw_evidence"],"properties":{"candidate_timestamp":{"type":"string","minLength":1,"maxLength":4096},"evidence_source":{"type":"string","minLength":1,"maxLength":4096},"trust_weight":{"type":"number","minimum":0,"maximum":1.0},"raw_evidence":{"type":"string","minLength":1,"maxLength":1000000}}}},"compiled_at":{"type":"string","minLength":1,"maxLength":4096},"table_missing":{"type":"boolean","default":false}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

@@ -8,7 +8,7 @@
   "codon": "cl",
   "contracts": [
     {
-      "description": "Geometric/inner/outer product + reverse/grade",
+      "description": "Geometric/inner/outer product + reverse/grade; grade default 1; integers within 2^53; 10000000 product work cap; blade indices strictly increasing in 1..=n; duplicate blade rejected; nonzero components retained",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -73,10 +73,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "product"
     },
     {
-      "description": "MV Euclidean distance + nearest seed",
+      "description": "MV Euclidean distance + nearest seed; nearest tie first seed; integers within 2^53; nonzero components retained",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -108,10 +109,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "distance"
     },
     {
-      "description": "Voronoi partition by MV distance",
+      "description": "Voronoi partition by MV distance; nearest tie first seed; integers within 2^53; 10000000 partition work cap",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -147,10 +149,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "partition"
     },
     {
-      "description": "Rotor rotate point toward target",
+      "description": "Rotor rotate point toward target; zero or parallel rotate unchanged; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -181,6 +184,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "rotate"
     }
   ],

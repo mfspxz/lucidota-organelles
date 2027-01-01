@@ -14,11 +14,44 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Wave148: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the Wave109 set leaked these through error echoes
+/// and identity checks; echo truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn bad_identity_char(c: char) -> bool {
-    // Wave109: identity fields rejected control characters only, so
-    // bidi/invisible lookalikes passed as distinct intents/sources/terms.
-    c.is_control()
-        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    c.is_control() || is_invisible(c)
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if bad_identity_char(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave148: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 /// Strict JSON value: duplicate object keys are an error instead of
@@ -75,7 +108,10 @@ impl<'de> serde::Deserialize<'de> for StrictValue {
                 let mut out = serde_json::Map::new();
                 while let Some((k, v)) = map.next_entry::<String, StrictValue>()? {
                     if out.insert(k.clone(), v.0).is_some() {
-                        return Err(serde::de::Error::custom(format!("duplicate key {k:?}")));
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate key {}",
+                            echo(&k)
+                        )));
                     }
                 }
                 Ok(StrictValue(Value::Object(out)))
@@ -86,15 +122,27 @@ impl<'de> serde::Deserialize<'de> for StrictValue {
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], label: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("{label} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("{label}: unknown field {}", echo(k))));
         }
     }
     Ok(())
+}
+/// Wave148: required object field with missing vs null vs mistyped
+/// distinct (was one generic "object required").
+fn object_field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(key) {
+        None => Err(err(format!("{key}: missing required field"))),
+        Some(v) if v.is_object() => Ok(v),
+        Some(v) => Err(err(format!("{key} must be an object, got {}", shape(v)))),
+    }
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -187,7 +235,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleError> {
-    check_fields(
+    check_fields_named(
         packet,
         &[
             "text_surface",
@@ -201,6 +249,7 @@ fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleErr
             "ontology_terms",
             "payload",
         ],
+        "packet",
     )?;
     for k in [
         "text_surface",
@@ -229,7 +278,7 @@ fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleErr
                 && (s.trim() != s || s.chars().count() > 4096 || s.chars().any(bad_identity_char))
             {
                 return Err(err(format!(
-                    "packet.{k} must be unpadded, <=4096 chars, no control characters"
+                    "packet.{k} must be unpadded, <=4096 chars, no control/invisible characters"
                 )));
             }
         }
@@ -247,30 +296,42 @@ fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleErr
     ] {
         if let Some(v) = packet.get(k) {
             if !v.is_null() && !v.is_string() {
-                return Err(err(format!("packet.{k} must be a string")));
+                return Err(err(format!(
+                    "packet.{k} must be a string, got {}",
+                    shape(v)
+                )));
             }
         }
     }
     if let Some(v) = packet.get("ontology_terms") {
         if !v.is_null() {
-            let terms = v
-                .as_array()
-                .ok_or_else(|| err("packet.ontology_terms must be an array"))?;
+            let terms = v.as_array().ok_or_else(|| {
+                err(format!(
+                    "packet.ontology_terms must be an array, got {}",
+                    shape(v)
+                ))
+            })?;
             if terms.len() > 100_000 {
                 return Err(err("packet.ontology_terms too large"));
             }
             let mut seen = std::collections::HashSet::new();
             let mut total_chars = 0usize;
-            for t in terms {
-                let t = t
-                    .as_str()
-                    .filter(|t| {
-                        !t.trim().is_empty()
-                            && t.trim() == *t
-                            && t.chars().count() <= 4096
-                            && !t.chars().any(bad_identity_char)
-                    })
-                    .ok_or_else(|| err("ontology_terms must be non-blank unpadded strings"))?;
+            for (i, t) in terms.iter().enumerate() {
+                let t = t.as_str().ok_or_else(|| {
+                    err(format!(
+                        "packet.ontology_terms[{i}] must be a string, got {}",
+                        shape(t)
+                    ))
+                })?;
+                if t.trim().is_empty()
+                    || t.trim() != t
+                    || t.chars().count() > 4096
+                    || t.chars().any(bad_identity_char)
+                {
+                    return Err(err(format!(
+                        "packet.ontology_terms[{i}] must be non-blank unpadded, <=4096 chars, no control/invisible characters"
+                    )));
+                }
                 // Wave109: per-term cap but no total; terms are cloned
                 // into backend_context (300 x 4096 chars passed).
                 total_chars += t.chars().count();
@@ -278,14 +339,20 @@ fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleErr
                     return Err(err("ontology_terms total chars exceeds 1000000"));
                 }
                 if !seen.insert(t) {
-                    return Err(err("ontology_terms must be unique"));
+                    return Err(err(format!(
+                        "packet.ontology_terms[{i}] duplicate term {}",
+                        echo(t)
+                    )));
                 }
             }
         }
     }
     if let Some(v) = packet.get("payload") {
         if !v.is_null() && !v.is_object() {
-            return Err(err("packet.payload must be an object"));
+            return Err(err(format!(
+                "packet.payload must be an object, got {}",
+                shape(v)
+            )));
         }
     }
     let pick = |keys: &[&str]| {
@@ -359,13 +426,81 @@ fn validate_budget(v: &Value, what: &str) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
+/// Wave148 core: integer literals outside i64..u64 were silently
+/// rounded to f64 by JSON parsing (18446744073709551617 came back as
+/// 1.8446744073709552e19), corrupting context identity. Scan the
+/// already-validated JSON text (strings skipped) and reject integer
+/// literals that cannot round-trip exactly; float literals and digit
+/// strings are untouched.
+fn check_integer_literals(text: &str) -> Result<(), OrganelleError> {
+    let b = text.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                if b[i] == b'-' {
+                    i += 1;
+                }
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let mut is_float = false;
+                if i < b.len() && b[i] == b'.' {
+                    is_float = true;
+                    i += 1;
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+                    is_float = true;
+                    i += 1;
+                    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+                        i += 1;
+                    }
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if !is_float {
+                    let tok = &text[start..i];
+                    let exact = tok
+                        .parse::<i128>()
+                        .map(|n| n >= i64::MIN as i128 && n <= u64::MAX as i128)
+                        .unwrap_or(false);
+                    if !exact {
+                        return Err(err(format!(
+                            "context integer literal {} out of exact range i64..u64",
+                            echo(tok)
+                        )));
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "parse_context" => {
             check_fields(input, &["text"])?;
             match input.get("text") {
                 None => Ok(serde_json::json!({"context": {}})),
-                Some(v) if !v.is_string() => Err(err("text must be a string")),
+                Some(v) if !v.is_string() => {
+                    Err(err(format!("text must be a string, got {}", shape(v))))
+                }
                 Some(v) if v.as_str() == Some("") => Ok(serde_json::json!({"context": {}})),
                 Some(v) => {
                     let t = v.as_str().unwrap();
@@ -376,8 +511,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .map(|v| v.0)
                         .map_err(|e| err(format!("context must be valid JSON: {e}")))?;
                     if !v.is_object() {
-                        return Err(err("context must be a JSON object"));
+                        return Err(err(format!(
+                            "context must be a JSON object, got {}",
+                            shape(&v)
+                        )));
                     }
+                    check_integer_literals(t)?;
                     validate_budget(&v, "context")?;
                     Ok(serde_json::json!({"context": v}))
                 }
@@ -388,9 +527,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // FairyFuse backend route_command supplied as `route` dict;
             // packet normalization + channel stamps exact. The backend
             // receives text[:4096], intent, context (echoed for parity).
-            if !input["route"].is_object() {
-                return Err(err("route object required"));
-            }
+            object_field(input, "route")?;
+            object_field(input, "packet")?;
             validate_budget(&input["route"], "route")?;
             if let Some(p) = input["packet"].get("payload") {
                 if !p.is_null() {
@@ -411,30 +549,44 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "heartbeat" => {
             check_fields(input, &["created_at", "cycle", "pid", "status"])?;
-            let created_at = text_of(input, "created_at")?;
-            let status = text_of(input, "status")?;
-            if created_at.trim().is_empty()
-                || status.trim().is_empty()
-                || created_at.trim() != created_at
-                || status.trim() != status
-                || created_at.chars().count() > 4096
-                || status.chars().count() > 4096
-                || created_at.chars().any(bad_identity_char)
-                || status.chars().any(bad_identity_char)
-            {
-                return Err(err(
-                    "created_at and status must be non-blank unpadded <=4096 chars, no control characters",
-                ));
-            }
+            // Wave148: missing vs null vs mistyped distinct per field
+            // (was one conflated "required" for every failure).
+            let identity_field = |key: &str| -> Result<String, OrganelleError> {
+                let v = input
+                    .get(key)
+                    .ok_or_else(|| err(format!("{key}: missing required field")))?;
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))?;
+                if s.trim().is_empty()
+                    || s.trim() != s
+                    || s.chars().count() > 4096
+                    || s.chars().any(bad_identity_char)
+                {
+                    return Err(err(format!(
+                        "{key} must be non-blank unpadded <=4096 chars, no control/invisible characters"
+                    )));
+                }
+                Ok(s.to_string())
+            };
+            let created_at = identity_field("created_at")?;
+            let status = identity_field("status")?;
             // Wave109: >2^53 loses integer identity in JSON consumers.
-            let cycle = input["cycle"]
-                .as_u64()
-                .filter(|c| *c <= 9_007_199_254_740_991)
-                .ok_or_else(|| err("cycle required (non-negative integer <=2^53-1)"))?;
-            let pid = input["pid"]
-                .as_u64()
-                .filter(|p| *p > 0 && *p <= 9_007_199_254_740_991)
-                .ok_or_else(|| err("pid required (positive integer <=2^53-1)"))?;
+            let int_field = |key: &str, min: u64| -> Result<u64, OrganelleError> {
+                let v = input
+                    .get(key)
+                    .ok_or_else(|| err(format!("{key}: missing required field")))?;
+                v.as_u64()
+                    .filter(|n| *n >= min && *n <= 9_007_199_254_740_991)
+                    .ok_or_else(|| {
+                        err(format!(
+                            "{key} must be an integer in {min}..9007199254740991, got {}",
+                            shape(v)
+                        ))
+                    })
+            };
+            let cycle = int_field("cycle", 0)?;
+            let pid = int_field("pid", 1)?;
             Ok(serde_json::json!({
                 "schema": "lucidota.fairyfuse.ternary_router_heartbeat.v1",
                 "created_at": created_at,
@@ -442,7 +594,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "always_on": true, "engine_channel": "cpu_fairyfuse_ternary",
                 "status": status}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -457,23 +612,23 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "parse_context".to_string(),
-                description: "Parse context JSON object string".to_string(),
+                description: "Parse context JSON object string; text optional, missing or empty text gives empty context; duplicate JSON keys rejected at any depth; context must be a JSON object; integer literals must fit exact range i64..u64; context budget 100000 nodes, 1000000 total string/key chars, nesting depth 100".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"text":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "route_packet".to_string(),
-                description: "Normalize packet + merge supplied backend route".to_string(),
+                description: "Normalize packet + merge supplied backend route; packet and route required objects; packet string fields may be null; identity fields unpadded at most 4096 chars with no control/invisible characters; ontology_terms unique non-blank unpadded, total at most 1000000 chars; payload object or null; route and payload budget 100000 nodes, 1000000 total string/key chars, nesting depth 100; backend_text truncated to 4096 chars; intent defaults to bytewax_rete_bandit; engine_channel and outbound_state overwritten".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet","route"],"properties":{"packet":{"type":"object","additionalProperties":false,"properties":{"text_surface":{"type":"string","maxLength":1000000},"raw_command":{"type":"string","maxLength":1000000},"text":{"type":"string","maxLength":1000000},"normalized_intent":{"type":"string","maxLength":4096},"intent":{"type":"string","maxLength":4096},"source":{"type":"string","maxLength":4096},"source_ref":{"type":"string","maxLength":4096},"epistemic_flag":{"type":"string","maxLength":4096},"ontology_terms":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"payload":{"type":"object"}}},"route":{"type":"object"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "heartbeat".to_string(),
-                description: "Daemon heartbeat receipt shape".to_string(),
+                description: "Daemon heartbeat receipt shape; created_at and status non-blank unpadded at most 4096 chars with no control/invisible characters; cycle integer 0..9007199254740991; pid integer 1..9007199254740991".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["created_at","cycle","pid","status"],"properties":{"created_at":{"type":"string","minLength":1,"maxLength":4096},"cycle":{"type":"integer","minimum":0,"maximum":9007199254740991u64},"pid":{"type":"integer","minimum":1,"maximum":9007199254740991u64},"status":{"type":"string","minLength":1,"maxLength":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

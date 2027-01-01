@@ -9,13 +9,55 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+/// Wave148: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — these leaked through error echoes; truncation is
+/// marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave148: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -154,14 +196,18 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     })
 }
 fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = input["series"]
+    let v = input
+        .get("series")
+        .ok_or_else(|| err("series: missing required field"))?;
+    let a = v
         .as_array()
-        .ok_or_else(|| err("series required"))?;
+        .ok_or_else(|| err(format!("series must be an array, got {}", shape(v))))?;
     if a.len() > 1_000_000 {
-        return Err(err("series too long"));
+        return Err(err("series exceeds 1000000 entries"));
     }
     a.iter()
-        .map(|v| {
+        .enumerate()
+        .map(|(i, v)| {
             // Integer magnitude compared before conversion (>2^53 rounds).
             let exact = match (v.as_i64(), v.as_u64()) {
                 (Some(i), _) => i.unsigned_abs() <= (1u64 << 53),
@@ -170,7 +216,12 @@ fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
             };
             v.as_f64()
                 .filter(|x| x.is_finite() && exact)
-                .ok_or_else(|| err("series must be finite numbers"))
+                .ok_or_else(|| {
+                    err(format!(
+                        "series[{i}] must be a finite number (integers within 2^53), got {}",
+                        shape(v)
+                    ))
+                })
         })
         .collect()
 }
@@ -197,10 +248,13 @@ pub fn median(mut v: Vec<f64>) -> f64 {
 /// integers, so >50% of diffs can be identical and the diff MAD is 0 even
 /// though the series is noisy.
 pub fn robust_sigma(y: &[f64]) -> f64 {
+    if y.len() < 2 {
+        return 1.0;
+    }
     let max_abs = y.iter().fold(0.0f64, |m, x| m.max(x.abs()));
     let diff_overflow = y.windows(2).any(|w| !(w[1] - w[0]).is_finite());
     // Constant series keeps the pinned 1.0 fallback at any scale.
-    if y.len() >= 2 && y.iter().all(|x| *x == y[0]) {
+    if y.iter().all(|x| *x == y[0]) {
         return 1.0;
     }
     if max_abs > 0.0 && (diff_overflow || max_abs < 1e-6) {
@@ -209,33 +263,54 @@ pub fn robust_sigma(y: &[f64]) -> f64 {
         // Scale-relative sigma: absolute 1e-12 floor / diff overflow
         // otherwise destroys the estimate at extreme magnitudes.
         let scaled: Vec<f64> = y.iter().map(|x| x / max_abs).collect();
-        return robust_sigma_inner(&scaled) * max_abs;
+        if let Some(s) = robust_sigma_inner(&scaled) {
+            return s * max_abs;
+        }
+    } else if let Some(s) = robust_sigma_inner(y) {
+        return s;
     }
-    robust_sigma_inner(y)
+    // Wave148: non-constant series whose variation is tiny relative to
+    // its offset (e.g. a 1e-13 step at 1.0) fell through every absolute
+    // 1e-12 floor to sigma=1.0, breaking translation invariance.
+    // Rescale by the variation itself (max |diff|) and retry; the
+    // dimensionless estimate is then scaled back.
+    let scale = y
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f64, f64::max);
+    if scale > 0.0 && scale.is_finite() {
+        let scaled: Vec<f64> = y.iter().map(|x| x / scale).collect();
+        if let Some(s) = robust_sigma_inner(&scaled) {
+            return s * scale;
+        }
+    }
+    1.0
 }
-fn robust_sigma_inner(y: &[f64]) -> f64 {
+/// `None` is the degenerate-floor fallback (caller decides rescaling);
+/// a legitimate estimate of exactly 1.0 stays `Some(1.0)`.
+fn robust_sigma_inner(y: &[f64]) -> Option<f64> {
     if y.len() < 2 {
-        return 1.0;
+        return None;
     }
     let diffs: Vec<f64> = y.windows(2).map(|w| w[1] - w[0]).collect();
     let med = median(diffs.clone());
     let mad = median(diffs.iter().map(|d| (d - med).abs()).collect());
     let s = 1.4826 * mad / std::f64::consts::SQRT_2;
     if s.is_finite() && s > 1e-12 {
-        return s;
+        return Some(s);
     }
     let mean_abs: f64 = diffs.iter().map(|d| (d - med).abs()).sum::<f64>() / diffs.len() as f64;
     let s_mean = (std::f64::consts::PI / 2.0).sqrt() * mean_abs / std::f64::consts::SQRT_2;
     if s_mean.is_finite() && s_mean > 1e-12 {
-        return s_mean;
+        return Some(s_mean);
     }
     let med_y = median(y.to_vec());
     let mad_y = median(y.iter().map(|v| (v - med_y).abs()).collect());
     let s2 = 1.4826 * mad_y;
     if s2.is_finite() && s2 > 1e-12 {
-        s2
+        Some(s2)
     } else {
-        1.0
+        None
     }
 }
 // Bayesian Online Change-Point Detection (Adams & MacKay 2007).
@@ -556,7 +631,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     };
                     v.as_f64()
                         .filter(|f| exact && f.is_finite() && *f > 1.0)
-                        .ok_or_else(|| err("lambda must be a finite number > 1"))?
+                        .ok_or_else(|| {
+                            err(format!(
+                                "lambda must be a finite number > 1, got {}",
+                                shape(v)
+                            ))
+                        })?
                 }
             };
             let cp_threshold = match input.get("cp_threshold") {
@@ -564,15 +644,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(v) => v
                     .as_f64()
                     .filter(|f| (0.0..=1.0).contains(f))
-                    .ok_or_else(|| err("cp_threshold must be a number in [0,1]"))?,
+                    .ok_or_else(|| {
+                        err(format!(
+                            "cp_threshold must be a number in [0, 1], got {}",
+                            shape(v)
+                        ))
+                    })?,
             };
             let min_gap = match input.get("min_gap") {
                 None => d.min_gap,
                 Some(v) => {
-                    let n = v
-                        .as_u64()
-                        .filter(|n| *n <= 1_000_000)
-                        .ok_or_else(|| err("min_gap must be an integer in [0,1000000]"))?;
+                    let n = v.as_u64().filter(|n| *n <= 1_000_000).ok_or_else(|| {
+                        err(format!(
+                            "min_gap must be an integer in [0,1000000], got {}",
+                            shape(v)
+                        ))
+                    })?;
                     n as usize
                 }
             };
@@ -582,7 +669,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     let n = v
                         .as_u64()
                         .filter(|n| (1..=10_000).contains(n))
-                        .ok_or_else(|| err("max_run must be an integer in [1,10000]"))?;
+                        .ok_or_else(|| {
+                            err(format!(
+                                "max_run must be an integer in [1,10000], got {}",
+                                shape(v)
+                            ))
+                        })?;
                     n as usize
                 }
             };
@@ -616,7 +708,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "cp_probs": cp_probs, "n": y.len()}),
             )
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -629,10 +724,10 @@ pub fn manifest() -> OrganelleManifest {
         description: "Reference BOCPD change-point organelle (inventory A31)".to_string(),
         contracts: vec![Contract {
             op: "bocpd".to_string(),
-            description: "Bayesian online changepoint candidates + P(r=0) series; config optional"
+            description: "Bayesian online changepoint candidates + P(r=0) series; series length in [2, 1000000]; lambda > 1 exclusive; cp_threshold in [0, 1]; min_gap default 7; max_run default 500; integers within 2^53; 10000000 work cap"
                 .to_string(),
             input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":1000000},"lambda":{"type":"number","minimum":1,"default":50.0},"cp_threshold":{"type":"number","minimum":0,"maximum":1,"default":0.5},"min_gap":{"type":"integer","minimum":0,"maximum":1000000,"default":7},"max_run":{"type":"integer","minimum":1,"maximum":10000,"default":500}}}),
-            mutation_class: None,
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }],
         authority: Authority {
