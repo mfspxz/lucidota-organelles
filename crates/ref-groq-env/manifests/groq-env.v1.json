@@ -1,107 +1,113 @@
 {
-  "authority": {
-    "declared_valence": "proven",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
-    "required_capability": null
-  },
-  "codon": "ge",
-  "contracts": [
-    {
-      "description": "Parse env-file texts with allowlist + setdefault semantics",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "existing": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "type": "object"
-          },
-          "texts": {
-            "items": {
-              "maxLength": 1000000,
-              "type": "string"
-            },
-            "maxItems": 100000,
-            "type": "array"
-          }
-        },
-        "required": [
-          "texts",
-          "existing"
-        ],
-        "type": "object"
-      },
-      "op": "parse"
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
     },
-    {
-      "description": "Env file path resolution order",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "home": {
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
-          "load_dotenv": {
-            "type": "string"
-          },
-          "root": {
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
-          "secret_env": {
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          }
-        },
-        "required": [],
-        "type": "object"
-      },
-      "op": "paths"
-    },
-    {
-      "description": "Explicit key-file setdefault (never /tmp implicit)",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "existing": {
-            "additionalProperties": {
-              "type": "string"
+    "codon": "ge",
+    "contracts": [
+        {
+            "description": "Parse env-file texts with allowlist + setdefault semantics",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "existing": {
+                        "additionalProperties": {
+                            "type": "string"
+                        },
+                        "description": "handler-enforced: at most 100000 entries, 10000000 total text budget",
+                        "type": "object"
+                    },
+                    "texts": {
+                        "description": "handler-enforced: 10000000 total text budget",
+                        "items": {
+                            "maxLength": 1000000,
+                            "type": "string"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "texts",
+                    "existing"
+                ],
+                "type": "object"
             },
-            "type": "object"
-          },
-          "text": {
-            "maxLength": 1000000,
-            "minLength": 1,
-            "type": "string"
-          }
+            "mutation_class": "read_only",
+            "op": "parse"
         },
-        "required": [
-          "existing"
-        ],
-        "type": "object"
-      },
-      "op": "key_file"
-    }
-  ],
-  "description": "Reference Groq env loader kernel (scripts/groq_env.py port)",
-  "name": "groq-env",
-  "receipt_policy": {
-    "algorithm": "sha256",
-    "chain": true,
-    "content_addressed": true
-  },
-  "schema_version": "1",
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "version": "1.0.0"
+        {
+            "description": "Env file path resolution order",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "home": {
+                        "maxLength": 4096,
+                        "minLength": 1,
+                        "type": "string"
+                    },
+                    "load_dotenv": {
+                        "type": "string"
+                    },
+                    "root": {
+                        "maxLength": 4096,
+                        "minLength": 1,
+                        "type": "string"
+                    },
+                    "secret_env": {
+                        "maxLength": 4096,
+                        "minLength": 1,
+                        "type": "string"
+                    }
+                },
+                "required": [],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "paths"
+        },
+        {
+            "description": "Explicit key-file setdefault (never /tmp implicit)",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "existing": {
+                        "additionalProperties": {
+                            "type": "string"
+                        },
+                        "type": "object"
+                    },
+                    "text": {
+                        "description": "handler-enforced: trimmed, non-empty, no internal whitespace",
+                        "maxLength": 1000000,
+                        "minLength": 1,
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "existing"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "key_file"
+        }
+    ],
+    "description": "Reference Groq env loader kernel (scripts/groq_env.py port)",
+    "name": "groq-env",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }

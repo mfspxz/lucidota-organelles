@@ -1,117 +1,133 @@
 {
-  "authority": {
-    "declared_valence": "proven",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
-    "required_capability": null
-  },
-  "codon": "pm",
-  "contracts": [
-    {
-      "description": "Clamp row limit to [1, MAX_DB_ROWS=1000]",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "limit": {
-            "maximum": 9223372036854775807,
-            "minimum": -9223372036854775808,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "limit"
-        ],
-        "type": "object"
-      },
-      "op": "clamp_limit"
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
     },
-    {
-      "description": "Half-life decay of supplied signal rows",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "limit": {
-            "maximum": 9223372036854775807,
-            "minimum": -9223372036854775808,
-            "type": "integer"
-          },
-          "rows": {
-            "items": {
-              "properties": {
-                "age_hours": {
-                  "minimum": 0,
-                  "type": "number"
+    "codon": "pm",
+    "contracts": [
+        {
+            "description": "Clamp row limit to [1, MAX_DB_ROWS=1000]",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "limit": {
+                        "maximum": 9223372036854775807,
+                        "minimum": -9223372036854775808,
+                        "type": "integer"
+                    }
                 },
-                "half_life_seconds": {
-                  "minimum": 0,
-                  "type": "number"
-                },
-                "signal_value": {
-                  "minimum": 0,
-                  "type": "number"
-                }
-              },
-              "type": "object"
+                "required": [
+                    "limit"
+                ],
+                "type": "object"
             },
-            "maxItems": 100000,
-            "type": "array"
-          }
+            "mutation_class": "read_only",
+            "op": "clamp_limit"
         },
-        "required": [
-          "rows"
-        ],
-        "type": "object"
-      },
-      "op": "decay"
+        {
+            "description": "Half-life decay of supplied signal rows",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "limit": {
+                        "default": 20,
+                        "description": "clamped to [1,1000]",
+                        "maximum": 9223372036854775807,
+                        "minimum": -9223372036854775808,
+                        "type": "integer"
+                    },
+                    "rows": {
+                        "description": "handler-enforced: only first limit rows processed, row payload <=4096 bytes, extra fields pass through",
+                        "items": {
+                            "properties": {
+                                "age_hours": {
+                                    "minimum": 0,
+                                    "type": "number"
+                                },
+                                "half_life_seconds": {
+                                    "description": "handler-enforced: > 0 exclusive",
+                                    "minimum": 0,
+                                    "type": "number"
+                                },
+                                "signal_value": {
+                                    "minimum": 0,
+                                    "type": "number"
+                                }
+                            },
+                            "required": [
+                                "age_hours",
+                                "half_life_seconds",
+                                "signal_value"
+                            ],
+                            "type": "object"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "rows"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "decay"
+        },
+        {
+            "description": "Signal report shape (DB write rejected)",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "execute": {
+                        "default": false,
+                        "type": "boolean"
+                    },
+                    "pheromone_uuid": {
+                        "description": "string or null; canonical identity when string",
+                        "maxLength": 4096,
+                        "minLength": 1
+                    },
+                    "signal_kind": {
+                        "default": "used",
+                        "maxLength": 4096,
+                        "minLength": 1,
+                        "type": "string"
+                    },
+                    "signal_value": {
+                        "default": 1,
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "surface_key": {
+                        "maxLength": 4096,
+                        "minLength": 1,
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "surface_key"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "signal_report"
+        }
+    ],
+    "description": "Reference surface pheromone organelle (ALGOS pheromone.py port)",
+    "name": "pheromone",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
     },
-    {
-      "description": "Signal report shape (DB write rejected)",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "execute": {
-            "type": "boolean"
-          },
-          "pheromone_uuid": {
-            "maxLength": 4096,
-            "minLength": 1
-          },
-          "signal_kind": {
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
-          "signal_value": {
-            "minimum": 0,
-            "type": "number"
-          },
-          "surface_key": {
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          }
-        },
-        "required": [
-          "surface_key"
-        ],
-        "type": "object"
-      },
-      "op": "signal_report"
-    }
-  ],
-  "description": "Reference surface pheromone organelle (ALGOS pheromone.py port)",
-  "name": "pheromone",
-  "receipt_policy": {
-    "algorithm": "sha256",
-    "chain": true,
-    "content_addressed": true
-  },
-  "schema_version": "1",
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "version": "1.0.0"
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }

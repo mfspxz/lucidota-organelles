@@ -1,78 +1,85 @@
 {
-  "authority": {
-    "declared_valence": "proven",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
-    "required_capability": null
-  },
-  "codon": "gc",
-  "contracts": [
-    {
-      "description": "Rank known models by efficiency, guard-only last",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "models": {
-            "items": {
-              "properties": {
-                "created": {
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "id": {
-                  "maxLength": 4096,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "object": {
-                  "enum": [
-                    "model"
-                  ],
-                  "type": "string"
-                },
-                "owned_by": {
-                  "maxLength": 4096,
-                  "minLength": 1,
-                  "type": "string"
-                }
-              },
-              "type": "object"
-            },
-            "maxItems": 100000,
-            "type": "array"
-          }
-        },
-        "required": [
-          "models"
-        ],
-        "type": "object"
-      },
-      "op": "rank"
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
     },
-    {
-      "description": "Embedded price/speed/role table",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {},
-        "required": [],
-        "type": "object"
-      },
-      "op": "price_table"
-    }
-  ],
-  "description": "Reference Groq model catalog ranking (scripts/groq_model_catalog.py port)",
-  "name": "groq-catalog",
-  "receipt_policy": {
-    "algorithm": "sha256",
-    "chain": true,
-    "content_addressed": true
-  },
-  "schema_version": "1",
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "version": "1.0.0"
+    "codon": "gc",
+    "contracts": [
+        {
+            "description": "Rank known models by efficiency, guard-only last",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "models": {
+                        "description": "handler-enforced: 10000000 total entry-size budget, 1000000 total id bytes, canonical ids",
+                        "items": {
+                            "properties": {
+                                "created": {
+                                    "maximum": 9007199254740992,
+                                    "minimum": 0,
+                                    "type": "integer"
+                                },
+                                "id": {
+                                    "maxLength": 4096,
+                                    "minLength": 1,
+                                    "type": "string"
+                                },
+                                "object": {
+                                    "enum": [
+                                        "model"
+                                    ],
+                                    "type": "string"
+                                },
+                                "owned_by": {
+                                    "maxLength": 4096,
+                                    "minLength": 1,
+                                    "type": "string"
+                                }
+                            },
+                            "required": [
+                                "id"
+                            ],
+                            "type": "object"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "models"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "rank"
+        },
+        {
+            "description": "Embedded price/speed/role table",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {},
+                "required": [],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "price_table"
+        }
+    ],
+    "description": "Reference Groq model catalog ranking (scripts/groq_model_catalog.py port)",
+    "name": "groq-catalog",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }

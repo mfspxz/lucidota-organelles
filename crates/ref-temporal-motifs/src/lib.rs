@@ -14,11 +14,54 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave101: bounded/masked error echo.
+/// Wave139: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave139: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave139: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -34,17 +77,17 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    if input[key].as_u64().is_some_and(|u| u > (1u64 << 53))
-        || input[key]
-            .as_i64()
-            .is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    // Wave139: missing vs null vs mistyped distinct; integers beyond
+    // 2^53 in magnitude would round silently through as_f64.
+    let v = field(input, key)?;
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
     {
-        return Err(err("integer beyond exact f64 range"));
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
     }
-    input[key]
-        .as_f64()
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -66,7 +109,7 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -77,8 +120,10 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
 /// Wave101: canonical identity (non-blank, unpadded, <=4096 chars, no
 /// control/invisible/bidi characters minting lookalikes).
 fn canonical_id(s: &str) -> bool {
-    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 /// Wave101: iterative passthrough size accounting with early cap exit
 /// (strings/keys/numbers; structure counted per node).
@@ -115,18 +160,27 @@ fn key_name(input: &Value) -> Result<String, OrganelleError> {
         None => Ok("type".to_string()),
         // Wave101: invisible/bidi key names minted lookalikes.
         Some(Value::String(s)) if canonical_id(s) => Ok(s.clone()),
-        Some(_) => Err(err("key must be a non-empty unpadded string")),
+        Some(Value::String(_)) => Err(err("key: non-empty unpadded canonical string required")),
+        Some(v) => Err(err(format!("key: expected string, got {}", shape(v)))),
     }
 }
-fn key_of(e: &Value, key: &str) -> Result<String, OrganelleError> {
+fn key_of(e: &Value, key: &str, ctx: &str) -> Result<String, OrganelleError> {
+    // Wave139: element context; missing vs null vs mistyped distinct.
     if !e.is_object() {
-        return Err(err("event objects required"));
+        return Err(err(format!("{ctx}: expected object, got {}", shape(e))));
     }
-    e[key]
+    let v = e
+        .get(key)
+        .ok_or_else(|| err(format!("{ctx}.{key}: missing required field")))?;
+    let s = v
         .as_str()
-        .filter(|s| canonical_id(s))
-        .map(String::from)
-        .ok_or_else(|| err(format!("event {key} required (non-blank unpadded string)")))
+        .ok_or_else(|| err(format!("{ctx}.{key}: expected string, got {}", shape(v))))?;
+    if !canonical_id(s) {
+        return Err(err(format!(
+            "{ctx}.{key}: non-blank unpadded canonical string required"
+        )));
+    }
+    Ok(s.to_string())
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -137,9 +191,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("gap_seconds must be non-negative"));
             }
             let mut events: Vec<(f64, Value)> = Vec::new();
-            let raw_events = input["events"]
+            let events_v = field(input, "events")?;
+            let raw_events = events_v
                 .as_array()
-                .ok_or_else(|| err("events array required"))?;
+                .ok_or_else(|| err(format!("events: expected array, got {}", shape(events_v))))?;
             cap_len(raw_events.len(), "events")?;
             // Wave101: events pass through preserved but were cloned
             // whole with no total size budget. Budget before cloning.
@@ -152,11 +207,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("events total size budget exceeded (10000000 bytes)"));
                 }
             }
-            for e in raw_events {
+            for (ei, e) in raw_events.iter().enumerate() {
                 if !e.is_object() {
-                    return Err(err("event objects required"));
+                    return Err(err(format!(
+                        "events[{ei}]: expected object, got {}",
+                        shape(e)
+                    )));
                 }
-                events.push((num(e, "t")?, e.clone()));
+                let t = num(e, "t").map_err(|err| {
+                    OrganelleError::new("rejected", format!("events[{ei}].{}", err.message))
+                })?;
+                events.push((t, e.clone()));
             }
             events.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
             let (mut sessions, mut cur, mut last): (Vec<Vec<Value>>, Vec<Value>, Option<f64>) =
@@ -178,14 +239,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "bursts" => {
             check_fields(input, &["events", "key"])?;
             let key = key_name(input)?;
-            let events = input["events"]
+            let events_v = field(input, "events")?;
+            let events = events_v
                 .as_array()
-                .ok_or_else(|| err("events array required"))?;
+                .ok_or_else(|| err(format!("events: expected array, got {}", shape(events_v))))?;
             cap_len(events.len(), "events")?;
             let mut counts: Vec<(String, i64)> = Vec::new();
             let mut index: std::collections::HashMap<String, usize> = Default::default();
-            for e in events {
-                let k = key_of(e, &key)?;
+            for (ei, e) in events.iter().enumerate() {
+                let k = key_of(e, &key, &format!("events[{ei}]"))?;
                 if let Some(&i) = index.get(&k) {
                     counts[i].1 += 1;
                 } else {
@@ -215,20 +277,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let key = key_name(input)?;
             let min_support = match input.get("min_support") {
                 None => 2,
-                Some(v) => v
-                    .as_i64()
-                    .filter(|m| *m >= 1)
-                    .ok_or_else(|| err("min_support must be an integer >= 1"))?,
+                Some(v) => v.as_i64().filter(|m| *m >= 1).ok_or_else(|| {
+                    err(format!(
+                        "min_support: expected integer >= 1, got {}",
+                        shape(v)
+                    ))
+                })?,
             };
-            let raw_sessions = input["sessions"]
-                .as_array()
-                .ok_or_else(|| err("sessions array required"))?;
+            let sessions_v = field(input, "sessions")?;
+            let raw_sessions = sessions_v.as_array().ok_or_else(|| {
+                err(format!(
+                    "sessions: expected array, got {}",
+                    shape(sessions_v)
+                ))
+            })?;
             cap_len(raw_sessions.len(), "sessions")?;
             let mut counts: Vec<(Vec<String>, i64)> = Vec::new();
             let mut index: std::collections::HashMap<Vec<String>, usize> = Default::default();
             let mut total_events = 0usize;
-            for s in raw_sessions {
-                let session = s.as_array().ok_or_else(|| err("session arrays required"))?;
+            for (si, s) in raw_sessions.iter().enumerate() {
+                let session = s.as_array().ok_or_else(|| {
+                    err(format!("sessions[{si}]: expected array, got {}", shape(s)))
+                })?;
                 total_events += session.len();
                 cap_len(total_events, "session events")?;
                 if session.is_empty() {
@@ -236,7 +306,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 let pattern: Vec<String> = session
                     .iter()
-                    .map(|e| key_of(e, &key))
+                    .enumerate()
+                    .map(|(ei, e)| key_of(e, &key, &format!("sessions[{si}][{ei}]")))
                     .collect::<Result<_, _>>()?;
                 if let Some(&i) = index.get(&pattern) {
                     counts[i].1 += 1;
@@ -269,22 +340,22 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "sessionize".to_string(),
                 description: "Split events into sessions by time gap".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","items":{"type":"object","required":["t"],"properties":{"t":{"type":"number"}}},"maxItems":100000},"gap_seconds":{"type":"number","minimum":0}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","items":{"type":"object","required":["t"],"properties":{"t":{"type":"number"}}},"maxItems":100000},"gap_seconds":{"type":"number","minimum":0,"default":1800}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "bursts".to_string(),
                 description: "Burst z-scores per key value".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","items":{"type":"object"},"maxItems":100000},"key":{"type":"string","minLength":1,"maxLength":4096}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","items":{"type":"object"},"maxItems":100000},"key":{"type":"string","minLength":1,"maxLength":4096,"default":"type","description":"dynamic event field name; handler-enforced canonical identity on key and values"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "motifs".to_string(),
                 description: "Session pattern support mining".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sessions"],"properties":{"sessions":{"type":"array","items":{"type":"array","items":{"type":"object"},"maxItems":100000},"maxItems":100000},"key":{"type":"string","minLength":1,"maxLength":4096},"min_support":{"type":"integer","minimum":1}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sessions"],"properties":{"sessions":{"type":"array","items":{"type":"array","items":{"type":"object"},"maxItems":100000},"maxItems":100000},"key":{"type":"string","minLength":1,"maxLength":4096,"default":"type","description":"dynamic event field name; handler-enforced canonical identity on key and values"},"min_support":{"type":"integer","minimum":1,"default":2}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

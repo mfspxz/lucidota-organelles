@@ -13,16 +13,61 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave104: bounded/masked error echo.
+/// Wave139: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave139: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave139: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 /// Wave104: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -38,10 +83,17 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    // Wave139: missing vs null vs mistyped distinct; integers beyond
+    // 2^53 in magnitude would round silently through as_f64.
+    let v = field(input, key)?;
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
+    }
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -74,10 +126,11 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    // Wave139: missing vs null vs mistyped distinct.
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key}: expected string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -123,7 +176,7 @@ const SYS: &str = "You are a ruthless senior code-quality analyst reviewing bull
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -147,23 +200,52 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "digest" => {
             check_fields(input, &["rows"])?;
-            let rows = input["rows"]
+            let rows_v = field(input, "rows")?;
+            let rows = rows_v
                 .as_array()
-                .ok_or_else(|| err("rows array required"))?;
+                .ok_or_else(|| err(format!("rows: expected array, got {}", shape(rows_v))))?;
             cap_len(rows.len(), "rows")?;
             // Missing/non-string file/finding silently became "".
             // Wave104: total row-text budget on borrowed strings.
             let mut budget = 10_000_000usize;
-            for r in rows {
+            for (ri, r) in rows.iter().enumerate() {
                 // Row extra fields (severity/line/...) pass through untouched.
                 // Wave104: canonical identity; a bidi/invisible
                 // lookalike file evaded the NOISE filter.
-                let file_ok = r["file"].as_str().is_some_and(canonical);
-                let finding_ok = r["finding"].as_str().is_some_and(|s| !s.trim().is_empty());
-                if !r.is_object() || !file_ok || !finding_ok {
-                    return Err(err(
-                        "each row requires non-blank unpadded file and non-blank finding",
-                    ));
+                // Wave139: element context; missing/null/mistyped distinct.
+                if !r.is_object() {
+                    return Err(err(format!(
+                        "rows[{ri}]: expected object, got {}",
+                        shape(r)
+                    )));
+                }
+                let file_v = r
+                    .get("file")
+                    .ok_or_else(|| err(format!("rows[{ri}].file: missing required field")))?;
+                let file_s = file_v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "rows[{ri}].file: expected string, got {}",
+                        shape(file_v)
+                    ))
+                })?;
+                if !canonical(file_s) {
+                    return Err(err(format!(
+                        "rows[{ri}].file: non-blank unpadded canonical string required"
+                    )));
+                }
+                let finding_v = r
+                    .get("finding")
+                    .ok_or_else(|| err(format!("rows[{ri}].finding: missing required field")))?;
+                let finding_s = finding_v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "rows[{ri}].finding: expected string, got {}",
+                        shape(finding_v)
+                    ))
+                })?;
+                if finding_s.trim().is_empty() {
+                    return Err(err(format!(
+                        "rows[{ri}].finding: non-blank string required"
+                    )));
                 }
                 cap_chars(r["finding"].as_str().unwrap_or(""), "finding")?;
                 let text_len = r["file"].as_str().map_or(0, str::len)
@@ -205,12 +287,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // Type-validate every field before range/consistency checks so a
             // mistyped digest is not masked by a bad lens_index.
             let digest = text_of(input, "digest")?;
-            let i = input["lens_index"]
-                .as_u64()
-                .ok_or_else(|| err("lens_index required"))? as usize;
-            let real_count = input["real_count"]
-                .as_u64()
-                .ok_or_else(|| err("real_count required (non-negative integer)"))?;
+            let lens_v = field(input, "lens_index")?;
+            let i = lens_v.as_u64().ok_or_else(|| {
+                err(format!(
+                    "lens_index: expected non-negative integer, got {}",
+                    shape(lens_v)
+                ))
+            })? as usize;
+            let rc_v = field(input, "real_count")?;
+            let real_count = rc_v.as_u64().ok_or_else(|| {
+                err(format!(
+                    "real_count: expected non-negative integer, got {}",
+                    shape(rc_v)
+                ))
+            })?;
             let (t, p) = LENSES
                 .get(i)
                 .ok_or_else(|| err("lens_index out of range"))?;
@@ -238,15 +328,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let status = match input.get("status") {
                 None => return Err(err("status required (HTTP code or null)")),
                 Some(v) if v.is_null() => None,
-                Some(v) => Some(
-                    v.as_i64()
-                        .filter(|c| (100..=599).contains(c))
-                        .ok_or_else(|| err("status must be an HTTP code or null"))?,
-                ),
+                Some(v) => Some(v.as_i64().filter(|c| (100..=599).contains(c)).ok_or_else(
+                    || {
+                        err(format!(
+                            "status: expected HTTP code integer or null, got {}",
+                            shape(v)
+                        ))
+                    },
+                )?),
             };
-            let attempt = input["attempt"]
-                .as_u64()
-                .ok_or_else(|| err("attempt required (non-negative integer)"))?;
+            let attempt_v = field(input, "attempt")?;
+            let attempt = attempt_v.as_u64().ok_or_else(|| {
+                err(format!(
+                    "attempt: expected non-negative integer, got {}",
+                    shape(attempt_v)
+                ))
+            })?;
             if attempt >= 7 {
                 return Ok(serde_json::json!({"action": "fail",
                     "result": "(lens failed: exhausted retries)"}));
@@ -279,29 +376,29 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "digest".to_string(),
                 description: "Noise-filter findings and build digest".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object","properties":{"file":{"type":"string","minLength":1,"maxLength":4096},"finding":{"type":"string","minLength":1,"maxLength":1000000}},"required":["file","finding"]}}},"required":["rows"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"rows":{"type":"array","maxItems":100000,"description":"handler-enforced: 10000000 total row-text budget, extra row fields pass through","items":{"type":"object","properties":{"file":{"type":"string","minLength":1,"maxLength":4096},"finding":{"type":"string","minLength":1,"maxLength":1000000}},"required":["file","finding"]}}},"required":["rows"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "lenses".to_string(),
                 description: "The 20 analysis lenses".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{},"required":[]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "payload".to_string(),
                 description: "Chat payload for one lens".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"lens_index":{"type":"integer","minimum":0,"maximum":19},"real_count":{"type":"integer","minimum":0,"maximum":100000},"digest":{"type":"string","maxLength":1000000}},"required":["lens_index", "real_count", "digest"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "retry_policy".to_string(),
                 description: "429/403/503 retry sleep policy".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"attempt":{"type":"integer","minimum":0},"status":{"minimum":100,"maximum":599}},"required":["attempt", "status"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"attempt":{"type":"integer","minimum":0,"description":"handler-enforced: >=7 exhausted"},"status":{"minimum":100,"maximum":599,"description":"integer or null (HTTP code or transport error)"}},"required":["attempt", "status"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

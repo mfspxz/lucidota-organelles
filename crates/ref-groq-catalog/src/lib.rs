@@ -13,17 +13,62 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave103: bounded/masked error echo.
+/// Wave139: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave139: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave139: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 /// Wave103: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -39,10 +84,17 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    // Wave139: missing vs null vs mistyped distinct; integers beyond
+    // 2^53 in magnitude would round silently through as_f64.
+    let v = field(input, key)?;
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
+    }
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -75,10 +127,11 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    // Wave139: missing vs null vs mistyped distinct.
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key}: expected string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -151,7 +204,7 @@ fn py_round2(x: f64) -> f64 {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -169,9 +222,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "rank" => {
             check_fields(input, &["models"])?;
-            let models = input["models"]
+            let models_v = field(input, "models")?;
+            let models = models_v
                 .as_array()
-                .ok_or_else(|| err("models array required"))?;
+                .ok_or_else(|| err(format!("models: expected array, got {}", shape(models_v))))?;
             cap_len(models.len(), "models")?;
             // Wave103: total entry-size budget (borrowed estimate,
             // early-exit); id text alone was budgeted, whole
@@ -202,14 +256,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut ids: Vec<String> = Vec::new();
             let mut seen: std::collections::HashSet<String> = Default::default();
             let mut total_id_bytes = 0usize;
-            for m in models {
-                let obj = m.as_object();
-                let id = obj
-                    .and_then(|o| o.get("id"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| err("each model requires a non-blank string id"))?;
+            for (mi, m) in models.iter().enumerate() {
+                let obj = m.as_object().ok_or_else(|| {
+                    err(format!("models[{mi}]: expected object, got {}", shape(m)))
+                })?;
+                let id_v = obj
+                    .get("id")
+                    .ok_or_else(|| err(format!("models[{mi}].id: missing required field")))?;
+                let id_raw = id_v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "models[{mi}].id: expected string, got {}",
+                        shape(id_v)
+                    ))
+                })?;
+                let id = id_raw.trim();
+                if id.is_empty() {
+                    return Err(err(format!(
+                        "models[{mi}].id: non-blank string id required"
+                    )));
+                }
                 // Padded ids normalize by trimming (pinned); internal
                 // whitespace/control and unbounded length do not.
                 // Wave103: canonical identity; invisible/bidi
@@ -219,25 +284,40 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     || id.chars().any(|c| c.is_whitespace() || c.is_control())
                     || !canonical(id)
                 {
-                    return Err(err(format!("invalid model id {}", echo(id))));
+                    return Err(err(format!(
+                        "models[{mi}].id: invalid model id {}",
+                        echo(id)
+                    )));
                 }
                 // Known catalog fields, when present, must be well-typed
                 // instead of silently ignored beside a valid id.
-                if let Some(o) = obj {
+                {
+                    let o = obj;
                     if let Some(v) = o.get("object") {
                         if v.as_str() != Some("model") {
-                            return Err(err("model object must be \"model\""));
+                            return Err(err(format!(
+                                "models[{mi}].object: must be \"model\", got {}",
+                                shape(v)
+                            )));
                         }
                     }
                     if let Some(v) = o.get("created") {
-                        if v.as_u64().is_none() {
-                            return Err(err("model created must be a non-negative integer"));
+                        // Wave139: >2^53 rounds silently through f64
+                        // consumers; schema maximum now matches.
+                        if v.as_u64().is_none_or(|u| u > (1u64 << 53)) {
+                            return Err(err(format!(
+                                "models[{mi}].created: expected non-negative integer <=9007199254740992 (2^53), got {}",
+                                shape(v)
+                            )));
                         }
                     }
                     if let Some(v) = o.get("owned_by") {
                         let ok = v.as_str().is_some_and(|s| s.len() <= 4096 && canonical(s));
                         if !ok {
-                            return Err(err("model owned_by must be a non-blank unpadded string"));
+                            return Err(err(format!(
+                                "models[{mi}].owned_by: non-blank unpadded string required, got {}",
+                                shape(v)
+                            )));
                         }
                     }
                 }
@@ -315,15 +395,15 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "rank".to_string(),
                 description: "Rank known models by efficiency, guard-only last".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"models":{"type":"array","maxItems":100000,"items":{"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"object":{"type":"string","enum":["model"]},"created":{"type":"integer","minimum":0},"owned_by":{"type":"string","minLength":1,"maxLength":4096}}}}},"required":["models"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"models":{"type":"array","maxItems":100000,"description":"handler-enforced: 10000000 total entry-size budget, 1000000 total id bytes, canonical ids","items":{"type":"object","required":["id"],"properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"object":{"type":"string","enum":["model"]},"created":{"type":"integer","minimum":0,"maximum":9007199254740992i64},"owned_by":{"type":"string","minLength":1,"maxLength":4096}}}}},"required":["models"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "price_table".to_string(),
                 description: "Embedded price/speed/role table".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{},"required":[]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

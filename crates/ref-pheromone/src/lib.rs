@@ -14,17 +14,62 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave103: bounded/masked error echo.
+/// Wave139: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave139: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave139: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 /// Wave103: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -53,7 +98,17 @@ fn exact_f64(v: &Value) -> Option<f64> {
     v.as_f64().filter(|f| f.is_finite())
 }
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
+    // Wave139: missing vs null vs mistyped distinct; integers beyond
+    // 2^53 in magnitude would round silently through as_f64.
+    let v = field(input, key)?;
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
+    }
+    v.as_f64()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 fn identity(s: &str, what: &str) -> Result<(), OrganelleError> {
     // Wave103: canonical identity; bidi/invisible lookalikes
@@ -104,10 +159,11 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    // Wave139: missing vs null vs mistyped distinct.
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key}: expected string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
@@ -144,7 +200,7 @@ fn clamp_limit(limit: i64) -> i64 {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -162,36 +218,51 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "clamp_limit" => {
             check_fields(input, &["limit"])?;
-            Ok(serde_json::json!({"limit":
-            clamp_limit(input["limit"].as_i64().ok_or_else(|| err("limit int required"))?)}))
+            let limit_v = field(input, "limit")?;
+            let limit = limit_v
+                .as_i64()
+                .ok_or_else(|| err(format!("limit: expected integer, got {}", shape(limit_v))))?;
+            Ok(serde_json::json!({"limit": clamp_limit(limit)}))
         }
         "decay" => {
             check_fields(input, &["rows", "limit"])?;
             let limit = clamp_limit(match input.get("limit") {
                 None => 20,
-                Some(v) => v.as_i64().ok_or_else(|| err("limit must be an integer"))?,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| err(format!("limit: expected integer, got {}", shape(v))))?,
             });
-            let rows_in = input["rows"]
+            let rows_v = field(input, "rows")?;
+            let rows_in = rows_v
                 .as_array()
-                .ok_or_else(|| err("rows array required"))?;
+                .ok_or_else(|| err(format!("rows: expected array, got {}", shape(rows_v))))?;
             cap_len(rows_in.len(), "rows")?;
             let mut rows = Vec::new();
-            for r in rows_in.iter().take(limit as usize) {
+            for (ri, r) in rows_in.iter().take(limit as usize).enumerate() {
                 if !r.is_object() {
-                    return Err(err("row must be an object"));
+                    return Err(err(format!(
+                        "rows[{ri}]: expected object, got {}",
+                        shape(r)
+                    )));
                 }
                 if serde_json::to_string(r).map_or(true, |s| s.len() > 4096) {
                     return Err(err("row payload exceeds 4096 cap"));
                 }
-                let hours = num(r, "age_hours")?;
+                let hours = num(r, "age_hours").map_err(|e| {
+                    OrganelleError::new("rejected", format!("rows[{ri}].{}", e.message))
+                })?;
                 if hours < 0.0 {
                     return Err(err("age_hours must be >= 0"));
                 }
-                let half_seconds = num(r, "half_life_seconds")?;
+                let half_seconds = num(r, "half_life_seconds").map_err(|e| {
+                    OrganelleError::new("rejected", format!("rows[{ri}].{}", e.message))
+                })?;
                 if half_seconds <= 0.0 {
                     return Err(err("half_life_seconds must be > 0"));
                 }
-                let signal = num(r, "signal_value")?;
+                let signal = num(r, "signal_value").map_err(|e| {
+                    OrganelleError::new("rejected", format!("rows[{ri}].{}", e.message))
+                })?;
                 if signal < 0.0 {
                     return Err(err("signal_value must be >= 0"));
                 }
@@ -233,14 +304,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => false,
                 Some(v) => v
                     .as_bool()
-                    .ok_or_else(|| err("execute must be a boolean"))?,
+                    .ok_or_else(|| err(format!("execute: expected boolean, got {}", shape(v))))?,
             };
             let signal_kind = match input.get("signal_kind") {
                 None => "used".to_string(),
                 Some(v) => {
-                    let s = v
-                        .as_str()
-                        .ok_or_else(|| err("signal_kind must be a non-blank string"))?;
+                    let s = v.as_str().ok_or_else(|| {
+                        err(format!("signal_kind: expected string, got {}", shape(v)))
+                    })?;
                     identity(s, "signal_kind")?;
                     s.to_string()
                 }
@@ -252,9 +323,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let pheromone_uuid = match input.get("pheromone_uuid") {
                 None | Some(Value::Null) => Value::Null,
                 Some(v) => {
-                    let s = v
-                        .as_str()
-                        .ok_or_else(|| err("pheromone_uuid must be a non-blank string or null"))?;
+                    let s = v.as_str().ok_or_else(|| {
+                        err(format!(
+                            "pheromone_uuid: expected string or null, got {}",
+                            shape(v)
+                        ))
+                    })?;
                     identity(s, "pheromone_uuid")?;
                     Value::String(s.to_string())
                 }
@@ -287,21 +361,21 @@ pub fn manifest() -> OrganelleManifest {
                 op: "clamp_limit".to_string(),
                 description: "Clamp row limit to [1, MAX_DB_ROWS=1000]".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":-9223372036854775808i64,"maximum":9223372036854775807i64}},"required":["limit"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "decay".to_string(),
                 description: "Half-life decay of supplied signal rows".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object","properties":{"age_hours":{"type":"number","minimum":0},"half_life_seconds":{"type":"number","minimum":0},"signal_value":{"type":"number","minimum":0}}}},"limit":{"type":"integer","minimum":-9223372036854775808i64,"maximum":9223372036854775807i64}},"required":["rows"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"rows":{"type":"array","maxItems":100000,"description":"handler-enforced: only first limit rows processed, row payload <=4096 bytes, extra fields pass through","items":{"type":"object","required":["age_hours","half_life_seconds","signal_value"],"properties":{"age_hours":{"type":"number","minimum":0},"half_life_seconds":{"type":"number","minimum":0,"description":"handler-enforced: > 0 exclusive"},"signal_value":{"type":"number","minimum":0}}}},"limit":{"type":"integer","minimum":-9223372036854775808i64,"maximum":9223372036854775807i64,"default":20,"description":"clamped to [1,1000]"}},"required":["rows"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "signal_report".to_string(),
                 description: "Signal report shape (DB write rejected)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"surface_key":{"type":"string","minLength":1,"maxLength":4096},"execute":{"type":"boolean"},"signal_kind":{"type":"string","minLength":1,"maxLength":4096},"signal_value":{"type":"number","minimum":0},"pheromone_uuid":{"minLength":1,"maxLength":4096}},"required":["surface_key"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"surface_key":{"type":"string","minLength":1,"maxLength":4096},"execute":{"type":"boolean","default":false},"signal_kind":{"type":"string","minLength":1,"maxLength":4096,"default":"used"},"signal_value":{"type":"number","minimum":0,"default":1},"pheromone_uuid":{"minLength":1,"maxLength":4096,"description":"string or null; canonical identity when string"}},"required":["surface_key"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

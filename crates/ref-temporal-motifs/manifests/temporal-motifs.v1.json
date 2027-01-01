@@ -1,116 +1,125 @@
 {
-  "authority": {
-    "declared_valence": "proven",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
-    "required_capability": null
-  },
-  "codon": "tm",
-  "contracts": [
-    {
-      "description": "Split events into sessions by time gap",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "events": {
-            "items": {
-              "properties": {
-                "t": {
-                  "type": "number"
-                }
-              },
-              "required": [
-                "t"
-              ],
-              "type": "object"
-            },
-            "maxItems": 100000,
-            "type": "array"
-          },
-          "gap_seconds": {
-            "minimum": 0,
-            "type": "number"
-          }
-        },
-        "required": [
-          "events"
-        ],
-        "type": "object"
-      },
-      "op": "sessionize"
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
     },
-    {
-      "description": "Burst z-scores per key value",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "events": {
-            "items": {
-              "type": "object"
-            },
-            "maxItems": 100000,
-            "type": "array"
-          },
-          "key": {
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          }
-        },
-        "required": [
-          "events"
-        ],
-        "type": "object"
-      },
-      "op": "bursts"
-    },
-    {
-      "description": "Session pattern support mining",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "key": {
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
-          "min_support": {
-            "minimum": 1,
-            "type": "integer"
-          },
-          "sessions": {
-            "items": {
-              "items": {
+    "codon": "tm",
+    "contracts": [
+        {
+            "description": "Split events into sessions by time gap",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "events": {
+                        "items": {
+                            "properties": {
+                                "t": {
+                                    "type": "number"
+                                }
+                            },
+                            "required": [
+                                "t"
+                            ],
+                            "type": "object"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "gap_seconds": {
+                        "default": 1800,
+                        "minimum": 0,
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "events"
+                ],
                 "type": "object"
-              },
-              "maxItems": 100000,
-              "type": "array"
             },
-            "maxItems": 100000,
-            "type": "array"
-          }
+            "mutation_class": "read_only",
+            "op": "sessionize"
         },
-        "required": [
-          "sessions"
-        ],
-        "type": "object"
-      },
-      "op": "motifs"
-    }
-  ],
-  "description": "Reference temporal motifs organelle (ALGOS temporal_motifs.py port)",
-  "name": "temporal-motifs",
-  "receipt_policy": {
-    "algorithm": "sha256",
-    "chain": true,
-    "content_addressed": true
-  },
-  "schema_version": "1",
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "version": "1.0.0"
+        {
+            "description": "Burst z-scores per key value",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "events": {
+                        "items": {
+                            "type": "object"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "key": {
+                        "default": "type",
+                        "description": "dynamic event field name; handler-enforced canonical identity on key and values",
+                        "maxLength": 4096,
+                        "minLength": 1,
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "events"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "bursts"
+        },
+        {
+            "description": "Session pattern support mining",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "key": {
+                        "default": "type",
+                        "description": "dynamic event field name; handler-enforced canonical identity on key and values",
+                        "maxLength": 4096,
+                        "minLength": 1,
+                        "type": "string"
+                    },
+                    "min_support": {
+                        "default": 2,
+                        "minimum": 1,
+                        "type": "integer"
+                    },
+                    "sessions": {
+                        "items": {
+                            "items": {
+                                "type": "object"
+                            },
+                            "maxItems": 100000,
+                            "type": "array"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "sessions"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "motifs"
+        }
+    ],
+    "description": "Reference temporal motifs organelle (ALGOS temporal_motifs.py port)",
+    "name": "temporal-motifs",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }

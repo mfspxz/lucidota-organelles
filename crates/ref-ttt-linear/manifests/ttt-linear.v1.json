@@ -1,254 +1,265 @@
 {
-  "authority": {
-    "declared_valence": "proven",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
-    "required_capability": null
-  },
-  "codon": "tl",
-  "contracts": [
-    {
-      "description": "TTT reconstruction loss",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "W": {
-            "items": {
-              "items": {
-                "type": "number"
-              },
-              "maxItems": 100000,
-              "type": "array"
-            },
-            "maxItems": 100000,
-            "type": "array"
-          },
-          "eta": {
-            "default": 0.01,
-            "minimum": 0,
-            "type": "number"
-          },
-          "target": {
-            "items": {
-              "type": "number"
-            },
-            "maxItems": 100000,
-            "type": "array"
-          },
-          "x": {
-            "items": {
-              "type": "number"
-            },
-            "maxItems": 100000,
-            "type": "array"
-          }
-        },
-        "required": [
-          "W",
-          "x"
-        ],
-        "type": "object"
-      },
-      "op": "loss"
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
     },
-    {
-      "description": "TTT gradient",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "W": {
-            "items": {
-              "items": {
-                "type": "number"
-              },
-              "maxItems": 100000,
-              "type": "array"
+    "codon": "tl",
+    "contracts": [
+        {
+            "description": "TTT reconstruction loss",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "W": {
+                        "description": "handler-enforced: 100000 total elements, non-empty, every row exactly x.len(), integers <=2^53",
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "maxItems": 100000,
+                            "type": "array"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "eta": {
+                        "default": 0.01,
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "target": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "x": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "W",
+                    "x"
+                ],
+                "type": "object"
             },
-            "maxItems": 100000,
-            "type": "array"
-          },
-          "eta": {
-            "default": 0.01,
-            "minimum": 0,
-            "type": "number"
-          },
-          "target": {
-            "items": {
-              "type": "number"
-            },
-            "maxItems": 100000,
-            "type": "array"
-          },
-          "x": {
-            "items": {
-              "type": "number"
-            },
-            "maxItems": 100000,
-            "type": "array"
-          }
+            "mutation_class": "read_only",
+            "op": "loss"
         },
-        "required": [
-          "W",
-          "x"
-        ],
-        "type": "object"
-      },
-      "op": "grad"
-    },
-    {
-      "description": "One TTT weight update",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "W": {
-            "items": {
-              "items": {
-                "type": "number"
-              },
-              "maxItems": 100000,
-              "type": "array"
+        {
+            "description": "TTT gradient",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "W": {
+                        "description": "handler-enforced: 100000 total elements, non-empty, every row exactly x.len(), integers <=2^53",
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "maxItems": 100000,
+                            "type": "array"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "eta": {
+                        "default": 0.01,
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "target": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "x": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "W",
+                    "x"
+                ],
+                "type": "object"
             },
-            "maxItems": 100000,
-            "type": "array"
-          },
-          "eta": {
-            "default": 0.01,
-            "minimum": 0,
-            "type": "number"
-          },
-          "target": {
-            "items": {
-              "type": "number"
-            },
-            "maxItems": 100000,
-            "type": "array"
-          },
-          "x": {
-            "items": {
-              "type": "number"
-            },
-            "maxItems": 100000,
-            "type": "array"
-          }
+            "mutation_class": "read_only",
+            "op": "grad"
         },
-        "required": [
-          "W",
-          "x"
-        ],
-        "type": "object"
-      },
-      "op": "step"
-    },
-    {
-      "description": "Update then project",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "W": {
-            "items": {
-              "items": {
-                "type": "number"
-              },
-              "maxItems": 100000,
-              "type": "array"
+        {
+            "description": "One TTT weight update",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "W": {
+                        "description": "handler-enforced: 100000 total elements, non-empty, every row exactly x.len(), integers <=2^53",
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "maxItems": 100000,
+                            "type": "array"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "eta": {
+                        "default": 0.01,
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "target": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "x": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "W",
+                    "x"
+                ],
+                "type": "object"
             },
-            "maxItems": 100000,
-            "type": "array"
-          },
-          "eta": {
-            "default": 0.01,
-            "minimum": 0,
-            "type": "number"
-          },
-          "target": {
-            "items": {
-              "type": "number"
-            },
-            "maxItems": 100000,
-            "type": "array"
-          },
-          "x": {
-            "items": {
-              "type": "number"
-            },
-            "maxItems": 100000,
-            "type": "array"
-          }
+            "mutation_class": "read_only",
+            "op": "step"
         },
-        "required": [
-          "W",
-          "x"
-        ],
-        "type": "object"
-      },
-      "op": "forward"
-    },
-    {
-      "description": "TTT over a sequence, explicit W0",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "W0": {
-            "items": {
-              "items": {
-                "type": "number"
-              },
-              "maxItems": 100000,
-              "type": "array"
+        {
+            "description": "Update then project",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "W": {
+                        "description": "handler-enforced: 100000 total elements, non-empty, every row exactly x.len(), integers <=2^53",
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "maxItems": 100000,
+                            "type": "array"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "eta": {
+                        "default": 0.01,
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "target": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "x": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "W",
+                    "x"
+                ],
+                "type": "object"
             },
-            "maxItems": 100000,
-            "type": "array"
-          },
-          "eta": {
-            "default": 0.01,
-            "minimum": 0,
-            "type": "number"
-          },
-          "x_seq": {
-            "items": {
-              "items": {
-                "type": "number"
-              },
-              "maxItems": 100000,
-              "type": "array"
-            },
-            "maxItems": 100000,
-            "minItems": 1,
-            "type": "array"
-          }
+            "mutation_class": "read_only",
+            "op": "forward"
         },
-        "required": [
-          "x_seq",
-          "W0"
-        ],
-        "type": "object"
-      },
-      "op": "sequence"
+        {
+            "description": "TTT over a sequence, explicit W0",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "W0": {
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "maxItems": 100000,
+                            "type": "array"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "eta": {
+                        "default": 0.01,
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "x_seq": {
+                        "description": "handler-enforced: steps x W0 elements <= 10000000 work budget, integers <=2^53",
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "maxItems": 100000,
+                            "type": "array"
+                        },
+                        "maxItems": 100000,
+                        "minItems": 1,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "x_seq",
+                    "W0"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "sequence"
+        },
+        {
+            "description": "numpy RNG init (rejected)",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {},
+                "required": [],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "init"
+        }
+    ],
+    "description": "Reference TTT-linear organelle (ALGOS ttt_linear.py port)",
+    "name": "ttt-linear",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
     },
-    {
-      "description": "numpy RNG init (rejected)",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {},
-        "required": [],
-        "type": "object"
-      },
-      "op": "init"
-    }
-  ],
-  "description": "Reference TTT-linear organelle (ALGOS ttt_linear.py port)",
-  "name": "ttt-linear",
-  "receipt_policy": {
-    "algorithm": "sha256",
-    "chain": true,
-    "content_addressed": true
-  },
-  "schema_version": "1",
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "version": "1.0.0"
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }

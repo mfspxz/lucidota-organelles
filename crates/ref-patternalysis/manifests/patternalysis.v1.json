@@ -1,123 +1,130 @@
 {
-  "authority": {
-    "declared_valence": "proven",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
-    "required_capability": null
-  },
-  "codon": "pa",
-  "contracts": [
-    {
-      "description": "Noise-filter findings and build digest",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "rows": {
-            "items": {
-              "properties": {
-                "file": {
-                  "maxLength": 4096,
-                  "minLength": 1,
-                  "type": "string"
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
+    },
+    "codon": "pa",
+    "contracts": [
+        {
+            "description": "Noise-filter findings and build digest",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "rows": {
+                        "description": "handler-enforced: 10000000 total row-text budget, extra row fields pass through",
+                        "items": {
+                            "properties": {
+                                "file": {
+                                    "maxLength": 4096,
+                                    "minLength": 1,
+                                    "type": "string"
+                                },
+                                "finding": {
+                                    "maxLength": 1000000,
+                                    "minLength": 1,
+                                    "type": "string"
+                                }
+                            },
+                            "required": [
+                                "file",
+                                "finding"
+                            ],
+                            "type": "object"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    }
                 },
-                "finding": {
-                  "maxLength": 1000000,
-                  "minLength": 1,
-                  "type": "string"
-                }
-              },
-              "required": [
-                "file",
-                "finding"
-              ],
-              "type": "object"
+                "required": [
+                    "rows"
+                ],
+                "type": "object"
             },
-            "maxItems": 100000,
-            "type": "array"
-          }
+            "mutation_class": "read_only",
+            "op": "digest"
         },
-        "required": [
-          "rows"
-        ],
-        "type": "object"
-      },
-      "op": "digest"
-    },
-    {
-      "description": "The 20 analysis lenses",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {},
-        "required": [],
-        "type": "object"
-      },
-      "op": "lenses"
-    },
-    {
-      "description": "Chat payload for one lens",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "digest": {
-            "maxLength": 1000000,
-            "type": "string"
-          },
-          "lens_index": {
-            "maximum": 19,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "real_count": {
-            "maximum": 100000,
-            "minimum": 0,
-            "type": "integer"
-          }
+        {
+            "description": "The 20 analysis lenses",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {},
+                "required": [],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "lenses"
         },
-        "required": [
-          "lens_index",
-          "real_count",
-          "digest"
-        ],
-        "type": "object"
-      },
-      "op": "payload"
-    },
-    {
-      "description": "429/403/503 retry sleep policy",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "attempt": {
-            "minimum": 0,
-            "type": "integer"
-          },
-          "status": {
-            "maximum": 599,
-            "minimum": 100
-          }
+        {
+            "description": "Chat payload for one lens",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "digest": {
+                        "maxLength": 1000000,
+                        "type": "string"
+                    },
+                    "lens_index": {
+                        "maximum": 19,
+                        "minimum": 0,
+                        "type": "integer"
+                    },
+                    "real_count": {
+                        "maximum": 100000,
+                        "minimum": 0,
+                        "type": "integer"
+                    }
+                },
+                "required": [
+                    "lens_index",
+                    "real_count",
+                    "digest"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "payload"
         },
-        "required": [
-          "attempt",
-          "status"
-        ],
-        "type": "object"
-      },
-      "op": "retry_policy"
-    }
-  ],
-  "description": "Reference Groq patternalysis lens/digest kernel (scripts/groq_patternalysis.py port)",
-  "name": "patternalysis",
-  "receipt_policy": {
-    "algorithm": "sha256",
-    "chain": true,
-    "content_addressed": true
-  },
-  "schema_version": "1",
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "version": "1.0.0"
+        {
+            "description": "429/403/503 retry sleep policy",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "attempt": {
+                        "description": "handler-enforced: >=7 exhausted",
+                        "minimum": 0,
+                        "type": "integer"
+                    },
+                    "status": {
+                        "description": "integer or null (HTTP code or transport error)",
+                        "maximum": 599,
+                        "minimum": 100
+                    }
+                },
+                "required": [
+                    "attempt",
+                    "status"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only",
+            "op": "retry_policy"
+        }
+    ],
+    "description": "Reference Groq patternalysis lens/digest kernel (scripts/groq_patternalysis.py port)",
+    "name": "patternalysis",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }

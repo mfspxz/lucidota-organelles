@@ -13,17 +13,62 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave102: bounded/masked error echo.
+/// Wave139: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave139: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave139: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 /// Wave102: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -39,10 +84,17 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    // Wave139: missing vs null vs mistyped distinct; integers beyond
+    // 2^53 in magnitude would round silently through as_f64.
+    let v = field(input, key)?;
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
+    }
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -75,10 +127,11 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    // Wave139: missing vs null vs mistyped distinct.
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key}: expected string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -99,7 +152,7 @@ const ALLOW: [&str; 4] = [
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -114,12 +167,19 @@ fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn existing_env(input: &Value) -> Result<serde_json::Map<String, Value>, OrganelleError> {
-    let env = input["existing"]
+    let env_v = field(input, "existing")?;
+    let env = env_v
         .as_object()
-        .ok_or_else(|| err("existing object required"))?;
+        .ok_or_else(|| err(format!("existing: expected object, got {}", shape(env_v))))?;
     cap_len(env.len(), "existing")?;
-    if env.values().any(|v| !v.is_string()) {
-        return Err(err("existing env values must be strings"));
+    for (k, v) in env {
+        if !v.is_string() {
+            return Err(err(format!(
+                "existing.{}: expected string, got {}",
+                echo(k),
+                shape(v)
+            )));
+        }
     }
     // Wave102: total text budget before cloning/echoing whole.
     let total: usize = env
@@ -137,7 +197,10 @@ fn opt_nonempty_str(input: &Value, key: &str) -> Result<Option<String>, Organell
         // Wave102: canonical path identity; bidi/invisible lookalikes
         // and unbounded paths passed into env_paths.
         Some(Value::String(s)) if canonical(s) => Ok(Some(s.clone())),
-        Some(_) => Err(err(format!("{key} must be a non-empty unpadded string"))),
+        Some(Value::String(_)) => Err(err(format!(
+            "{key}: non-empty unpadded canonical string required"
+        ))),
+        Some(v) => Err(err(format!("{key}: expected string, got {}", shape(v)))),
     }
 }
 fn setdefault_real(env: &mut serde_json::Map<String, Value>, key: &str, value: String) {
@@ -159,13 +222,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // Wave102: count cap + total budget on borrowed texts
             // before cloning; a mistyped element masked the cap and
             // 100k x 1MB texts had no total bound.
-            let texts = input["texts"]
+            let texts_v = field(input, "texts")?;
+            let texts = texts_v
                 .as_array()
-                .ok_or_else(|| err("string array required"))?;
+                .ok_or_else(|| err(format!("texts: expected array, got {}", shape(texts_v))))?;
             cap_len(texts.len(), "texts")?;
             let mut total = 0usize;
-            for t in texts {
-                let t = t.as_str().ok_or_else(|| err("string array required"))?;
+            for (ti, t) in texts.iter().enumerate() {
+                let t = t.as_str().ok_or_else(|| {
+                    err(format!("texts[{ti}]: expected string, got {}", shape(t)))
+                })?;
                 if t.len() > 1_000_000 {
                     return Err(err("text exceeds 1000000 cap"));
                 }
@@ -212,7 +278,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let flag = match input.get("load_dotenv") {
                 None => String::new(),
                 Some(Value::String(s)) => s.trim().to_lowercase(),
-                Some(_) => return Err(err("load_dotenv must be a string")),
+                Some(v) => {
+                    return Err(err(format!(
+                        "load_dotenv: expected string, got {}",
+                        shape(v)
+                    )))
+                }
             };
             if ["1", "true", "yes", "on"].contains(&flag.as_str()) {
                 let root = opt_nonempty_str(input, "root")?
@@ -227,7 +298,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["existing", "text"])?;
             let mut env = existing_env(input)?;
             if let Some(text) = input.get("text") {
-                let text = text.as_str().ok_or_else(|| err("text must be a string"))?;
+                let text = text
+                    .as_str()
+                    .ok_or_else(|| err(format!("text: expected string, got {}", shape(text))))?;
                 if text.len() > 1_000_000 {
                     return Err(err("text exceeds 1000000 cap"));
                 }
@@ -261,22 +334,22 @@ pub fn manifest() -> OrganelleManifest {
                 op: "parse".to_string(),
                 description: "Parse env-file texts with allowlist + setdefault semantics"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["texts","existing"],"properties":{"existing":{"type":"object","additionalProperties":{"type":"string"}},"texts":{"type":"array","items":{"type":"string","maxLength":1000000},"maxItems":100000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["texts","existing"],"properties":{"existing":{"type":"object","description":"handler-enforced: at most 100000 entries, 10000000 total text budget","additionalProperties":{"type":"string"}},"texts":{"type":"array","description":"handler-enforced: 10000000 total text budget","items":{"type":"string","maxLength":1000000},"maxItems":100000}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "paths".to_string(),
                 description: "Env file path resolution order".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"home":{"type":"string","minLength":1,"maxLength":4096},"secret_env":{"type":"string","minLength":1,"maxLength":4096},"load_dotenv":{"type":"string"},"root":{"type":"string","minLength":1,"maxLength":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "key_file".to_string(),
                 description: "Explicit key-file setdefault (never /tmp implicit)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["existing"],"properties":{"existing":{"type":"object","additionalProperties":{"type":"string"}},"text":{"type":"string","minLength":1,"maxLength":1000000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["existing"],"properties":{"existing":{"type":"object","additionalProperties":{"type":"string"}},"text":{"type":"string","minLength":1,"maxLength":1000000,"description":"handler-enforced: trimmed, non-empty, no internal whitespace"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

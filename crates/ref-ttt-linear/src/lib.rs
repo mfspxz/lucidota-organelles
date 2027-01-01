@@ -14,11 +14,54 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave104: bounded/masked error echo.
+/// Wave139: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave139: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave139: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 fn exact_f64(v: &Value) -> Option<f64> {
@@ -34,12 +77,26 @@ fn exact_f64(v: &Value) -> Option<f64> {
     }
     v.as_f64().filter(|f| f.is_finite())
 }
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
-        .map(|x| exact_f64(x).ok_or_else(|| err("finite numbers required")))
+fn f64_list_named(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    // Wave139: element index+type; missing/null/mistyped distinct,
+    // integers beyond 2^53 named instead of rounded.
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name}: expected array, got {}", shape(v))))?;
+    a.iter()
+        .enumerate()
+        .map(|(i, x)| {
+            exact_f64(x).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}]: expected finite number (integers <=2^53), got {}",
+                    shape(x)
+                ))
+            })
+        })
         .collect()
+}
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    f64_list_named(v, "values")
 }
 fn matrix_len(v: &Value) -> Option<usize> {
     // Element count from array shape only, before converting values.
@@ -51,7 +108,17 @@ fn matrix_len(v: &Value) -> Option<usize> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
+    // Wave139: missing vs null vs mistyped distinct; integers beyond
+    // 2^53 in magnitude would round silently through as_f64.
+    let v = field(input, key)?;
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
+    }
+    v.as_f64()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -71,11 +138,13 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 }
 
 #[allow(dead_code)]
-fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter()
-        .map(f64_list)
+fn matrix_named(v: &Value, name: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    let rows = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name}: expected array, got {}", shape(v))))?;
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| f64_list_named(r, &format!("{name}[{i}]")))
         .collect()
 }
 #[allow(dead_code)]
@@ -92,10 +161,11 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    // Wave139: missing vs null vs mistyped distinct.
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key}: expected string, got {}", shape(v))))
 }
 
 fn finite(v: f64, what: &str) -> Result<f64, OrganelleError> {
@@ -160,7 +230,7 @@ fn matvec(w: &[Vec<f64>], x: &[f64]) -> Result<Vec<f64>, OrganelleError> {
 fn residual(input: &Value, w: &[Vec<f64>], x: &[f64]) -> Result<Vec<f64>, OrganelleError> {
     let pred = matvec(w, x)?;
     let target = if input.get("target").is_some() {
-        let target = f64_list(&input["target"])?;
+        let target = f64_list_named(&input["target"], "target")?;
         if target.len() != w.len() {
             return Err(err("target must have exactly one entry per W row"));
         }
@@ -238,7 +308,7 @@ fn eta_of(input: &Value) -> Result<f64, OrganelleError> {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -259,16 +329,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let eta = eta_of(input)?;
             if let Some(t) = input.get("target") {
                 cap_len(t.as_array().map_or(0, |a| a.len()), "target")?;
-                f64_list(t).map_err(|_| err("target must be a finite number array"))?;
+                f64_list_named(t, "target")?;
             }
+            field(input, "W")?;
+            field(input, "x")?;
             if let Some(n) = matrix_len(&input["W"]) {
                 cap_len(n, "W elements")?;
             }
             if let Some(a) = input["x"].as_array() {
                 cap_len(a.len(), "x")?;
             }
-            let w = matrix(&input["W"])?;
-            let x = f64_list(&input["x"])?;
+            let w = matrix_named(&input["W"], "W")?;
+            let x = f64_list_named(&input["x"], "x")?;
             check_shape(&w, &x)?;
             match op {
                 "loss" => Ok(serde_json::json!({"loss": finite(
@@ -310,8 +382,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 }
             }
-            let x_seq = matrix(&input["x_seq"])?;
-            let mut w = matrix(&input["W0"])?;
+            field(input, "x_seq")?;
+            field(input, "W0")?;
+            let x_seq = matrix_named(&input["x_seq"], "x_seq")?;
+            let mut w = matrix_named(&input["W0"], "W0")?;
             if x_seq.is_empty() {
                 return Err(err("x_seq must be non-empty"));
             }
@@ -348,43 +422,43 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "loss".to_string(),
                 description: "TTT reconstruction loss".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"W":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"x":{"type":"array","maxItems":100000,"items":{"type":"number"}},"eta":{"type":"number","minimum":0,"default":0.01},"target":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"required":["W","x"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"W":{"type":"array","maxItems":100000,"description":"handler-enforced: 100000 total elements, non-empty, every row exactly x.len(), integers <=2^53","items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"x":{"type":"array","maxItems":100000,"items":{"type":"number"}},"eta":{"type":"number","minimum":0,"default":0.01},"target":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"required":["W","x"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "grad".to_string(),
                 description: "TTT gradient".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"W":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"x":{"type":"array","maxItems":100000,"items":{"type":"number"}},"eta":{"type":"number","minimum":0,"default":0.01},"target":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"required":["W","x"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"W":{"type":"array","maxItems":100000,"description":"handler-enforced: 100000 total elements, non-empty, every row exactly x.len(), integers <=2^53","items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"x":{"type":"array","maxItems":100000,"items":{"type":"number"}},"eta":{"type":"number","minimum":0,"default":0.01},"target":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"required":["W","x"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "step".to_string(),
                 description: "One TTT weight update".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"W":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"x":{"type":"array","maxItems":100000,"items":{"type":"number"}},"eta":{"type":"number","minimum":0,"default":0.01},"target":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"required":["W","x"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"W":{"type":"array","maxItems":100000,"description":"handler-enforced: 100000 total elements, non-empty, every row exactly x.len(), integers <=2^53","items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"x":{"type":"array","maxItems":100000,"items":{"type":"number"}},"eta":{"type":"number","minimum":0,"default":0.01},"target":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"required":["W","x"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "forward".to_string(),
                 description: "Update then project".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"W":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"x":{"type":"array","maxItems":100000,"items":{"type":"number"}},"eta":{"type":"number","minimum":0,"default":0.01},"target":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"required":["W","x"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"W":{"type":"array","maxItems":100000,"description":"handler-enforced: 100000 total elements, non-empty, every row exactly x.len(), integers <=2^53","items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"x":{"type":"array","maxItems":100000,"items":{"type":"number"}},"eta":{"type":"number","minimum":0,"default":0.01},"target":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"required":["W","x"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "sequence".to_string(),
                 description: "TTT over a sequence, explicit W0".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"x_seq":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"W0":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"eta":{"type":"number","minimum":0,"default":0.01}},"required":["x_seq","W0"]}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"x_seq":{"type":"array","minItems":1,"maxItems":100000,"description":"handler-enforced: steps x W0 elements <= 10000000 work budget, integers <=2^53","items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"W0":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"eta":{"type":"number","minimum":0,"default":0.01}},"required":["x_seq","W0"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "init".to_string(),
                 description: "numpy RNG init (rejected)".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{},"required":[]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
