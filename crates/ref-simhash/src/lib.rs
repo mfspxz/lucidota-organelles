@@ -15,23 +15,56 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
-/// Wave94: error echoes were unbounded and carried control/bidi/format
-/// characters verbatim (log/terminal spoofing, megabyte error strings).
+/// Wave129: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave94/95 set let these mint lookalike
+/// identities and leak through error echoes.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
 }
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave129: missing vs null vs mistyped were conflated into one
+/// message; distinguish them (schema `required` is not `null`).
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(key) {
+        None => Err(err(format!("{key}: missing (required)"))),
+        Some(Value::Null) => Err(err(format!("{key}: null not allowed"))),
+        Some(v) => Ok(v),
+    }
+}
+
 use sha2::{Digest, Sha256};
 fn feature_hash(token: &str) -> u64 {
     let h = Sha256::digest(token.as_bytes());
@@ -41,8 +74,11 @@ pub fn fingerprint(features: &[(String, f64)]) -> Result<Value, OrganelleError> 
     if features.is_empty() || features.len() > 10_000 {
         return Err(err("fingerprint: 1..=10000 features required"));
     }
-    let mut votes = [0f64; 64];
-    let mut total = 0f64;
+    // Wave129: vote summation order flipped bits near
+    // cancellation ((1e6 + 5e-11) - 1e6 == 0 but (1e6 - 1e6) + 5e-11
+    // > 0). Validate, then sum in canonical token order so
+    // permutations of the same feature set fingerprint identically.
+    let mut canon: Vec<(String, f64)> = Vec::with_capacity(features.len());
     for (tok, w) in features {
         // Wave61: padded/blank/control tokens were hashed as distinct
         // identities while case was folded.
@@ -52,12 +88,7 @@ pub fn fingerprint(features: &[(String, f64)]) -> Result<Value, OrganelleError> 
         if tok.is_empty()
             || tok.chars().count() > 256
             || tok.trim() != tok.as_str()
-            || tok.chars().any(|c| {
-                c.is_control()
-                    || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}'
-                        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            })
+            || tok.chars().any(|c| c.is_control() || is_invisible(c))
         {
             return Err(err(
                 "fingerprint: token 1..=256 chars, unpadded, no controls/invisibles",
@@ -66,19 +97,27 @@ pub fn fingerprint(features: &[(String, f64)]) -> Result<Value, OrganelleError> 
         if !w.is_finite() || *w == 0.0 || w.abs() > 1_000_000.0 {
             return Err(err("fingerprint: weights finite non-zero, |w| <= 1e6"));
         }
-        let h = feature_hash(&tok.to_lowercase());
+        canon.push((tok.to_lowercase(), *w));
+    }
+    // Duplicate tokens are pinned weighted multiplicity (wave61);
+    // canonical order still makes permutations agree.
+    canon.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut votes = [0f64; 64];
+    let mut total = 0f64;
+    for (tok, w) in &canon {
+        let h = feature_hash(tok);
         total += w.abs();
-        for i in 0..64 {
+        for (i, vote) in votes.iter_mut().enumerate() {
             if (h >> i) & 1 == 1 {
-                votes[i] += w;
+                *vote += w;
             } else {
-                votes[i] -= w;
+                *vote -= w;
             }
         }
     }
     let mut fp = 0u64;
-    for i in 0..64 {
-        if votes[i] > 0.0 {
+    for (i, vote) in votes.iter().enumerate() {
+        if *vote > 0.0 {
             fp |= 1u64 << i;
         }
     }
@@ -88,9 +127,15 @@ pub fn fingerprint(features: &[(String, f64)]) -> Result<Value, OrganelleError> 
     )
 }
 fn parse_fp(v: &Value, key: &str) -> Result<u64, OrganelleError> {
-    let s = v
-        .as_str()
-        .ok_or_else(|| err(format!("{key}: 16-hex fingerprint required")))?;
+    if v.is_null() {
+        return Err(err(format!("{key}: null not allowed")));
+    }
+    let s = v.as_str().ok_or_else(|| {
+        err(format!(
+            "{key}: 16-hex fingerprint required, got {}",
+            type_name(v)
+        ))
+    })?;
     if s.len() != 16 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(err(format!("{key}: 16-hex fingerprint required")));
     }
@@ -124,9 +169,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     }
     match op {
         "fingerprint" => {
-            let arr = input["features"]
-                .as_array()
-                .ok_or_else(|| err("features: array required"))?;
+            let features = field(input, "features")?;
+            let arr = features.as_array().ok_or_else(|| {
+                err(format!(
+                    "features: array required, got {}",
+                    type_name(features)
+                ))
+            })?;
             if arr.len() > 10_000 {
                 return Err(err("fingerprint: 1..=10000 features required"));
             }
@@ -141,10 +190,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         {
                             return Err(err(format!("unknown field features[].{}", echo(k))));
                         }
+                        let token = field(x, "token").map_err(|e| {
+                            err(format!(
+                                "features[].token: {}",
+                                e.message.split(": ").nth(1).unwrap_or("required")
+                            ))
+                        })?;
                         f.push((
-                            x["token"]
+                            token
                                 .as_str()
-                                .ok_or_else(|| err("features[].token required"))?
+                                .ok_or_else(|| {
+                                    err(format!(
+                                        "features[].token: string required, got {}",
+                                        type_name(token)
+                                    ))
+                                })?
                                 .to_string(),
                             // absent weight defaults to 1.0; present-but-mistyped
                             // must not silently default (wave30)
@@ -162,8 +222,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             fingerprint(&f)
         }
         "distance" => Ok(distance(
-            parse_fp(&input["a"], "a")?,
-            parse_fp(&input["b"], "b")?,
+            parse_fp(field(input, "a")?, "a")?,
+            parse_fp(field(input, "b")?, "b")?,
         )),
         _ => unreachable!("op checked above"),
     }
@@ -180,15 +240,15 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "fingerprint".to_string(),
                 description: "64-bit SimHash of weighted features".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["features"],"properties":{"features":{"type":"array","minItems":1,"maxItems":10000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["features"],"properties":{"features":{"type":"array","minItems":1,"maxItems":10000,"items":{"maxLength":256,"description":"string token 1..=256 chars, or closed {token,weight} object: token 1..=256 chars, weight finite non-zero |w|<=1e6; enforced by handler (validator subset has no anyOf)"}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "distance".to_string(),
                 description: "Hamming distance + cosine estimate of two fingerprints".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","pattern":"^[0-9a-fA-F]{16}$"},"b":{"type":"string","pattern":"^[0-9a-fA-F]{16}$"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

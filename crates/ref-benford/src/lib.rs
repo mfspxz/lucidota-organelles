@@ -16,22 +16,54 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
-/// Wave94: error echoes were unbounded and carried control/bidi/format
-/// characters verbatim (log/terminal spoofing, megabyte error strings).
+/// Wave129: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave94/95 set let these mint lookalike
+/// identities and leak through error echoes.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave129: missing vs null vs mistyped were conflated into one
+/// message; distinguish them (schema `required` is not `null`).
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(key) {
+        None => Err(err(format!("{key}: missing (required)"))),
+        Some(Value::Null) => Err(err(format!("{key}: null not allowed"))),
+        Some(v) => Ok(v),
+    }
 }
 
 pub fn expected() -> [f64; 9] {
@@ -120,29 +152,41 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     }
     match op {
         "analyze" => {
-            let arr = input["numbers"]
-                .as_array()
-                .ok_or_else(|| err("numbers: array required"))?;
+            let numbers = field(input, "numbers")?;
+            let arr = numbers.as_array().ok_or_else(|| {
+                err(format!(
+                    "numbers: array required, got {}",
+                    type_name(numbers)
+                ))
+            })?;
             if arr.is_empty() || arr.len() > 100_000 {
                 return Err(err("analyze: 1..=100000 numbers required"));
             }
             let mut counts = [0usize; 9];
-            for x in arr {
+            for (idx, x) in arr.iter().enumerate() {
+                // Wave129: element errors identify the index and type;
+                // a bare "numeric required" over 100k elements is
+                // unactionable, and null != string != zero.
                 let d = if let Some(i) = x.as_i64() {
                     if i == 0 {
-                        return Err(err("first_digit: finite non-zero required"));
+                        return Err(err(format!("numbers[{idx}]: finite non-zero required")));
                     }
                     (i.unsigned_abs().to_string().as_bytes()[0] - b'0') as usize
                 } else if let Some(u) = x.as_u64() {
                     if u == 0 {
-                        return Err(err("first_digit: finite non-zero required"));
+                        return Err(err(format!("numbers[{idx}]: finite non-zero required")));
                     }
                     (u.to_string().as_bytes()[0] - b'0') as usize
+                } else if let Some(f) = x.as_f64() {
+                    if f == 0.0 || !f.is_finite() {
+                        return Err(err(format!("numbers[{idx}]: finite non-zero required")));
+                    }
+                    first_digit(f)? as usize
                 } else {
-                    first_digit(
-                        x.as_f64()
-                            .ok_or_else(|| err("numbers[]: numeric required"))?,
-                    )? as usize
+                    return Err(err(format!(
+                        "numbers[{idx}]: numeric required, got {}",
+                        type_name(x)
+                    )));
                 };
                 counts[d - 1] += 1;
             }
@@ -163,15 +207,15 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "analyze".to_string(),
                 description: "First-digit conformity of a number set".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["numbers"],"properties":{"numbers":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["numbers"],"properties":{"numbers":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","description":"finite non-zero; zero rejected by handler"}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "expected".to_string(),
                 description: "Benford expected distribution P(d)=log10(1+1/d)".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
@@ -224,7 +268,7 @@ mod tests {
     #[test]
     fn expected_sums_to_one() {
         assert!((expected().iter().sum::<f64>() - 1.0).abs() < 1e-12);
-        assert!((expected()[0] - 0.30103).abs() < 1e-5);
+        assert!((expected()[0] - std::f64::consts::LOG10_2).abs() < 1e-12);
         assert!((expected()[8] - 0.04576).abs() < 1e-5);
     }
     #[test]

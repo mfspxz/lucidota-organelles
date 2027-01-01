@@ -17,23 +17,56 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
-/// Wave95: error echoes were unbounded and carried control/bidi/format
-/// characters verbatim (log/terminal spoofing, megabyte error strings).
+/// Wave129: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave94/95 set let these mint lookalike
+/// identities and leak through error echoes.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
 }
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave129: missing vs null vs mistyped were conflated into one
+/// message; distinguish them (schema `required` is not `null`).
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(key) {
+        None => Err(err(format!("{key}: missing (required)"))),
+        Some(Value::Null) => Err(err(format!("{key}: null not allowed"))),
+        Some(v) => Ok(v),
+    }
+}
+
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
@@ -114,7 +147,9 @@ pub fn relate(a: (f64, f64), b: (f64, f64)) -> Result<&'static str, OrganelleErr
     })
 }
 pub fn compose(r1: &str, r2: &str) -> Result<Vec<&'static str>, OrganelleError> {
-    if r1.len() > 64 || r2.len() > 64 {
+    // Wave129: schema maxLength counts chars; byte length rejected
+    // short multibyte names as "too long" instead of unknown.
+    if r1.chars().count() > 64 || r2.chars().count() > 64 {
         return Err(err("compose: relation name too long"));
     }
     if !RELATIONS.contains(&r1) || !RELATIONS.contains(&r2) {
@@ -164,9 +199,13 @@ pub fn compose(r1: &str, r2: &str) -> Result<Vec<&'static str>, OrganelleError> 
         .collect())
 }
 fn interval(v: &Value, key: &str) -> Result<(f64, f64), OrganelleError> {
-    let a = v[key]
-        .as_array()
-        .ok_or_else(|| err(format!("{key}: [start,end] required")))?;
+    let iv = field(v, key)?;
+    let a = iv.as_array().ok_or_else(|| {
+        err(format!(
+            "{key}: [start,end] required, got {}",
+            type_name(iv)
+        ))
+    })?;
     if a.len() != 2 {
         return Err(err(format!("{key}: [start,end] required")));
     }
@@ -183,7 +222,15 @@ fn interval(v: &Value, key: &str) -> Result<(f64, f64), OrganelleError> {
                 return Err(err(format!("{key}[{i}]: integer beyond exact f64 range")));
             }
         }
-        v.as_f64().ok_or_else(|| err(format!("{key}[{i}] numeric")))
+        if v.is_null() {
+            return Err(err(format!("{key}[{i}]: null not allowed")));
+        }
+        v.as_f64().ok_or_else(|| {
+            err(format!(
+                "{key}[{i}]: numeric required, got {}",
+                type_name(v)
+            ))
+        })
     };
     Ok((endpoint(&a[0], 0)?, endpoint(&a[1], 1)?))
 }
@@ -198,12 +245,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "compose" => {
             check_fields(input, &["first", "second"], "input")?;
-            let r1 = input["first"]
+            let first = field(input, "first")?;
+            let r1 = first
                 .as_str()
-                .ok_or_else(|| err("first required"))?;
-            let r2 = input["second"]
-                .as_str()
-                .ok_or_else(|| err("second required"))?;
+                .ok_or_else(|| err(format!("first: string required, got {}", type_name(first))))?;
+            let second = field(input, "second")?;
+            let r2 = second.as_str().ok_or_else(|| {
+                err(format!(
+                    "second: string required, got {}",
+                    type_name(second)
+                ))
+            })?;
             Ok(serde_json::json!({"first":r1,"second":r2,"possible":compose(r1,r2)?}))
         }
         _ => Err(OrganelleError::not_found(format!(
@@ -224,7 +276,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "relate".to_string(),
                 description: "Relation of interval a to interval b".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"b":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -233,7 +285,7 @@ pub fn manifest() -> OrganelleManifest {
                     "Possible relations for first then second (exact order-type enumeration)"
                         .to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["first","second"],"properties":{"first":{"type":"string","maxLength":64,"enum":RELATIONS},"second":{"type":"string","maxLength":64,"enum":RELATIONS}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

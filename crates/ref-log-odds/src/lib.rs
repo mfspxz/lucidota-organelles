@@ -21,31 +21,63 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
-/// Wave95: error echoes were unbounded and carried control/bidi/format
-/// characters verbatim (log/terminal spoofing, megabyte error strings).
+/// Wave129: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave94/95 set let these mint lookalike
+/// identities and leak through error echoes.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
 }
-fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
+/// Wave129: missing vs null vs mistyped were conflated into one
+/// message; distinguish them (schema `required` is not `null`).
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(key) {
+        None => Err(err(format!("{key}: missing (required)"))),
+        Some(Value::Null) => Err(err(format!("{key}: null not allowed"))),
+        Some(v) => Ok(v),
+    }
+}
+
 fn prob(v: &Value, what: &str) -> Result<f64, OrganelleError> {
+    if v.is_null() {
+        return Err(err(format!("{what}: null not allowed")));
+    }
     let x = v
         .as_f64()
-        .ok_or_else(|| err(format!("{what}: numeric required")))?;
+        .ok_or_else(|| err(format!("{what}: numeric required, got {}", type_name(v))))?;
     if !(x > 0.0 && x < 1.0) {
         return Err(err(format!("{what}: (0,1) exclusive required")));
     }
@@ -77,10 +109,14 @@ pub fn combine(input: &Value) -> Result<Value, OrganelleError> {
     // duplicate evidence names double-counted, padded/blank/control
     // names accepted, name bound counted bytes not chars.
     check_fields(input, &["prior_prob", "evidence"], "input")?;
-    let prior = prob(&input["prior_prob"], "prior_prob")?;
-    let ev = input["evidence"]
-        .as_array()
-        .ok_or_else(|| err("evidence: array required"))?;
+    let prior = prob(field(input, "prior_prob")?, "prior_prob")?;
+    let evidence = field(input, "evidence")?;
+    let ev = evidence.as_array().ok_or_else(|| {
+        err(format!(
+            "evidence: array required, got {}",
+            type_name(evidence)
+        ))
+    })?;
     if ev.is_empty() || ev.len() > 10_000 {
         return Err(err("evidence: 1..=10000 items required"));
     }
@@ -99,13 +135,24 @@ pub fn combine(input: &Value) -> Result<Value, OrganelleError> {
             ],
             "evidence[]",
         )?;
-        let name = e["name"]
-            .as_str()
-            .ok_or_else(|| err("evidence[].name: string required"))?;
+        let name_v = field(e, "name").map_err(|_| err("evidence[].name: missing (required)"))?;
+        let name = name_v.as_str().ok_or_else(|| {
+            err(format!(
+                "evidence[].name: string required, got {}",
+                type_name(name_v)
+            ))
+        })?;
         if name.is_empty()
             || name.chars().count() > 256
             || name.trim() != name
-            || name.chars().any(|c| c.is_control() || is_invisible(c))
+            // Wave129: extended invisibles and non-ASCII spaces mint
+            // lookalike evidence identities duplicate detection
+            // cannot see ("a\u{00a0}b" vs "a b").
+            || name.chars().any(|c| {
+                c.is_control()
+                    || is_invisible(c)
+                    || (c.is_whitespace() && c != ' ')
+            })
         {
             return Err(err("evidence[].name: 1..=256 chars, unpadded, no controls"));
         }
@@ -139,8 +186,14 @@ pub fn combine(input: &Value) -> Result<Value, OrganelleError> {
         } else {
             let sens = prob(&e["sensitivity"], "evidence[].sensitivity")?;
             let fpr = prob(&e["false_positive_rate"], "evidence[].false_positive_rate")?;
-            let observed = e["observed"].as_bool().ok_or_else(|| {
-                err("evidence[].observed: boolean required with sensitivity form")
+            let observed_v = e.get("observed").ok_or_else(|| {
+                err("evidence[].observed: missing (required with sensitivity form)")
+            })?;
+            let observed = observed_v.as_bool().ok_or_else(|| {
+                err(format!(
+                    "evidence[].observed: boolean required, got {}",
+                    type_name(observed_v)
+                ))
             })?;
             if observed {
                 sens / fpr
@@ -210,15 +263,15 @@ pub fn manifest() -> OrganelleManifest {
                 op: "combine".to_string(),
                 description: "Posterior from prior + independent evidence likelihood ratios"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior_prob","evidence"],"properties":{"prior_prob":{"type":"number","minimum":0,"maximum":1},"evidence":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string","minLength":1,"maxLength":256},"likelihood_ratio":{"type":"number"},"sensitivity":{"type":"number","minimum":0,"maximum":1},"false_positive_rate":{"type":"number","minimum":0,"maximum":1},"observed":{"type":"boolean"}}}}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior_prob","evidence"],"properties":{"prior_prob":{"type":"number","minimum":0,"maximum":1,"description":"(0,1) exclusive; endpoints rejected by handler"},"evidence":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string","minLength":1,"maxLength":256},"likelihood_ratio":{"type":"number","minimum":0,"description":">0 finite; zero rejected by handler"},"sensitivity":{"type":"number","minimum":0,"maximum":1,"description":"(0,1) exclusive; endpoints rejected by handler"},"false_positive_rate":{"type":"number","minimum":0,"maximum":1,"description":"(0,1) exclusive; endpoints rejected by handler"},"observed":{"type":"boolean"}}}}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "convert".to_string(),
                 description: "Convert between probability, odds and log-odds".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"prob":{"type":"number","minimum":0,"maximum":1},"log_odds":{"type":"number"}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"prob":{"type":"number","minimum":0,"maximum":1,"description":"(0,1) exclusive; endpoints rejected by handler"},"log_odds":{"type":"number"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

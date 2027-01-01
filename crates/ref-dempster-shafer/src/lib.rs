@@ -16,23 +16,56 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
-/// Wave94: error echoes were unbounded and carried control/bidi/format
-/// characters verbatim (log/terminal spoofing, megabyte error strings).
+/// Wave129: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave94/95 set let these mint lookalike
+/// identities and leak through error echoes.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
 }
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave129: missing vs null vs mistyped were conflated into one
+/// message; distinguish them (schema `required` is not `null`).
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(key) {
+        None => Err(err(format!("{key}: missing (required)"))),
+        Some(Value::Null) => Err(err(format!("{key}: null not allowed"))),
+        Some(v) => Ok(v),
+    }
+}
+
 use std::collections::BTreeMap;
 type Mass = BTreeMap<Vec<String>, f64>;
 fn parse_source(v: &Value, frame: &[String]) -> Result<Mass, OrganelleError> {
@@ -51,10 +84,13 @@ fn parse_source(v: &Value, frame: &[String]) -> Result<Mass, OrganelleError> {
         if k.len() > 16384 || k.matches(',').count() >= 64 {
             return Err(err(format!("subset key too large: {}", echo(k))));
         }
+        if val.is_null() {
+            return Err(err("mass: null not allowed"));
+        }
         let mass = val
             .as_f64()
             .filter(|x| x.is_finite() && *x >= 0.0)
-            .ok_or_else(|| err("mass must be finite >= 0"))?;
+            .ok_or_else(|| err(format!("mass must be finite >= 0, got {}", type_name(val))))?;
         let subset: Vec<String> = if k.is_empty() || k == "theta" {
             frame.to_vec()
         } else {
@@ -107,11 +143,13 @@ pub fn combine(frame: &[String], sources: &[Value]) -> Result<Value, OrganelleEr
                 // Wave61: padded/control names were distinct hypotheses
                 // subset keys (trimmed) could never address.
                 || x.trim() != x.as_str()
+                // Wave129: extended invisibles / non-ASCII spaces
+                // mint lookalike hypotheses subset keys cannot
+                // distinguish.
                 || x.chars().any(|c| {
                     c.is_control()
-                        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}'
-                            | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                            | '\u{2060}'..='\u{2064}' | '\u{feff}')
+                        || is_invisible(c)
+                        || (c.is_whitespace() && c != ' ')
                 })
         })
     {
@@ -141,7 +179,11 @@ pub fn combine(frame: &[String], sources: &[Value]) -> Result<Value, OrganelleEr
                 }
             }
         }
-        if k >= 1.0 - 1e-12 {
+        // Wave129: Dempster's rule is undefined only at K = 1
+        // exactly; the 1 - 1e-12 gate rejected defined combinations
+        // (K = 1 - 5e-13 normalizes exactly). The denom check below
+        // is the fail-closed guard for no non-conflict mass.
+        if k >= 1.0 {
             return Err(err(format!(
                 "total conflict K={k}: Dempster rule undefined"
             )));
@@ -208,19 +250,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     }
     match op {
         "combine" => {
-            let frame: Vec<String> = input["frame"]
+            let frame_v = field(input, "frame")?;
+            let frame: Vec<String> = frame_v
                 .as_array()
-                .ok_or_else(|| err("frame: array required"))?
+                .ok_or_else(|| err(format!("frame: array required, got {}", type_name(frame_v))))?
                 .iter()
                 .map(|x| {
                     x.as_str()
                         .map(|s| s.to_string())
-                        .ok_or_else(|| err("frame: strings only"))
+                        .ok_or_else(|| err(format!("frame: strings only, got {}", type_name(x))))
                 })
                 .collect::<Result<_, _>>()?;
-            let sources = input["sources"]
-                .as_array()
-                .ok_or_else(|| err("sources: array required"))?;
+            let sources_v = field(input, "sources")?;
+            let sources = sources_v.as_array().ok_or_else(|| {
+                err(format!(
+                    "sources: array required, got {}",
+                    type_name(sources_v)
+                ))
+            })?;
             combine(&frame, sources)
         }
         _ => unreachable!("op checked above"),
@@ -231,7 +278,7 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "dempster-shafer".to_string(), codon: "ds".to_string(),
         version: "1.0.0".to_string(), description: "Dempster-Shafer belief combination with conflict, belief/plausibility, pignistic probabilities".to_string(),
-        contracts: vec![Contract { op: "combine".to_string(), description: "combine mass functions over a hypothesis frame".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["frame","sources"],"properties":{"frame":{"type":"array","minItems":2,"maxItems":64,"items":{"type":"string","minLength":1,"maxLength":64}},"sources":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":{"type":"number","minimum":0}}}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "combine".to_string(), description: "combine mass functions over a hypothesis frame".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["frame","sources"],"properties":{"frame":{"type":"array","minItems":2,"maxItems":64,"description":"unique hypotheses; duplicates rejected by handler (validator subset has no uniqueItems)","items":{"type":"string","minLength":1,"maxLength":64}},"sources":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","description":"at most 512 focal elements; enforced by handler (validator subset has no maxProperties)","additionalProperties":{"type":"number","minimum":0}}}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

@@ -15,23 +15,56 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
-/// Wave94: error echoes were unbounded and carried control/bidi/format
-/// characters verbatim (log/terminal spoofing, megabyte error strings).
+/// Wave129: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the wave94/95 set let these mint lookalike
+/// identities and leak through error echoes.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
 }
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave129: missing vs null vs mistyped were conflated into one
+/// message; distinguish them (schema `required` is not `null`).
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(key) {
+        None => Err(err(format!("{key}: missing (required)"))),
+        Some(Value::Null) => Err(err(format!("{key}: null not allowed"))),
+        Some(v) => Ok(v),
+    }
+}
+
 use sha2::{Digest, Sha256};
 pub fn sha(s: &str) -> String {
     Sha256::digest(s.as_bytes())
@@ -42,7 +75,34 @@ pub fn sha(s: &str) -> String {
 pub const MAX_TEXT_CHARS: usize = 1_000_000;
 pub const MAX_MAX_CHARS: usize = 1_000_000;
 fn is_extender(c: char) -> bool {
+    // Wave129: Indic marks (nukta, vowel signs, virama-adjacent) and
+    // other Mn/Mc ranges were missing, so cuts landed inside
+    // Devanagari/Bengali/etc. clusters.
     matches!(c, '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}'
+        | '\u{0900}'..='\u{0902}' | '\u{093a}' | '\u{093c}'
+        | '\u{093e}'..='\u{0940}' | '\u{0941}'..='\u{0948}'
+        | '\u{0949}'..='\u{094c}' | '\u{094d}' | '\u{0951}'..='\u{0957}'
+        | '\u{0962}'..='\u{0963}' | '\u{0981}' | '\u{09bc}'
+        | '\u{09be}'..='\u{09c0}' | '\u{09c1}'..='\u{09c4}'
+        | '\u{09cd}' | '\u{09e2}'..='\u{09e3}' | '\u{0a01}'..='\u{0a02}'
+        | '\u{0a3c}' | '\u{0a41}'..='\u{0a42}' | '\u{0a47}'..='\u{0a48}'
+        | '\u{0a4b}'..='\u{0a4d}' | '\u{0a51}' | '\u{0a70}'..='\u{0a71}'
+        | '\u{0a75}' | '\u{0a81}'..='\u{0a82}' | '\u{0abc}'
+        | '\u{0abe}'..='\u{0ac0}' | '\u{0ac1}'..='\u{0ac5}'
+        | '\u{0ac7}'..='\u{0ac8}' | '\u{0acd}' | '\u{0ae2}'..='\u{0ae3}'
+        | '\u{0b01}' | '\u{0b3c}' | '\u{0b3e}'..='\u{0b40}'
+        | '\u{0b41}'..='\u{0b44}' | '\u{0b4d}' | '\u{0b56}'..='\u{0b57}'
+        | '\u{0b62}'..='\u{0b63}' | '\u{0b82}' | '\u{0bbe}'..='\u{0bc0}'
+        | '\u{0bcd}' | '\u{0c00}' | '\u{0c3e}'..='\u{0c40}'
+        | '\u{0c41}'..='\u{0c44}' | '\u{0c4d}' | '\u{0c62}'..='\u{0c63}'
+        | '\u{0c81}' | '\u{0cbc}' | '\u{0cbe}'..='\u{0cc0}'
+        | '\u{0cc1}'..='\u{0cc4}' | '\u{0ccd}' | '\u{0ce2}'..='\u{0ce3}'
+        | '\u{0d01}' | '\u{0d3e}'..='\u{0d40}' | '\u{0d41}'..='\u{0d44}'
+        | '\u{0d4d}' | '\u{0d62}'..='\u{0d63}' | '\u{0dca}'
+        | '\u{17c6}' | '\u{17c9}'..='\u{17d3}'
+        | '\u{1d165}'..='\u{1d169}' | '\u{1d16d}'..='\u{1d172}'
+        | '\u{1d17b}'..='\u{1d182}' | '\u{1d185}'..='\u{1d18b}'
+        | '\u{1d1aa}'..='\u{1d1ad}' | '\u{1d242}'..='\u{1d244}'
         | '\u{0591}'..='\u{05bd}' | '\u{0610}'..='\u{061a}'
         | '\u{064b}'..='\u{065f}' | '\u{0670}' | '\u{06d6}'..='\u{06dc}'
         | '\u{0e31}' | '\u{0e34}'..='\u{0e3a}' | '\u{0e47}'..='\u{0e4e}'
@@ -57,6 +117,20 @@ fn split_safe(chars: &[char], idx: usize) -> bool {
     }
     let (prev, next) = (chars[idx - 1], chars[idx]);
     if is_extender(next) || next == '\u{200d}' || prev == '\u{200d}' {
+        return false;
+    }
+    // Wave129: linker/virama joins the following consonant into the
+    // cluster (Indic conjuncts), and Prepend characters (UAX #29
+    // GB9b) join the following character; splitting after either
+    // breaks the cluster even though the next char is a base.
+    if matches!(prev,
+        '\u{0600}'..='\u{0605}' | '\u{06dd}' | '\u{070f}' | '\u{08e2}'
+        | '\u{0d4e}' | '\u{094d}' | '\u{09cd}' | '\u{0a4d}' | '\u{0acd}'
+        | '\u{0b4d}' | '\u{0bcd}' | '\u{0c4d}' | '\u{0ccd}' | '\u{0d4d}'
+        | '\u{0dca}' | '\u{17d1}' | '\u{17d3}' | '\u{1b45}' | '\u{a98b}'
+        | '\u{a9c0}' | '\u{aaf6}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{111c2}'..='\u{111c5}' | '\u{111c8}'..='\u{111cb}')
+    {
         return false;
     }
     if prev == '\r' && next == '\n' {
@@ -163,25 +237,40 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
-    let text = input["text"].as_str().ok_or_else(|| err("text required"))?;
-    let max = input["max_chars"]
+    let text_v = field(input, "text")?;
+    let text = text_v
+        .as_str()
+        .ok_or_else(|| err(format!("text: string required, got {}", type_name(text_v))))?;
+    let max_v = field(input, "max_chars")?;
+    let max = max_v
         .as_u64()
         .or_else(|| {
-            input["max_chars"]
+            max_v
                 .as_f64()
                 .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
                 .map(|f| f as u64)
         })
-        .ok_or_else(|| err("max_chars required"))? as usize;
+        .ok_or_else(|| {
+            err(format!(
+                "max_chars: integer required, got {}",
+                type_name(max_v)
+            ))
+        })? as usize;
     match op {
         "capture" => capture(text, max),
-        _ => verify(
-            text,
-            input["captured"]
-                .as_str()
-                .ok_or_else(|| err("captured required"))?,
-            max,
-        ),
+        _ => {
+            let captured_v = field(input, "captured")?;
+            verify(
+                text,
+                captured_v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "captured: string required, got {}",
+                        type_name(captured_v)
+                    ))
+                })?,
+                max,
+            )
+        }
     }
 }
 
@@ -189,8 +278,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "bounded-capture".to_string(), codon: "bt".to_string(),
         version: "1.0.0".to_string(), description: "Bounded capture: middle truncation with explicit loss metadata + sha256 (straitjacket.bounded-stream-capture)".to_string(),
-        contracts: vec![Contract { op: "capture".to_string(), description: "truncate middle to bound with loss marker".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text","max_chars"],"properties":{"text":{"type":"string","maxLength":1000000},"max_chars":{"type":"integer","minimum":32,"maximum":1000000}}}), mutation_class: None, required_capability: None },
-            Contract { op: "verify".to_string(), description: "verify capture fidelity against original".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text","max_chars","captured"],"properties":{"text":{"type":"string","maxLength":1000000},"max_chars":{"type":"integer","minimum":32,"maximum":1000000},"captured":{"type":"string","maxLength":1000000}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "capture".to_string(), description: "truncate middle to bound with loss marker".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text","max_chars"],"properties":{"text":{"type":"string","maxLength":1000000},"max_chars":{"type":"integer","minimum":32,"maximum":1000000}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+            Contract { op: "verify".to_string(), description: "verify capture fidelity against original".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text","max_chars","captured"],"properties":{"text":{"type":"string","maxLength":1000000},"max_chars":{"type":"integer","minimum":32,"maximum":1000000},"captured":{"type":"string","maxLength":1000000}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.into(), chain: true },
