@@ -13,10 +13,13 @@
         "additionalProperties": false,
         "properties": {
           "events": {
+            "description": "canonical from/to node identities, from != to, total identity text at most 10000000 bytes (handler-enforced)",
             "items": {
               "additionalProperties": false,
               "properties": {
                 "duration": {
+                  "default": 0,
+                  "description": "finite non-negative, integers within 2^53 exact range (handler-enforced)",
                   "minimum": 0,
                   "type": "number"
                 },
@@ -26,6 +29,7 @@
                   "type": "string"
                 },
                 "time": {
+                  "description": "finite, integers within 2^53 exact range (handler-enforced)",
                   "type": "number"
                 },
                 "to": {
@@ -46,14 +50,17 @@
             "type": "array"
           },
           "source": {
+            "description": "canonical identity: non-blank unpadded, no control/invisible (handler-enforced)",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
           },
           "start_time": {
+            "description": "finite, integers within 2^53 exact range (handler-enforced)",
             "type": "number"
           },
           "target": {
+            "description": "canonical identity: non-blank unpadded, no control/invisible (handler-enforced)",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
@@ -67,6 +74,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "earliest_arrival"
     },
     {
@@ -75,13 +83,17 @@
         "additionalProperties": false,
         "properties": {
           "end_time": {
+            "description": "finite, at least start_time, integers within 2^53 exact range; absent means unbounded (handler-enforced)",
             "type": "number"
           },
           "events": {
+            "description": "canonical from/to node identities, from != to, total identity text at most 10000000 bytes (handler-enforced)",
             "items": {
               "additionalProperties": false,
               "properties": {
                 "duration": {
+                  "default": 0,
+                  "description": "finite non-negative, integers within 2^53 exact range (handler-enforced)",
                   "minimum": 0,
                   "type": "number"
                 },
@@ -91,6 +103,7 @@
                   "type": "string"
                 },
                 "time": {
+                  "description": "finite, integers within 2^53 exact range (handler-enforced)",
                   "type": "number"
                 },
                 "to": {
@@ -111,11 +124,13 @@
             "type": "array"
           },
           "source": {
+            "description": "canonical identity: non-blank unpadded, no control/invisible (handler-enforced)",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
           },
           "start_time": {
+            "description": "finite, integers within 2^53 exact range (handler-enforced)",
             "type": "number"
           }
         },
@@ -126,6 +141,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "reachable"
     }
   ],

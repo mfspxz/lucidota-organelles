@@ -14,37 +14,95 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave101: bounded/masked error echo.
+/// Wave136: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave136: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave136: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    field_named(input, key, key)
 }
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+fn field_named<'a>(input: &'a Value, key: &str, name: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{name}: missing required field")))
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
-        .ok_or_else(|| err("number array required"))?
+        .ok_or_else(|| err(format!("{name}: expected array, got {}", shape(v))))?
         .iter()
-        .map(|x| {
+        .enumerate()
+        .map(|(i, x)| {
             // Integers beyond 2^53 round through f64; reject rather
-            // than silently accept the rounded value (wave68).
+            // than silently accept the rounded value.
             if x.as_u64().is_some_and(|u| u > (1u64 << 53))
                 || x.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
             {
-                return Err(err("integer beyond exact f64 range"));
+                return Err(err(format!(
+                    "{name}[{i}]: integer beyond exact f64 range (2^53)"
+                )));
             }
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+            x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}]: expected finite number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    let v = field(input, key)?;
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
+    }
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -55,8 +113,8 @@ fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError>
     }
 }
 #[allow(dead_code)]
-fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
-    let a = f64_list(v)?;
+fn point(v: &Value, name: &str) -> Result<(f64, f64), OrganelleError> {
+    let a = f64_list(v, name)?;
     if a.len() != 2 {
         return Err(err("point must be [x, y]"));
     }
@@ -115,13 +173,15 @@ pub fn compute_phash(values: &[f64]) -> u64 {
 /// Wave101: canonical identity (non-blank, unpadded, <=4096 chars, no
 /// control/invisible/bidi characters minting lookalikes).
 fn canonical_id(s: &str) -> bool {
-    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = v
         .as_object()
-        .ok_or_else(|| err(format!("{what} object required")))?;
+        .ok_or_else(|| err(format!("{what} object required, got {}", shape(v))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {} in {what}", echo(k))));
     }
@@ -137,7 +197,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if input["values"].as_array().map(|a| a.len()).unwrap_or(0) > 100_000 {
                 return Err(err("values exceeds 100000"));
             }
-            let values = f64_list(&input["values"])?;
+            let _ = field(input, "values")?;
+            let values = f64_list(&input["values"], "values")?;
             if values.len() < 2 {
                 return Err(err("dhash requires at least 2 values"));
             }
@@ -150,7 +211,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if input["values"].as_array().map(|a| a.len()).unwrap_or(0) > 64 {
                 return Err(err("phash requires 1..=64 values"));
             }
-            let values = f64_list(&input["values"])?;
+            let _ = field(input, "values")?;
+            let values = f64_list(&input["values"], "values")?;
             if values.is_empty() {
                 return Err(err("phash requires 1..=64 values"));
             }
@@ -158,8 +220,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "hamming" => {
             check_fields(input, &["a", "b"], "input")?;
-            let a = input["a"].as_u64().ok_or_else(|| err("a required (u64)"))?;
-            let b = input["b"].as_u64().ok_or_else(|| err("b required (u64)"))?;
+            let a = field(input, "a")?
+                .as_u64()
+                .ok_or_else(|| err(format!("a: expected u64, got {}", shape(&input["a"]))))?;
+            let b = field(input, "b")?
+                .as_u64()
+                .ok_or_else(|| err(format!("b: expected u64, got {}", shape(&input["b"]))))?;
             Ok(serde_json::json!({"hamming": (a ^ b).count_ones()}))
         }
         "cluster" => {
@@ -168,17 +234,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // be masked by hashes shape/cap/name errors (wave68).
             let max_distance = match input.get("max_distance") {
                 None => 4,
-                Some(v) => v
-                    .as_u64()
-                    .filter(|m| *m <= 64)
-                    .ok_or_else(|| err("max_distance must be an integer in 0..=64"))?
-                    as u32,
+                Some(v) => v.as_u64().filter(|m| *m <= 64).ok_or_else(|| {
+                    err(format!(
+                        "max_distance must be an integer in 0..=64, got {}",
+                        shape(v)
+                    ))
+                })? as u32,
             };
             // Sorted-name iteration (serde_json object); Python used dict
             // insertion order — identical when names arrive sorted.
-            let hashes = input["hashes"]
-                .as_object()
-                .ok_or_else(|| err("hashes object required"))?;
+            let hashes = field(input, "hashes")?.as_object().ok_or_else(|| {
+                err(format!(
+                    "hashes: expected object, got {}",
+                    shape(&input["hashes"])
+                ))
+            })?;
             if hashes.len() > 100_000 {
                 return Err(err("hashes exceeds 100000"));
             }
@@ -188,9 +258,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("hash names must be canonical identities"));
             }
             let get = |k: &str| {
-                hashes[k]
-                    .as_u64()
-                    .ok_or_else(|| err("hash values must be u64"))
+                hashes[k].as_u64().ok_or_else(|| {
+                    err(format!(
+                        "hashes.{}: expected u64, got {}",
+                        echo(k),
+                        shape(&hashes[k])
+                    ))
+                })
             };
             let mut clusters: Vec<Vec<String>> = Vec::new();
             let mut heads: Vec<u64> = Vec::new();
@@ -238,29 +312,29 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "dhash".to_string(),
                 description: "Difference hash bits of a value series".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":100000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":100000,"description":"finite numbers, integers within 2^53 exact range (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "phash".to_string(),
                 description: "Average hash bits (first 64 values)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":64}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":64,"description":"finite numbers, integers within 2^53 exact range (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "hamming".to_string(),
                 description: "Bit-count hamming distance of two hashes".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"integer","minimum":0},"b":{"type":"integer","minimum":0}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"integer","minimum":0,"description":"u64 0..=18446744073709551615 (handler-enforced)"},"b":{"type":"integer","minimum":0,"description":"u64 0..=18446744073709551615 (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "cluster".to_string(),
                 description: "Greedy cluster names by phash distance to cluster head".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["hashes"],"properties":{"hashes":{"type":"object","additionalProperties":{"type":"integer","minimum":0}},"max_distance":{"type":"integer","minimum":0,"maximum":64}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["hashes"],"properties":{"hashes":{"type":"object","additionalProperties":{"type":"integer","minimum":0},"description":"canonical hash names (non-blank unpadded, at most 4096 chars, no control/invisible) to u64 values, at most 100000 entries, pair-check budget 10000000 (handler-enforced)"},"max_distance":{"type":"integer","minimum":0,"maximum":64,"default":4}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

@@ -19,23 +19,72 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
-/// Wave105: bounded/masked error echo.
+/// Wave136: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave136: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave136: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    field_named(input, key, key)
+}
+#[allow(dead_code)]
+fn field_named<'a>(input: &'a Value, key: &str, name: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{name}: missing required field")))
 }
 #[allow(dead_code)]
 /// Wave105: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -46,7 +95,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
 fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
     let s = v
         .as_str()
-        .ok_or_else(|| err(format!("{what}: string required")))?;
+        .ok_or_else(|| err(format!("{what}: expected string, got {}", shape(v))))?;
     // Wave105: canonical identity; invisible/bidi lookalikes were
     // distinct nodes beside the plain form.
     if !canonical(s) {
@@ -60,9 +109,12 @@ struct Graph {
     inn: Vec<Vec<usize>>,
 }
 fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
-    let edges = input["edges"]
-        .as_array()
-        .ok_or_else(|| err("edges: array required"))?;
+    let edges = field(input, "edges")?.as_array().ok_or_else(|| {
+        err(format!(
+            "edges: expected array, got {}",
+            shape(&input["edges"])
+        ))
+    })?;
     if edges.is_empty() || edges.len() > 100_000 {
         return Err(err("edges: 1..=100000 required"));
     }
@@ -81,12 +133,14 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     let _ = budget;
     let mut set: BTreeSet<String> = BTreeSet::new();
     if let Some(ns) = input.get("nodes") {
-        let ns = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
+        let ns = ns
+            .as_array()
+            .ok_or_else(|| err(format!("nodes: expected array, got {}", shape(ns))))?;
         if ns.len() > 100_000 {
             return Err(err("nodes: too large"));
         }
-        for n in ns {
-            if !set.insert(node(n, "nodes[]")?) {
+        for (ni, n) in ns.iter().enumerate() {
+            if !set.insert(node(n, &format!("nodes[{ni}]"))?) {
                 return Err(err("nodes: duplicates not allowed"));
             }
             if set.len() > 256 {
@@ -95,12 +149,18 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
         }
     }
     let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
-    for e in edges {
+    for (ei, e) in edges.iter().enumerate() {
         check_fields(e, &["from", "to"])?;
-        let f = node(&e["from"], "edges[].from")?;
-        let t = node(&e["to"], "edges[].to")?;
+        let f = node(
+            field_named(e, "from", &format!("edges[{ei}].from"))?,
+            &format!("edges[{ei}].from"),
+        )?;
+        let t = node(
+            field_named(e, "to", &format!("edges[{ei}].to"))?,
+            &format!("edges[{ei}].to"),
+        )?;
         if f == t {
-            return Err(err("edges[]: from != to required"));
+            return Err(err(format!("edges[{ei}]: from != to required")));
         }
         set.insert(f.clone());
         set.insert(t.clone());
@@ -129,7 +189,12 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
 }
 fn decay(input: &Value) -> Result<f64, OrganelleError> {
     let c = match input.get("decay") {
-        Some(v) => v.as_f64().ok_or_else(|| err("decay: numeric required"))?,
+        Some(v) => v.as_f64().ok_or_else(|| {
+            err(format!(
+                "decay: expected finite number in (0,1), got {}",
+                shape(v)
+            ))
+        })?,
         None => 0.8,
     };
     if !c.is_finite() || c <= 0.0 || c >= 1.0 {
@@ -184,26 +249,36 @@ fn simrank(g: &Graph, c: f64) -> (Vec<Vec<f64>>, usize, f64) {
 }
 fn validate_nodes_shape(input: &Value) -> Result<(), OrganelleError> {
     if let Some(ns) = input.get("nodes") {
-        let ns = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
+        let ns = ns
+            .as_array()
+            .ok_or_else(|| err(format!("nodes: expected array, got {}", shape(ns))))?;
         if ns.len() > 100_000 {
             return Err(err("nodes: too large"));
         }
-        for n in ns {
-            node(n, "nodes[]")?;
+        for (ni, n) in ns.iter().enumerate() {
+            node(n, &format!("nodes[{ni}]"))?;
         }
     }
     Ok(())
 }
 fn validate_pairs_shape(input: &Value) -> Result<(), OrganelleError> {
     if let Some(ps) = input.get("pairs") {
-        let ps = ps.as_array().ok_or_else(|| err("pairs: array required"))?;
+        let ps = ps
+            .as_array()
+            .ok_or_else(|| err(format!("pairs: expected array, got {}", shape(ps))))?;
         if ps.len() > 100_000 {
             return Err(err("pairs: too large"));
         }
-        for p in ps {
+        for (pi, p) in ps.iter().enumerate() {
             check_fields(p, &["a", "b"])?;
-            node(&p["a"], "pairs[].a")?;
-            node(&p["b"], "pairs[].b")?;
+            node(
+                field_named(p, "a", &format!("pairs[{pi}].a"))?,
+                &format!("pairs[{pi}].a"),
+            )?;
+            node(
+                field_named(p, "b", &format!("pairs[{pi}].b"))?,
+                &format!("pairs[{pi}].b"),
+            )?;
         }
     }
     Ok(())
@@ -222,14 +297,22 @@ pub fn similarity(input: &Value) -> Result<Value, OrganelleError> {
     let mut rows = Vec::new();
     match input.get("pairs") {
         Some(ps) => {
-            let ps = ps.as_array().ok_or_else(|| err("pairs: array required"))?;
+            let ps = ps
+                .as_array()
+                .ok_or_else(|| err(format!("pairs: expected array, got {}", shape(ps))))?;
             if ps.len() > 100_000 {
                 return Err(err("pairs: too large"));
             }
-            for p in ps {
+            for (pi, p) in ps.iter().enumerate() {
                 check_fields(p, &["a", "b"])?;
-                let a = node(&p["a"], "pairs[].a")?;
-                let b = node(&p["b"], "pairs[].b")?;
+                let a = node(
+                    field_named(p, "a", &format!("pairs[{pi}].a"))?,
+                    &format!("pairs[{pi}].a"),
+                )?;
+                let b = node(
+                    field_named(p, "b", &format!("pairs[{pi}].b"))?,
+                    &format!("pairs[{pi}].b"),
+                )?;
                 let (ia, ib) = (
                     *g.idx.get(&a).ok_or_else(|| err("pairs: unknown node"))?,
                     *g.idx.get(&b).ok_or_else(|| err("pairs: unknown node"))?,
@@ -255,13 +338,16 @@ pub fn topk(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["edges", "nodes", "decay", "node", "k"])?;
     let c = decay(input)?;
     validate_nodes_shape(input)?;
-    let k = input["k"]
-        .as_u64()
-        .ok_or_else(|| err("k: positive integer required"))?;
+    let k = field(input, "k")?.as_u64().ok_or_else(|| {
+        err(format!(
+            "k: expected positive integer, got {}",
+            shape(&input["k"])
+        ))
+    })?;
     if k == 0 {
         return Err(err("k: >=1 required"));
     }
-    let q = node(&input["node"], "node")?;
+    let q = node(field(input, "node")?, "node")?;
     let g = parse_graph(input)?;
     let qi = *g.idx.get(&q).ok_or_else(|| err("node: unknown"))?;
     let (s, iter, delta) = simrank(&g, c);
@@ -294,8 +380,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "simrank".to_string(), codon: "sp".to_string(),
         version: "1.0.0".to_string(), description: "SimRank structural-context similarity: exact fixed point over in-neighbourhoods, pair scores and top-k".to_string(),
-        contracts: vec![Contract { op: "similarity".to_string(), description: "SimRank pair similarities (all pairs or requested pairs) at decay C".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["from","to"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096}}}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"decay":{"type":"number","minimum":0,"maximum":1,"default":0.8},"pairs":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096}}}}},"required":["edges"]}), mutation_class: None, required_capability: None },
-            Contract { op: "topk".to_string(), description: "Top-k most SimRank-similar nodes to a query node".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["from","to"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096}}}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"decay":{"type":"number","minimum":0,"maximum":1,"default":0.8},"node":{"type":"string","minLength":1,"maxLength":4096},"k":{"type":"integer","minimum":1}},"required":["edges","node","k"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "similarity".to_string(), description: "SimRank pair similarities (all pairs or requested pairs) at decay C".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"description":"canonical from/to identities, from != to, at most 256 distinct nodes total, total identity text at most 10000000 bytes (handler-enforced)","items":{"type":"object","additionalProperties":false,"required":["from","to"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096}}}},"nodes":{"type":"array","maxItems":100000,"description":"distinct canonical identities; total distinct nodes at most 256 (handler-enforced)","items":{"type":"string","minLength":1,"maxLength":4096}},"decay":{"type":"number","minimum":0,"maximum":1,"default":0.8,"description":"finite in (0,1), exclusive bounds (handler-enforced)"},"pairs":{"type":"array","maxItems":100000,"description":"canonical node identities present in the graph (handler-enforced)","items":{"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096}}}}},"required":["edges"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+            Contract { op: "topk".to_string(), description: "Top-k most SimRank-similar nodes to a query node".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"description":"canonical from/to identities, from != to, at most 256 distinct nodes total, total identity text at most 10000000 bytes (handler-enforced)","items":{"type":"object","additionalProperties":false,"required":["from","to"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096}}}},"nodes":{"type":"array","maxItems":100000,"description":"distinct canonical identities; total distinct nodes at most 256 (handler-enforced)","items":{"type":"string","minLength":1,"maxLength":4096}},"decay":{"type":"number","minimum":0,"maximum":1,"default":0.8,"description":"finite in (0,1), exclusive bounds (handler-enforced)"},"node":{"type":"string","minLength":1,"maxLength":4096,"description":"canonical identity present in the graph (handler-enforced)"},"k":{"type":"integer","minimum":1,"description":"positive integer; result truncated to available nodes (handler-enforced)"}},"required":["edges","node","k"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

@@ -13,6 +13,7 @@
         "additionalProperties": false,
         "properties": {
           "values": {
+            "description": "finite numbers, integers within 2^53 exact range (handler-enforced)",
             "items": {
               "type": "number"
             },
@@ -26,6 +27,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "dhash"
     },
     {
@@ -34,6 +36,7 @@
         "additionalProperties": false,
         "properties": {
           "values": {
+            "description": "finite numbers, integers within 2^53 exact range (handler-enforced)",
             "items": {
               "type": "number"
             },
@@ -47,6 +50,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "phash"
     },
     {
@@ -55,10 +59,12 @@
         "additionalProperties": false,
         "properties": {
           "a": {
+            "description": "u64 0..=18446744073709551615 (handler-enforced)",
             "minimum": 0,
             "type": "integer"
           },
           "b": {
+            "description": "u64 0..=18446744073709551615 (handler-enforced)",
             "minimum": 0,
             "type": "integer"
           }
@@ -69,6 +75,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "hamming"
     },
     {
@@ -81,9 +88,11 @@
               "minimum": 0,
               "type": "integer"
             },
+            "description": "canonical hash names (non-blank unpadded, at most 4096 chars, no control/invisible) to u64 values, at most 100000 entries, pair-check budget 10000000 (handler-enforced)",
             "type": "object"
           },
           "max_distance": {
+            "default": 4,
             "maximum": 64,
             "minimum": 0,
             "type": "integer"
@@ -94,6 +103,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "cluster"
     }
   ],

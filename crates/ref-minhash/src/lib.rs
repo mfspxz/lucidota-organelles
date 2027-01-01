@@ -10,26 +10,81 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave104: bounded/masked error echo.
+/// Wave136: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave136: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave136: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    field_named(input, key, key)
+}
+#[allow(dead_code)]
+fn field_named<'a>(input: &'a Value, key: &str, name: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{name}: missing required field")))
 }
 /// Wave104: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
-fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+fn str_list(v: &Value, name: &str) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
-        .ok_or_else(|| err("string array required"))?
+        .ok_or_else(|| {
+            err(format!(
+                "{name}: expected string or array of strings, got {}",
+                shape(v)
+            ))
+        })?
         .iter()
-        .map(|x| {
+        .enumerate()
+        .map(|(i, x)| {
             x.as_str()
                 .map(|s| s.to_string())
-                .ok_or_else(|| err("string array required"))
+                .ok_or_else(|| err(format!("{name}[{i}]: expected string, got {}", shape(x))))
         })
         .collect()
 }
@@ -192,23 +247,29 @@ fn int_or(input: &Value, key: &str, default: u64, max: u64) -> Result<usize, Org
             .as_u64()
             .filter(|n| *n >= 1 && *n <= max)
             .map(|n| n as usize)
-            .ok_or_else(|| err(format!("{key} must be an integer in 1..={max}"))),
+            .ok_or_else(|| {
+                err(format!(
+                    "{key} must be an integer in 1..={max}, got {}",
+                    shape(v)
+                ))
+            }),
     }
 }
 fn tokens_from(input: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
     // width is validated even for list tokens (was silently ignored) and
     // before the required field, so a mistyped width is never masked.
     let width = int_or(input, "width", 5, 100_000)?;
-    if let Some(text) = input[key].as_str() {
+    let value = field(input, key)?;
+    if let Some(text) = value.as_str() {
         cap_chars(text, key)?;
         let sh = shingles(text, width)?;
         cap_len(sh.len(), "tokens")?;
         return Ok(sh);
     }
-    if let Some(arr) = input[key].as_array() {
+    if let Some(arr) = value.as_array() {
         cap_len(arr.len(), "tokens")?;
     }
-    let toks = str_list(&input[key])?;
+    let toks = str_list(value, key)?;
     // Empty tokens are established valid input (filtered by signature());
     // whitespace-only or padded tokens are distinct identities, rejected.
     // Wave104: canonical identity; invisible/bidi lookalike
@@ -227,7 +288,7 @@ fn tokens_from(input: &Value, key: &str) -> Result<Vec<String>, OrganelleError> 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -270,11 +331,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 }
                 let get = |key: &str| -> Result<Vec<u64>, OrganelleError> {
-                    input[key]
+                    field(input, key)?
                         .as_array()
-                        .ok_or_else(|| err("sig array required"))?
+                        .ok_or_else(|| {
+                            err(format!("{key}: expected array, got {}", shape(&input[key])))
+                        })?
                         .iter()
-                        .map(|v| v.as_u64().ok_or_else(|| err("sig u64 required")))
+                        .enumerate()
+                        .map(|(i, v)| {
+                            v.as_u64().ok_or_else(|| {
+                                err(format!("{key}[{i}]: expected u64, got {}", shape(v)))
+                            })
+                        })
                         .collect()
                 };
                 let (a, b) = (get("sig_a")?, get("sig_b")?);
@@ -289,7 +357,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "shingles" => {
             check_fields(input, &["text", "width"])?;
             let width = int_or(input, "width", 5, 100_000)?;
-            let text = input["text"].as_str().ok_or_else(|| err("text required"))?;
+            let text = field(input, "text")?.as_str().ok_or_else(|| {
+                err(format!(
+                    "text: expected string, got {}",
+                    shape(&input["text"])
+                ))
+            })?;
             cap_chars(text, "text")?;
             let sh = shingles(text, width)?;
             Ok(serde_json::json!({"shingles": sh, "width": width}))
@@ -313,22 +386,22 @@ pub fn manifest() -> OrganelleManifest {
                 op: "signature".to_string(),
                 description: "MinHash signature of tokens (or text shingles); k/width optional"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["tokens"],"additionalProperties":false,"properties":{"tokens":{"maxItems":100000},"width":{"type":"integer","minimum":1,"maximum":100000,"default":5},"k":{"type":"integer","minimum":1,"maximum":100000,"default":128}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":["tokens"],"additionalProperties":false,"properties":{"tokens":{"maxItems":100000,"description":"string text (shingled by width, at most 1000000 chars) or array of canonical tokens (non-blank unpadded, at most 4096 chars, no whitespace/control/invisible; empty tokens filtered), at most 100000 tokens (handler-enforced)"},"width":{"type":"integer","minimum":1,"maximum":100000,"default":5},"k":{"type":"integer","minimum":1,"maximum":100000,"default":128}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "similarity".to_string(),
                 description: "Estimated Jaccard from signatures or token/text sets a/b".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"a":{"maxItems":100000},"b":{"maxItems":100000},"sig_a":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0}},"sig_b":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0}},"width":{"type":"integer","minimum":1,"maximum":100000,"default":5},"k":{"type":"integer","minimum":1,"maximum":100000,"default":128}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"a":{"maxItems":100000,"description":"string text or canonical token array as signature.tokens; either a/b or sig_a/sig_b required (handler-enforced)"},"b":{"maxItems":100000,"description":"string text or canonical token array as signature.tokens (handler-enforced)"},"sig_a":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0},"description":"u64 values 0..=18446744073709551615, equal length to sig_b, non-empty (handler-enforced)"},"sig_b":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0},"description":"u64 values 0..=18446744073709551615, equal length to sig_a, non-empty (handler-enforced)"},"width":{"type":"integer","minimum":1,"maximum":100000,"default":5},"k":{"type":"integer","minimum":1,"maximum":100000,"default":128}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "shingles".to_string(),
                 description: "Word shingles of text; width optional (default 5)".to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["text"],"additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000},"width":{"type":"integer","minimum":1,"maximum":100000,"default":5}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

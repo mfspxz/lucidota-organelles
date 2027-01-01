@@ -14,44 +14,95 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave101: bounded/masked error echo.
+/// Wave136: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave136: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave136: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    field_named(input, key, key)
 }
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+fn field_named<'a>(input: &'a Value, key: &str, name: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{name}: missing required field")))
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
-        .ok_or_else(|| err("number array required"))?
+        .ok_or_else(|| err(format!("{name}: expected array, got {}", shape(v))))?
         .iter()
-        .map(|x| {
-            // Integers beyond 2^53 round through f64; reject rather
-            // than silently accept the rounded value (wave67).
+        .enumerate()
+        .map(|(i, x)| {
+            // Wave136: integers beyond 2^53 round through f64; reject rather than accept
+            // the rounded value.
             if x.as_u64().is_some_and(|u| u > (1u64 << 53))
                 || x.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
             {
-                return Err(err("integer beyond exact f64 range"));
+                return Err(err(format!(
+                    "{name}[{i}]: integer beyond exact f64 range (2^53)"
+                )));
             }
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+            x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}]: expected finite number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    if input[key].as_u64().is_some_and(|u| u > (1u64 << 53))
-        || input[key]
-            .as_i64()
-            .is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    let v = field(input, key)?;
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
     {
-        return Err(err("integer beyond exact f64 range"));
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
     }
-    input[key]
-        .as_f64()
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -62,8 +113,8 @@ fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError>
     }
 }
 #[allow(dead_code)]
-fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
-    let a = f64_list(v)?;
+fn point(v: &Value, name: &str) -> Result<(f64, f64), OrganelleError> {
+    let a = f64_list(v, name)?;
     if a.len() != 2 {
         return Err(err("point must be [x, y]"));
     }
@@ -73,7 +124,7 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = v
         .as_object()
-        .ok_or_else(|| err(format!("{what} object required")))?;
+        .ok_or_else(|| err(format!("{what} object required, got {}", shape(v))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {} in {what}", echo(k))));
     }
@@ -83,8 +134,10 @@ fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), Organelle
 /// Wave101: canonical identity (non-blank, unpadded, <=4096 chars, no
 /// control/invisible/bidi characters minting lookalikes).
 fn canonical_id(s: &str) -> bool {
-    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 pub fn length(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
@@ -101,7 +154,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "length" => {
             check_fields(input, &["a", "b"], "input")?;
             Ok(serde_json::json!({"length": finite(
-            length(point(&input["a"])?, point(&input["b"])?),
+            length(point(field(input, "a")?, "a")?, point(field(input, "b")?, "b")?),
             "length",
         )?}))
         }
@@ -113,9 +166,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if path_weight < 0.0 {
                 return Err(err("path_weight must be non-negative"));
             }
-            let nodes_obj = input["nodes"]
-                .as_object()
-                .ok_or_else(|| err("nodes object required"))?;
+            let nodes_obj = field(input, "nodes")?.as_object().ok_or_else(|| {
+                err(format!(
+                    "nodes: expected object, got {}",
+                    shape(&input["nodes"])
+                ))
+            })?;
             if nodes_obj.len() > 100_000 {
                 return Err(err("nodes exceeds 100000"));
             }
@@ -132,18 +188,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut nodes: std::collections::HashMap<String, (f64, f64)> =
                 std::collections::HashMap::new();
             for (k, v) in nodes_obj {
-                nodes.insert(k.clone(), point(v)?);
+                nodes.insert(k.clone(), point(v, &format!("nodes.{}", echo(k)))?);
             }
-            let root = input["root"]
+            let root = field(input, "root")?
                 .as_str()
-                .ok_or_else(|| err("root required"))?
+                .ok_or_else(|| {
+                    err(format!(
+                        "root: expected string, got {}",
+                        shape(&input["root"])
+                    ))
+                })?
                 .to_string();
             if !nodes.contains_key(&root) {
                 return Err(err("root not in nodes"));
             }
-            let edges = input["edges"]
-                .as_array()
-                .ok_or_else(|| err("edges array required"))?;
+            let edges = field(input, "edges")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "edges: expected array, got {}",
+                    shape(&input["edges"])
+                ))
+            })?;
             // A tree on n nodes has exactly n-1 edges; anything else is
             // a cycle and/or a disconnected forest, whose partial DFS
             // cost must not pass as a tree cost.
@@ -155,17 +219,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut seen: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::new();
             let mut material = 0.0f64;
-            for e in edges {
-                let pair = e
-                    .as_array()
-                    .filter(|a| a.len() == 2)
-                    .ok_or_else(|| err("edge must be [a, b]"))?;
-                let a = pair[0]
-                    .as_str()
-                    .ok_or_else(|| err("edge endpoints must be names"))?;
-                let b = pair[1]
-                    .as_str()
-                    .ok_or_else(|| err("edge endpoints must be names"))?;
+            for (ei, e) in edges.iter().enumerate() {
+                let pair = e.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                    err(format!(
+                        "edges[{ei}]: expected [a, b] array, got {}",
+                        shape(e)
+                    ))
+                })?;
+                let a = pair[0].as_str().ok_or_else(|| {
+                    err(format!(
+                        "edges[{ei}][0]: expected string, got {}",
+                        shape(&pair[0])
+                    ))
+                })?;
+                let b = pair[1].as_str().ok_or_else(|| {
+                    err(format!(
+                        "edges[{ei}][1]: expected string, got {}",
+                        shape(&pair[1])
+                    ))
+                })?;
                 if a == b {
                     return Err(err("self-loop edge is not a tree edge"));
                 }
@@ -236,15 +308,15 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "length".to_string(),
                 description: "Euclidean length between two points".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"b":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"finite [x, y], integers within 2^53 exact range (handler-enforced)"},"b":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"finite [x, y], integers within 2^53 exact range (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "tree_cost".to_string(),
                 description: "Material length + path_weight * root-path lengths (DFS)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edges","root"],"properties":{"nodes":{"type":"object","additionalProperties":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}},"edges":{"type":"array","maxItems":100000,"items":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"minItems":2,"maxItems":2}},"root":{"type":"string","minLength":1,"maxLength":4096},"path_weight":{"type":"number","minimum":0}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edges","root"],"properties":{"nodes":{"type":"object","description":"canonical node names (non-blank unpadded, at most 4096 chars, no control/invisible), non-empty, at most 100000 nodes, total name text at most 10000000 bytes (handler-enforced)","additionalProperties":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"finite [x, y], integers within 2^53 exact range (handler-enforced)"}},"edges":{"type":"array","maxItems":100000,"description":"exactly n_nodes-1 tree edges, no self-loops/duplicates, endpoints in nodes, connected from root (handler-enforced)","items":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"minItems":2,"maxItems":2}},"root":{"type":"string","minLength":1,"maxLength":4096,"description":"canonical node name present in nodes (handler-enforced)"},"path_weight":{"type":"number","minimum":0,"default":0.2,"description":"finite non-negative, integers within 2^53 exact range (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

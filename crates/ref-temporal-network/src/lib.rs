@@ -28,24 +28,73 @@ struct Event {
     duration: f64,
 }
 
-/// Wave106: bounded/masked error echo.
+/// Wave136: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave136: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave136: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    field_named(input, key, key)
+}
+#[allow(dead_code)]
+fn field_named<'a>(input: &'a Value, key: &str, name: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{name}: missing required field")))
 }
 #[allow(dead_code)]
 /// Wave106: canonical identity (non-blank unpadded, <=4096 chars, no
 /// control/invisible/bidi lookalikes).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let o = input
         .as_object()
-        .ok_or_else(|| err("input object required"))?;
+        .ok_or_else(|| err(format!("input object required, got {}", shape(input))))?;
     for k in o.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -76,7 +125,12 @@ fn exact_f64(x: &Value) -> Option<f64> {
     x.as_f64().filter(|f| f.is_finite())
 }
 fn finite(v: &Value, what: &str) -> Result<f64, OrganelleError> {
-    let x = exact_f64(v).ok_or_else(|| err(format!("{what}: numeric required")))?;
+    let x = exact_f64(v).ok_or_else(|| {
+        err(format!(
+            "{what}: expected finite number within 2^53 exact-integer range, got {}",
+            shape(v)
+        ))
+    })?;
     if !x.is_finite() {
         return Err(err(format!("{what}: finite required")));
     }
@@ -85,7 +139,7 @@ fn finite(v: &Value, what: &str) -> Result<f64, OrganelleError> {
 fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
     let s = v
         .as_str()
-        .ok_or_else(|| err(format!("{what}: string required")))?;
+        .ok_or_else(|| err(format!("{what}: expected string, got {}", shape(v))))?;
     // Wave106: canonical identity; invisible/bidi lookalikes were
     // distinct nodes beside the plain form.
     if !canonical(s) {
@@ -96,9 +150,12 @@ fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
     Ok(s.to_string())
 }
 fn parse_events(input: &Value) -> Result<Vec<Event>, OrganelleError> {
-    let evs = input["events"]
-        .as_array()
-        .ok_or_else(|| err("events: array required"))?;
+    let evs = field(input, "events")?.as_array().ok_or_else(|| {
+        err(format!(
+            "events: expected array, got {}",
+            shape(&input["events"])
+        ))
+    })?;
     if evs.is_empty() || evs.len() > 100_000 {
         return Err(err("events: 1..=100000 required"));
     }
@@ -116,26 +173,35 @@ fn parse_events(input: &Value) -> Result<Vec<Event>, OrganelleError> {
     }
     let _ = budget;
     let mut out = Vec::with_capacity(evs.len());
-    for e in evs {
+    for (ei, e) in evs.iter().enumerate() {
         check_fields(e, &["from", "to", "time", "duration"])?;
-        let from = node(&e["from"], "events[].from")?;
-        let to = node(&e["to"], "events[].to")?;
+        let from = node(
+            field_named(e, "from", &format!("events[{ei}].from"))?,
+            &format!("events[{ei}].from"),
+        )?;
+        let to = node(
+            field_named(e, "to", &format!("events[{ei}].to"))?,
+            &format!("events[{ei}].to"),
+        )?;
         if from == to {
-            return Err(err("events[]: from != to required"));
+            return Err(err(format!("events[{ei}]: from != to required")));
         }
-        let time = finite(&e["time"], "events[].time")?;
+        let time = finite(
+            field_named(e, "time", &format!("events[{ei}].time"))?,
+            &format!("events[{ei}].time"),
+        )?;
         let duration = match e.get("duration") {
             Some(v) => {
-                let d = finite(v, "events[].duration")?;
+                let d = finite(v, &format!("events[{ei}].duration"))?;
                 if d < 0.0 {
-                    return Err(err("events[].duration: >=0 required"));
+                    return Err(err(format!("events[{ei}].duration: >=0 required")));
                 }
                 d
             }
             None => 0.0,
         };
         if !(time + duration).is_finite() {
-            return Err(err("events[]: time+duration overflow"));
+            return Err(err(format!("events[{ei}]: time+duration overflow")));
         }
         out.push(Event {
             from,
@@ -196,9 +262,9 @@ fn earliest(events: &[Event], source: &str, start: f64) -> HashMap<String, (f64,
 }
 pub fn earliest_arrival(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["events", "source", "target", "start_time"])?;
-    let start = finite(&input["start_time"], "start_time")?;
-    let source = node(&input["source"], "source")?;
-    let target = node(&input["target"], "target")?;
+    let start = finite(field(input, "start_time")?, "start_time")?;
+    let source = node(field(input, "source")?, "source")?;
+    let target = node(field(input, "target")?, "target")?;
     let events = parse_events(input)?;
     if source == target {
         return Ok(serde_json::json!({"source": source, "target": target,
@@ -234,11 +300,11 @@ pub fn reachable(input: &Value) -> Result<Value, OrganelleError> {
         Some(v) => finite(v, "end_time")?,
         None => f64::INFINITY,
     };
-    let start = finite(&input["start_time"], "start_time")?;
+    let start = finite(field(input, "start_time")?, "start_time")?;
     if end < start {
         return Err(err("end_time must be >= start_time"));
     }
-    let source = node(&input["source"], "source")?;
+    let source = node(field(input, "source")?, "source")?;
     let events = parse_events(input)?;
     let best = earliest(&events, &source, start);
     let mut rows: Vec<Value> = best
@@ -296,8 +362,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "temporal-network".to_string(), codon: "te".to_string(),
         version: "1.0.0".to_string(), description: "Temporal network analysis: earliest-arrival time-respecting paths and temporal reachability vs static".to_string(),
-        contracts: vec![Contract { op: "earliest_arrival".to_string(), description: "Earliest arrival via time-respecting path (waiting allowed, FIFO)".to_string(), input_schema: serde_json::json!({"type":"object","required":["events","source","target","start_time"],"additionalProperties":false,"properties":{"events":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["from","to","time"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096},"time":{"type":"number"},"duration":{"type":"number","minimum":0}}}},"source":{"type":"string","minLength":1,"maxLength":4096},"target":{"type":"string","minLength":1,"maxLength":4096},"start_time":{"type":"number"}}}), mutation_class: None, required_capability: None },
-            Contract { op: "reachable".to_string(), description: "Temporally reachable set in window plus static-only gap".to_string(), input_schema: serde_json::json!({"type":"object","required":["events","source","start_time"],"additionalProperties":false,"properties":{"events":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["from","to","time"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096},"time":{"type":"number"},"duration":{"type":"number","minimum":0}}}},"source":{"type":"string","minLength":1,"maxLength":4096},"start_time":{"type":"number"},"end_time":{"type":"number"}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "earliest_arrival".to_string(), description: "Earliest arrival via time-respecting path (waiting allowed, FIFO)".to_string(), input_schema: serde_json::json!({"type":"object","required":["events","source","target","start_time"],"additionalProperties":false,"properties":{"events":{"type":"array","minItems":1,"maxItems":100000,"description":"canonical from/to node identities, from != to, total identity text at most 10000000 bytes (handler-enforced)","items":{"type":"object","additionalProperties":false,"required":["from","to","time"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096},"time":{"type":"number","description":"finite, integers within 2^53 exact range (handler-enforced)"},"duration":{"type":"number","minimum":0,"default":0,"description":"finite non-negative, integers within 2^53 exact range (handler-enforced)"}}}},"source":{"type":"string","minLength":1,"maxLength":4096,"description":"canonical identity: non-blank unpadded, no control/invisible (handler-enforced)"},"target":{"type":"string","minLength":1,"maxLength":4096,"description":"canonical identity: non-blank unpadded, no control/invisible (handler-enforced)"},"start_time":{"type":"number","description":"finite, integers within 2^53 exact range (handler-enforced)"}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+            Contract { op: "reachable".to_string(), description: "Temporally reachable set in window plus static-only gap".to_string(), input_schema: serde_json::json!({"type":"object","required":["events","source","start_time"],"additionalProperties":false,"properties":{"events":{"type":"array","minItems":1,"maxItems":100000,"description":"canonical from/to node identities, from != to, total identity text at most 10000000 bytes (handler-enforced)","items":{"type":"object","additionalProperties":false,"required":["from","to","time"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096},"time":{"type":"number","description":"finite, integers within 2^53 exact range (handler-enforced)"},"duration":{"type":"number","minimum":0,"default":0,"description":"finite non-negative, integers within 2^53 exact range (handler-enforced)"}}}},"source":{"type":"string","minLength":1,"maxLength":4096,"description":"canonical identity: non-blank unpadded, no control/invisible (handler-enforced)"},"start_time":{"type":"number","description":"finite, integers within 2^53 exact range (handler-enforced)"},"end_time":{"type":"number","description":"finite, at least start_time, integers within 2^53 exact range; absent means unbounded (handler-enforced)"}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

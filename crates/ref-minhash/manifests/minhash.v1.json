@@ -19,6 +19,7 @@
             "type": "integer"
           },
           "tokens": {
+            "description": "string text (shingled by width, at most 1000000 chars) or array of canonical tokens (non-blank unpadded, at most 4096 chars, no whitespace/control/invisible; empty tokens filtered), at most 100000 tokens (handler-enforced)",
             "maxItems": 100000
           },
           "width": {
@@ -33,6 +34,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "signature"
     },
     {
@@ -41,9 +43,11 @@
         "additionalProperties": false,
         "properties": {
           "a": {
+            "description": "string text or canonical token array as signature.tokens; either a/b or sig_a/sig_b required (handler-enforced)",
             "maxItems": 100000
           },
           "b": {
+            "description": "string text or canonical token array as signature.tokens (handler-enforced)",
             "maxItems": 100000
           },
           "k": {
@@ -53,6 +57,7 @@
             "type": "integer"
           },
           "sig_a": {
+            "description": "u64 values 0..=18446744073709551615, equal length to sig_b, non-empty (handler-enforced)",
             "items": {
               "minimum": 0,
               "type": "integer"
@@ -61,6 +66,7 @@
             "type": "array"
           },
           "sig_b": {
+            "description": "u64 values 0..=18446744073709551615, equal length to sig_a, non-empty (handler-enforced)",
             "items": {
               "minimum": 0,
               "type": "integer"
@@ -78,6 +84,7 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "similarity"
     },
     {
@@ -101,6 +108,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "shingles"
     }
   ],

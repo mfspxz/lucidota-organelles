@@ -14,37 +14,96 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave100: bounded/masked error echo.
+/// Wave136: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave136: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave136: missing vs null vs mistyped are distinct error classes.
+#[allow(dead_code)]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    field_named(input, key, key)
 }
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+fn field_named<'a>(input: &'a Value, key: &str, name: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{name}: missing required field")))
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
-        .ok_or_else(|| err("number array required"))?
+        .ok_or_else(|| err(format!("{name}: expected array, got {}", shape(v))))?
         .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+        .enumerate()
+        .map(|(i, x)| {
+            // Wave136: integers beyond 2^53 round through f64 (possum
+            // f64_list lacked this guard); reject rather than accept
+            // the rounded value.
+            if x.as_u64().is_some_and(|u| u > (1u64 << 53))
+                || x.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+            {
+                return Err(err(format!(
+                    "{name}[{i}]: integer beyond exact f64 range (2^53)"
+                )));
+            }
+            x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}]: expected finite number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    if input[key].as_u64().is_some_and(|u| u > (1u64 << 53))
-        || input[key]
-            .as_i64()
-            .is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    let v = field(input, key)?;
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53))
+        || v.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
     {
-        return Err(err("integer beyond exact f64 range"));
+        return Err(err(format!("{key}: integer beyond exact f64 range (2^53)")));
     }
-    input[key]
-        .as_f64()
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -55,8 +114,8 @@ fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError>
     }
 }
 #[allow(dead_code)]
-fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
-    let a = f64_list(v)?;
+fn point(v: &Value, name: &str) -> Result<(f64, f64), OrganelleError> {
+    let a = f64_list(v, name)?;
     if a.len() != 2 {
         return Err(err("point must be [x, y]"));
     }
@@ -66,7 +125,7 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = v
         .as_object()
-        .ok_or_else(|| err(format!("{what} object required")))?;
+        .ok_or_else(|| err(format!("{what} object required, got {}", shape(v))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {} in {what}", echo(k))));
     }
@@ -109,21 +168,23 @@ fn opt_str(e: &Value, key: &str) -> Result<String, OrganelleError> {
     match e.get(key) {
         None => Ok(String::new()),
         Some(Value::String(s)) => Ok(s.clone()),
-        Some(_) => Err(err(format!("{key} must be a string"))),
+        Some(v) => Err(err(format!("{key}: expected string, got {}", shape(v)))),
     }
 }
 /// Wave100: canonical identity (non-blank, unpadded, <=4096 chars, no
 /// control/invisible/bidi characters minting lookalikes).
 fn canonical_id(s: &str) -> bool {
-    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "haversine" => {
             check_fields(input, &["a", "b"], "input")?;
-            let a = point(&input["a"])?;
-            let b = point(&input["b"])?;
+            let a = point(field(input, "a")?, "a")?;
+            let b = point(field(input, "b")?, "b")?;
             Ok(serde_json::json!({"distance_m":
                 haversine_m(lat_lon(a.0, a.1)?, lat_lon(b.0, b.1)?)}))
         }
@@ -138,11 +199,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let sort_by_score = match input.get("sort_by_score") {
                 None => true,
                 Some(Value::Bool(b)) => *b,
-                Some(_) => return Err(err("sort_by_score must be a bool")),
+                Some(v) => {
+                    return Err(err(format!(
+                        "sort_by_score: expected boolean, got {}",
+                        shape(v)
+                    )))
+                }
             };
-            let raw_entities = input["entities"]
-                .as_array()
-                .ok_or_else(|| err("entities array required"))?;
+            let raw_entities = field(input, "entities")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "entities: expected array, got {}",
+                    shape(&input["entities"])
+                ))
+            })?;
             if raw_entities.len() > 100_000 {
                 return Err(err("entities exceeds 100000"));
             }
@@ -151,21 +220,32 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // address strings were unbounded and cloned/lowercased.
             let mut total_text = 0usize;
             let mut seen_ids = std::collections::HashSet::new();
-            for e in raw_entities {
+            for (ei, e) in raw_entities.iter().enumerate() {
                 check_fields(
                     e,
                     &["id", "lat", "lon", "category", "score", "address_signature"],
                     "entity",
                 )?;
-                let id = e["id"]
-                    .as_str()
-                    .filter(|s| canonical_id(s))
-                    .ok_or_else(|| err("entity id required (canonical identity string)"))?
-                    .to_string();
+                let id = match e.get("id") {
+                    None => return Err(err(format!("entities[{ei}].id: missing required field"))),
+                    Some(v) => v
+                        .as_str()
+                        .filter(|s| canonical_id(s))
+                        .ok_or_else(|| {
+                            err(format!(
+                                "entities[{ei}].id: expected canonical identity string, got {}",
+                                shape(v)
+                            ))
+                        })?
+                        .to_string(),
+                };
                 if !seen_ids.insert(id.clone()) {
                     return Err(err("duplicate entity id"));
                 }
-                let (lat, lon) = lat_lon(num(e, "lat")?, num(e, "lon")?)?;
+                let (lat, lon) = lat_lon(
+                    num(e, "lat").map_err(|x| err(format!("entities[{ei}]: {}", x.message)))?,
+                    num(e, "lon").map_err(|x| err(format!("entities[{ei}]: {}", x.message)))?,
+                )?;
                 let mut ent = Entity {
                     id,
                     lat,
@@ -235,15 +315,15 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "haversine".to_string(),
                 description: "Haversine distance in metres".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"b":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"[lat, lon] finite, lat in [-90,90], lon in [-180,180], integers within 2^53 exact range (handler-enforced)"},"b":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"[lat, lon] finite, lat in [-90,90], lon in [-180,180], integers within 2^53 exact range (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "filter".to_string(),
                 description: "Suppress near-duplicate entities within delta_m".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["entities"],"properties":{"entities":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","lat","lon"],"properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"lat":{"type":"number","minimum":-90,"maximum":90},"lon":{"type":"number","minimum":-180,"maximum":180},"category":{"type":"string","maxLength":1000000},"score":{"type":"number"},"address_signature":{"type":"string","maxLength":1000000}}}},"delta_m":{"type":"number","minimum":0},"sort_by_score":{"type":"boolean"}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["entities"],"properties":{"entities":{"type":"array","maxItems":100000,"description":"unique canonical entity ids, total id/category/address text at most 10000000 bytes, pair-work budget 10000000 (handler-enforced)","items":{"type":"object","additionalProperties":false,"required":["id","lat","lon"],"properties":{"id":{"type":"string","minLength":1,"maxLength":4096,"description":"canonical identity: non-blank unpadded, no control/invisible (handler-enforced)"},"lat":{"type":"number","minimum":-90,"maximum":90},"lon":{"type":"number","minimum":-180,"maximum":180},"category":{"type":"string","maxLength":10000000,"default":""},"score":{"type":"number","default":0,"description":"finite, integers within 2^53 exact range (handler-enforced)"},"address_signature":{"type":"string","maxLength":10000000,"default":""}}}},"delta_m":{"type":"number","minimum":0,"default":75.0,"description":"finite non-negative, integers within 2^53 exact range (handler-enforced)"},"sort_by_score":{"type":"boolean","default":true}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
