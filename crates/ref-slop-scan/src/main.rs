@@ -2,6 +2,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut threshold = 16u32;
+    let mut threshold_seen = false;
     let mut json = false;
     let mut paths = Vec::new();
     let mut it = args.iter();
@@ -10,13 +11,22 @@ fn main() -> ExitCode {
             "--json" => json = true,
             // Wave114: missing/mistyped threshold silently defaulted
             // to 16 and unknown flags were treated as paths.
-            "--threshold" => match it.next().and_then(|s| s.parse::<u32>().ok()) {
-                Some(n) => threshold = n,
-                None => {
-                    eprintln!("usage: slop-scan [--json] [--threshold N] <file>...");
+            // Wave142: duplicate --threshold silently last-won and
+            // out-of-range values never/always failed (score caps 30).
+            "--threshold" => {
+                if threshold_seen {
+                    eprintln!("duplicate --threshold");
                     return ExitCode::from(2);
                 }
-            },
+                threshold_seen = true;
+                match it.next().and_then(|s| s.parse::<u32>().ok()) {
+                    Some(n) if (1..=30).contains(&n) => threshold = n,
+                    _ => {
+                        eprintln!("usage: slop-scan [--json] [--threshold N] <file>... (threshold 1..=30)");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "-h" | "--help" => {
                 println!("slop-scan [--json] [--threshold N] <file>...  exit 1 if any score >= threshold");
                 return ExitCode::SUCCESS;

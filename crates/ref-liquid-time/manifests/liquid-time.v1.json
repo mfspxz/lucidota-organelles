@@ -8,7 +8,7 @@
   "codon": "lt",
   "contracts": [
     {
-      "description": "Stable sigmoid",
+      "description": "Stable sigmoid; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -26,10 +26,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "sigmoid"
     },
     {
-      "description": "Gate f = sigmoid(W[x;I]+b)",
+      "description": "Gate f = sigmoid(W[x;I]+b); W is [hidden][hidden+input]; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -79,10 +80,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "f"
     },
     {
-      "description": "One Euler LTC step",
+      "description": "One Euler LTC step; tau > 0 exclusive; dt > 0 exclusive; W is [hidden][hidden+input]; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -151,10 +153,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "step"
     },
     {
-      "description": "LTC over input sequence",
+      "description": "LTC over input sequence; tau > 0 exclusive; dt > 0 exclusive; W is [hidden][hidden+input]; I_seq equal non-empty rows; 10000000 forward work; legacy x/I validated but ignored; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -241,16 +244,18 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "forward"
     },
     {
-      "description": "numpy RNG init (rejected)",
+      "description": "numpy RNG init; init always rejected",
       "input_schema": {
         "additionalProperties": false,
         "properties": {},
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "init"
     }
   ],

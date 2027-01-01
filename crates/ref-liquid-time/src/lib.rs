@@ -28,23 +28,67 @@ fn exact_f64(v: &Value) -> Option<f64> {
     v.as_f64()
 }
 
+/// Wave142: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave142: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 /// Wave107: canonical identity (non-blank unpadded, <=4096 chars, no
 /// control/invisible/bidi lookalikes).
 #[allow(dead_code)]
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -53,24 +97,31 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     Ok(())
 }
 #[allow(dead_code)]
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+fn f64_list(v: &Value, what: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{what}: expected array, got {}", shape(v))))?;
     if a.len() > 100_000 {
         return Err(err("number array too large"));
     }
     a.iter()
-        .map(|x| {
-            exact_f64(x)
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite exact numbers required"))
+        .enumerate()
+        .map(|(i, x)| {
+            exact_f64(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{what}[{i}]: expected finite exact number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact_f64(&input[key])
+    let v = field(input, key)?;
+    exact_f64(v)
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -82,7 +133,7 @@ fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError>
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
-    let a = f64_list(v)?;
+    let a = f64_list(v, "point")?;
     if a.len() != 2 {
         return Err(err("point must be [x, y]"));
     }
@@ -90,10 +141,10 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 }
 
 #[allow(dead_code)]
-fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
+fn matrix(v: &Value, what: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
     let rows = v
         .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+        .ok_or_else(|| err(format!("{what}: expected array, got {}", shape(v))))?;
     if rows.len() > 100_000
         || rows
             .iter()
@@ -103,7 +154,10 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     {
         return Err(err("matrix too large"));
     }
-    rows.iter().map(f64_list).collect()
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| f64_list(r, &format!("{what}[{i}]")))
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -166,8 +220,8 @@ fn gate(input: &Value, x: &[f64], inp: &[f64]) -> Result<Vec<f64>, OrganelleErro
     if x.is_empty() || inp.is_empty() {
         return Err(err("x and I must be non-empty"));
     }
-    let w = matrix(&input["W"])?;
-    let b = f64_list(&input["b"])?;
+    let w = matrix(field(input, "W")?, "W")?;
+    let b = f64_list(field(input, "b")?, "b")?;
     // Exact shapes: zip-truncation silently dropped units/inputs.
     if w.len() != x.len()
         || b.len() != x.len()
@@ -239,7 +293,7 @@ fn tau_term(tau: f64, f: f64) -> f64 {
 }
 fn step(input: &Value, x: &[f64], inp: &[f64], dt: f64) -> Result<(Vec<f64>, f64), OrganelleError> {
     let tau = num(input, "tau")?;
-    let a = f64_list(&input["A"])?;
+    let a = f64_list(field(input, "A")?, "A")?;
     if tau <= 0.0 {
         return Err(err("tau must be > 0"));
     }
@@ -283,7 +337,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "sigmoid" => {
             check_fields(input, &["x"])?;
-            let x = f64_list(&input["x"])?;
+            let x = f64_list(field(input, "x")?, "x")?;
             if x.is_empty() {
                 return Err(err("x must be non-empty"));
             }
@@ -293,13 +347,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "f" => {
             check_fields(input, &["x", "I", "W", "b"])?;
             Ok(serde_json::json!({"f": gate(input,
-            &f64_list(&input["x"])?, &f64_list(&input["I"])?)?}))
+            &f64_list(field(input, "x")?, "x")?, &f64_list(field(input, "I")?, "I")?)?}))
         }
         "step" => {
             check_fields(input, &["x", "I", "W", "b", "tau", "A", "dt"])?;
             let dt = num_or(input, "dt", 0.1)?;
-            let (x_new, tau_sys) =
-                step(input, &f64_list(&input["x"])?, &f64_list(&input["I"])?, dt)?;
+            let (x_new, tau_sys) = step(
+                input,
+                &f64_list(field(input, "x")?, "x")?,
+                &f64_list(field(input, "I")?, "I")?,
+                dt,
+            )?;
             Ok(serde_json::json!({"x_new": x_new, "tau_sys": tau_sys}))
         }
         "forward" => {
@@ -311,13 +369,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 // values are rejected, never silently ignored.
             for key in ["x", "I"] {
                 if let Some(v) = input.get(key) {
-                    f64_list(v)?;
+                    f64_list(v, key)?;
                 }
             }
             // Optional x0 validated before required sequence/params.
             let x0_early = match input.get("x0") {
                 Some(v) => {
-                    let x0 = f64_list(v).map_err(|_| err("x0 must be a number array"))?;
+                    let x0 = f64_list(v, "x0")?;
                     if let Some(a) = input["A"].as_array() {
                         if x0.len() != a.len() {
                             return Err(err("x0 must be [hidden]"));
@@ -328,11 +386,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => None,
             };
             let dt = num_or(input, "dt", 0.1)?;
-            let seq = matrix(&input["I_seq"])?;
+            let seq = matrix(field(input, "I_seq")?, "I_seq")?;
             if seq.is_empty() || seq.iter().any(|r| r.is_empty() || r.len() != seq[0].len()) {
                 return Err(err("I_seq must be non-empty with equal non-empty rows"));
             }
-            let hidden = f64_list(&input["A"])?.len();
+            let hidden = f64_list(field(input, "A")?, "A")?.len();
             let work = seq
                 .len()
                 .saturating_mul(hidden)
@@ -385,37 +443,37 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "sigmoid".to_string(),
-                description: "Stable sigmoid".to_string(),
+                description: "Stable sigmoid; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["x"],"additionalProperties":false,"properties":{"x":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "f".to_string(),
-                description: "Gate f = sigmoid(W[x;I]+b)".to_string(),
+                description: "Gate f = sigmoid(W[x;I]+b); W is [hidden][hidden+input]; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["x","I","W","b"],"additionalProperties":false,"properties":{"x":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"I":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"W":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"b":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "step".to_string(),
-                description: "One Euler LTC step".to_string(),
+                description: "One Euler LTC step; tau > 0 exclusive; dt > 0 exclusive; W is [hidden][hidden+input]; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["x","I","W","b","tau","A"],"additionalProperties":false,"properties":{"x":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"I":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"W":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"b":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"tau":{"type":"number","minimum":0},"A":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"dt":{"type":"number","minimum":0,"default":0.1}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "forward".to_string(),
-                description: "LTC over input sequence".to_string(),
+                description: "LTC over input sequence; tau > 0 exclusive; dt > 0 exclusive; W is [hidden][hidden+input]; I_seq equal non-empty rows; 10000000 forward work; legacy x/I validated but ignored; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["I_seq","W","b","tau","A"],"additionalProperties":false,"properties":{"I_seq":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"W":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"b":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"tau":{"type":"number","minimum":0},"A":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"dt":{"type":"number","minimum":0,"default":0.1},"x0":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"x":{"type":"array","maxItems":100000,"items":{"type":"number"}},"I":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "init".to_string(),
-                description: "numpy RNG init (rejected)".to_string(),
+                description: "numpy RNG init; init always rejected".to_string(),
                 input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

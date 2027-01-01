@@ -8,7 +8,7 @@
   "codon": "e6",
   "contracts": [
     {
-      "description": "Stage accounting identity items_in=outcomes+unchanged",
+      "description": "Stage accounting identity items_in=outcomes+unchanged; non-negative integers",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -32,10 +32,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "accounting"
     },
     {
-      "description": "Guard verdict from check statuses",
+      "description": "Guard verdict from check statuses; status required; canonical identity id/name; unique id; extra element fields pass through; 4096 serialized element cap; 10000000 total element size",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -63,6 +64,9 @@
                   "type": "string"
                 }
               },
+              "required": [
+                "status"
+              ],
               "type": "object"
             },
             "maxItems": 100000,
@@ -75,10 +79,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "guard_verdict"
     },
     {
-      "description": "Harness verdict from suite statuses+gating",
+      "description": "Harness verdict from suite statuses+gating; status required; gating defaults to false; canonical identity id/name; unique id; extra element fields pass through; 4096 serialized element cap; 10000000 total element size",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -110,6 +115,9 @@
                   "type": "string"
                 }
               },
+              "required": [
+                "status"
+              ],
               "type": "object"
             },
             "maxItems": 100000,
@@ -122,6 +130,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "harness_verdict"
     }
   ],

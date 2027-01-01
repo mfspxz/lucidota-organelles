@@ -12,17 +12,60 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave102: bounded/masked error echo.
+/// Wave142: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave142: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 /// Wave102: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -91,7 +134,7 @@ fn sha256_hex(b: &[u8]) -> String {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -103,34 +146,62 @@ fn validate_elements(
     elems: &[Value],
     statuses: &[&str],
     harness: bool,
+    what: &str,
 ) -> Result<(), OrganelleError> {
     let mut seen_ids = std::collections::HashSet::new();
     // Wave102: total element-size budget; per-element cap alone
     // allowed ~400MB cloned/echoed whole.
     let mut total = 0usize;
-    for c in elems {
+    for (ei, c) in elems.iter().enumerate() {
+        if !c.is_object() {
+            return Err(err(format!(
+                "{what}[{ei}]: expected object, got {}",
+                shape(c)
+            )));
+        }
         // Mistyped gating is checked before status so a bogus status
         // cannot mask it.
         if harness {
             if let Some(g) = c.get("gating") {
                 if !g.is_boolean() {
-                    return Err(err("gating must be a boolean"));
+                    return Err(err(format!(
+                        "{what}[{ei}].gating: expected boolean, got {}",
+                        shape(g)
+                    )));
                 }
             }
         }
-        match c["status"].as_str() {
-            Some(s) if statuses.contains(&s) => {}
-            _ => return Err(err(format!("status must be {}", statuses.join("/")))),
+        match c.get("status") {
+            None => return Err(err(format!("{what}[{ei}].status: missing required field"))),
+            Some(v) => match v.as_str() {
+                Some(st) if statuses.contains(&st) => {}
+                Some(st) => {
+                    return Err(err(format!(
+                        "{what}[{ei}].status: must be {}, got {}",
+                        statuses.join("/"),
+                        echo(st)
+                    )))
+                }
+                None => {
+                    return Err(err(format!(
+                        "{what}[{ei}].status: expected string, got {}",
+                        shape(v)
+                    )))
+                }
+            },
         }
         // id/name are identities echoed in verdicts when present.
         for key in ["id", "name"] {
             if let Some(v) = c.get(key) {
-                // Wave102: canonical identity; bidi lookalike ids
-                // evaded duplicate detection.
-                let s = v
-                    .as_str()
-                    .filter(|s| canonical(s))
-                    .ok_or_else(|| err(format!("{key} must be a non-blank unpadded string")))?;
+                let s = v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "{what}[{ei}].{key}: expected string, got {}",
+                        shape(v)
+                    ))
+                })?;
+                if !canonical(s) {
+                    return Err(err(format!("{what}[{ei}].{key}: canonical identity required (non-blank unpadded string)")));
+                }
                 if key == "id" && !seen_ids.insert(s.to_string()) {
                     return Err(err(format!("duplicate id {}", echo(s))));
                 }
@@ -161,9 +232,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "accounting" => {
             check_fields(input, &["items_in", "outcomes", "unchanged_skipped"])?;
             let req_u64 = |key: &str| -> Result<u64, OrganelleError> {
-                input[key]
-                    .as_u64()
-                    .ok_or_else(|| err(format!("{key} required (non-negative integer)")))
+                let v = field(input, key)?;
+                v.as_u64().ok_or_else(|| {
+                    err(format!(
+                        "{key}: expected non-negative integer, got {}",
+                        shape(v)
+                    ))
+                })
             };
             let i = req_u64("items_in")?;
             let o = req_u64("outcomes")?;
@@ -173,19 +248,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "guard_verdict" => {
             check_fields(input, &["checks"])?;
-            cap_len(
-                input["checks"].as_array().map(|a| a.len()).unwrap_or(0),
-                "checks",
-            )?;
-            // Wave102: validate borrowed; clone only failed/gaps.
-            let checks = input["checks"]
+            let checks_v = field(input, "checks")?;
+            let checks = checks_v
                 .as_array()
-                .filter(|a| !a.is_empty())
-                .ok_or_else(|| err("checks required (non-empty array)"))?;
+                .ok_or_else(|| err(format!("checks: expected array, got {}", shape(checks_v))))?;
+            cap_len(checks.len(), "checks")?;
+            if checks.is_empty() {
+                return Err(err("checks required (non-empty array)"));
+            }
             validate_elements(
                 checks,
                 &["Passed", "Failed", "Unavailable", "Simulated", "Stub"],
                 false,
+                "checks",
             )?;
             let failed: Vec<Value> = checks
                 .iter()
@@ -213,14 +288,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "harness_verdict" => {
             check_fields(input, &["suites"])?;
-            cap_len(
-                input["suites"].as_array().map(|a| a.len()).unwrap_or(0),
-                "suites",
-            )?;
-            let suites = input["suites"]
+            let suites_v = field(input, "suites")?;
+            let suites = suites_v
                 .as_array()
-                .filter(|a| !a.is_empty())
-                .ok_or_else(|| err("suites required (non-empty array)"))?;
+                .ok_or_else(|| err(format!("suites: expected array, got {}", shape(suites_v))))?;
+            cap_len(suites.len(), "suites")?;
+            if suites.is_empty() {
+                return Err(err("suites required (non-empty array)"));
+            }
             validate_elements(
                 suites,
                 &[
@@ -232,6 +307,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "Fabricated",
                 ],
                 true,
+                "suites",
             )?;
             let gating: Vec<Value> = suites
                 .iter()
@@ -277,23 +353,23 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "accounting".to_string(),
-                description: "Stage accounting identity items_in=outcomes+unchanged".to_string(),
+                description: "Stage accounting identity items_in=outcomes+unchanged; non-negative integers".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"items_in":{"type":"integer","minimum":0},"outcomes":{"type":"integer","minimum":0},"unchanged_skipped":{"type":"integer","minimum":0}},"required":["items_in","outcomes","unchanged_skipped"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "guard_verdict".to_string(),
-                description: "Guard verdict from check statuses".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"checks":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","properties":{"status":{"type":"string","enum":["Passed","Failed","Unavailable","Simulated","Stub"]},"id":{"type":"string","minLength":1,"maxLength":4096},"name":{"type":"string","minLength":1,"maxLength":4096}}}}},"required":["checks"]}),
-                mutation_class: None,
+                description: "Guard verdict from check statuses; status required; canonical identity id/name; unique id; extra element fields pass through; 4096 serialized element cap; 10000000 total element size".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"checks":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","required":["status"],"properties":{"status":{"type":"string","enum":["Passed","Failed","Unavailable","Simulated","Stub"]},"id":{"type":"string","minLength":1,"maxLength":4096},"name":{"type":"string","minLength":1,"maxLength":4096}}}}},"required":["checks"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "harness_verdict".to_string(),
-                description: "Harness verdict from suite statuses+gating".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"suites":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","properties":{"status":{"type":"string","enum":["Passed","Failed","Unavailable","Simulated","Stub","Fabricated"]},"id":{"type":"string","minLength":1,"maxLength":4096},"name":{"type":"string","minLength":1,"maxLength":4096},"gating":{"type":"boolean"}}}}},"required":["suites"]}),
-                mutation_class: None,
+                description: "Harness verdict from suite statuses+gating; status required; gating defaults to false; canonical identity id/name; unique id; extra element fields pass through; 4096 serialized element cap; 10000000 total element size".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"suites":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","required":["status"],"properties":{"status":{"type":"string","enum":["Passed","Failed","Unavailable","Simulated","Stub","Fabricated"]},"id":{"type":"string","minLength":1,"maxLength":4096},"name":{"type":"string","minLength":1,"maxLength":4096},"gating":{"type":"boolean"}}}}},"required":["suites"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

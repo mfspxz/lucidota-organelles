@@ -92,9 +92,27 @@ pub fn esc(s: &str) -> String {
     out
 }
 fn has_word_token(lower: &str, word: &str) -> bool {
+    // Wave142: ASCII-only split made "free\u{e9}" contain token "free".
     lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric())
         .any(|t| t == word)
+}
+fn count_token(l: &str, needle: &str) -> usize {
+    // Wave142: substring counts fired inside longer class names
+    // ("rounded-2xlx", "xrounded-2xl").
+    let mut n = 0;
+    let mut i = 0;
+    while let Some(pos) = l[i..].find(needle) {
+        let start = i + pos;
+        let end = start + needle.len();
+        let prev_ok = start == 0 || !l[..start].chars().next_back().unwrap().is_alphanumeric();
+        let next_ok = end >= l.len() || !l[end..].chars().next().unwrap().is_alphanumeric();
+        if prev_ok && next_ok {
+            n += 1;
+        }
+        i = start + 1;
+    }
+    n
 }
 fn contains_phrase(l: &str, phrase: &str) -> bool {
     // Word-boundary phrase match: "trusted by" inside "distrusted by"
@@ -103,13 +121,8 @@ fn contains_phrase(l: &str, phrase: &str) -> bool {
     while let Some(pos) = l[i..].find(phrase) {
         let start = i + pos;
         let end = start + phrase.len();
-        let prev_ok = start == 0
-            || !l[..start]
-                .chars()
-                .next_back()
-                .unwrap()
-                .is_ascii_alphanumeric();
-        let next_ok = end >= l.len() || !l[end..].chars().next().unwrap().is_ascii_alphanumeric();
+        let prev_ok = start == 0 || !l[..start].chars().next_back().unwrap().is_alphanumeric();
+        let next_ok = end >= l.len() || !l[end..].chars().next().unwrap().is_alphanumeric();
         if prev_ok && next_ok {
             return true;
         }
@@ -141,7 +154,7 @@ fn directive_value<'a>(l: &'a str, name: &str) -> Option<&'a str> {
 fn zoom_disabled(l: &str) -> bool {
     // Parsed values, not prefixes: maximum-scale=10 keeps zoom, and
     // spaced directives (user-scalable = no) still disable it.
-    directive_value(l, "user-scalable") == Some("no")
+    matches!(directive_value(l, "user-scalable"), Some("no") | Some("0"))
         || directive_value(l, "maximum-scale")
             .and_then(|v| v.parse::<f64>().ok())
             .is_some_and(|v| v <= 1.0)
@@ -175,6 +188,22 @@ fn outline_removed(l: &str) -> bool {
                         return true;
                     }
                 }
+                // Wave142: outline: 0 / 0px removes the outline too.
+                let tok: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '%'))
+                    .collect();
+                let num = tok.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+                let zero = !num.is_empty()
+                    && num.chars().all(|c| c == '0' || c == '.')
+                    && num.contains('0');
+                if tok == "0"
+                    || (zero
+                        && tok.len() > num.len()
+                        && matches!(&tok[num.len()..], "px" | "em" | "rem" | "pt" | "%"))
+                {
+                    return true;
+                }
             }
         }
         i = start + "outline".len();
@@ -188,8 +217,9 @@ fn has_100vh(l: &str) -> bool {
     while let Some(pos) = l[i..].find("100vh") {
         let start = i + pos;
         let end = start + 5;
-        let prev_ok = start == 0 || !l.as_bytes()[start - 1].is_ascii_digit();
-        let next_ok = end >= l.len() || !l[end..].chars().next().unwrap().is_ascii_alphanumeric();
+        // Wave142: identifier-embedded "my100vh" is not the CSS unit.
+        let prev_ok = start == 0 || !l[..start].chars().next_back().unwrap().is_alphanumeric();
+        let next_ok = end >= l.len() || !l[end..].chars().next().unwrap().is_alphanumeric();
         if prev_ok && next_ok {
             return true;
         }
@@ -252,8 +282,11 @@ fn attr_present(tag: &str, name: &str) -> bool {
             continue;
         }
         if tag[i..].starts_with(name) && i > 0 && b[i - 1].is_ascii_whitespace() {
-            let rest = tag[i + name.len()..].trim_start();
-            if rest.starts_with('=') || rest.is_empty() || rest.starts_with('/') {
+            // Wave142: boolean attribute (<img alt src=..>) counts.
+            let after = &tag[i + name.len()..];
+            if after.is_empty()
+                || after.starts_with(|c: char| c.is_ascii_whitespace() || c == '/' || c == '=')
+            {
                 return true;
             }
         }
@@ -302,7 +335,7 @@ fn positive_tabindex(l: &str) -> bool {
         let at = i + pos;
         // data-tabindex is not tabindex.
         if at > 0
-            && matches!(l[..at].chars().next_back().unwrap(), c if c.is_ascii_alphanumeric() || c == '-')
+            && matches!(l[..at].chars().next_back().unwrap(), c if c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
             i = at + "tabindex".len();
             continue;
@@ -315,12 +348,17 @@ fn positive_tabindex(l: &str) -> bool {
                 .strip_prefix('"')
                 .or_else(|| rest.strip_prefix('\''))
                 .unwrap_or(rest);
+            let rest = rest.trim_start();
             let num: String = rest
-                .trim_start()
                 .chars()
                 .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+')
                 .collect();
-            if num.parse::<i64>().is_ok_and(|v| v > 0) {
+            // Wave142: tabindex="1.5" is not a positive integer tabindex.
+            let tail_ok = !rest[num.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c == '.' || c.is_ascii_alphanumeric());
+            if tail_ok && num.parse::<i64>().is_ok_and(|v| v > 0) {
                 return true;
             }
         }
@@ -413,12 +451,12 @@ pub fn scan(text: &str) -> Report {
                 break;
             }
         }
-        if l.contains("backdrop-blur") || l.contains("backdrop-filter") {
+        if contains_phrase(&l, "backdrop-blur") || contains_phrase(&l, "backdrop-filter") {
             push(&mut f, "glassmorphism", Severity::Info, n, line);
         }
-        rounded += l.matches("rounded-2xl").count() + l.matches("rounded-3xl").count();
-        transition_all += l.matches("transition-all").count();
-        if l.contains("font-inter")
+        rounded += count_token(&l, "rounded-2xl") + count_token(&l, "rounded-3xl");
+        transition_all += count_token(&l, "transition-all");
+        if contains_phrase(&l, "font-inter")
             || l.contains("'inter'")
             || l.contains("\"inter\"")
             || l.contains("font-family: inter")
@@ -436,7 +474,7 @@ pub fn scan(text: &str) -> Report {
                 break;
             }
         }
-        if l.contains("lorem ipsum") {
+        if contains_phrase(&l, "lorem ipsum") {
             push(&mut f, "lorem-ipsum", Severity::Fail, n, line);
         }
         if contains_phrase(&l, "trusted by") {

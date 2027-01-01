@@ -8,7 +8,7 @@
   "codon": "hd",
   "contracts": [
     {
-      "description": "Bipolar random vector, CPython-Random-exact for int seed; dim optional",
+      "description": "Bipolar random vector, CPython-Random-exact for int seed; dim optional; dim defaults to 10000",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -27,10 +27,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "random_vector"
     },
     {
-      "description": "Deterministic symbol vector (sha256-seeded); dim optional",
+      "description": "Deterministic symbol vector (sha256-seeded); dim optional; dim defaults to 10000; canonical identity symbol",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -51,10 +52,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "symbol_vector"
     },
     {
-      "description": "Elementwise product of bipolar vectors",
+      "description": "Elementwise product of bipolar vectors; equal length",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -89,10 +91,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "bind"
     },
     {
-      "description": "Majority bundle of bipolar vectors (ties -> +1)",
+      "description": "Majority bundle of bipolar vectors (ties -> +1); equal length; 10000000 bundle work",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -119,10 +122,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "bundle"
     },
     {
-      "description": "Cyclic shift; shifts optional (default 1)",
+      "description": "Cyclic shift; shifts optional; shifts defaults to 1; vector elements any integers, not bipolar",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -143,10 +147,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "permute"
     },
     {
-      "description": "Cosine-equivalent bipolar similarity in [-1,1]",
+      "description": "Cosine-equivalent bipolar similarity in [-1,1]; equal length",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -181,6 +186,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "similarity"
     }
   ],

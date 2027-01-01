@@ -14,27 +14,70 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave106: bounded/masked error echo.
+/// Wave142: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave142: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 #[allow(dead_code)]
 /// Wave106: canonical identity (non-blank unpadded, <=4096 chars, no
 /// control/invisible/bidi lookalikes).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -176,12 +219,15 @@ fn int_or(input: &Value, key: &str, default: i64, lo: i64, hi: i64) -> Result<i6
     match input.get(key) {
         None => Ok(default),
         Some(v) => {
-            let x = v
-                .as_i64()
-                .ok_or_else(|| err(format!("{key} must be int")))?;
-            clamp_int(x as i128, lo as i128, hi as i128, key).map(|v| v as i64)
+            let x = int128(v)
+                .ok_or_else(|| err(format!("{key}: expected integer, got {}", shape(v))))?;
+            clamp_int(x, lo as i128, hi as i128, key).map(|v| v as i64)
         }
     }
+}
+fn int_field(input: &Value, key: &str) -> Result<i128, OrganelleError> {
+    let v = field(input, key)?;
+    int128(v).ok_or_else(|| err(format!("{key}: expected integer, got {}", shape(v))))
 }
 fn validate_payload(payload: &Value) -> Result<(), OrganelleError> {
     let mut stack: Vec<(&Value, usize)> = vec![(payload, 0)];
@@ -237,14 +283,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "clamp_int" => {
             check_fields(input, &["name", "x", "lo", "hi"])?;
-            let name = input["name"]
+            let name_v = field(input, "name")?;
+            let name = name_v
                 .as_str()
-                .filter(|s| ident(s))
-                .ok_or_else(|| err("name required (non-blank unpadded string)"))?;
-            let x =
-                int128(&input["x"]).ok_or_else(|| err(format!("{} must be int", echo(name))))?;
-            let lo = int128(&input["lo"]).ok_or_else(|| err("lo required"))?;
-            let hi = int128(&input["hi"]).ok_or_else(|| err("hi required"))?;
+                .ok_or_else(|| err(format!("name: expected string, got {}", shape(name_v))))?;
+            if !ident(name) {
+                return Err(err(
+                    "name: canonical identity required (non-blank unpadded string)",
+                ));
+            }
+            let x = int_field(input, "x")?;
+            let lo = int_field(input, "lo")?;
+            let hi = int_field(input, "hi")?;
             if lo > hi {
                 return Err(err("lo must be <= hi"));
             }
@@ -260,9 +310,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["s", "limit"])?;
             let limit = int_or(input, "limit", MAX_TEXT_CHARS, 0, MAX_TEXT_CHARS)? as usize;
             let text: &str = match input.get("s") {
+                None => return Err(err("s: missing required field")),
                 Some(Value::Null) => "",
                 Some(Value::String(s)) => s,
-                _ => return Err(err("s required (string or null)")),
+                Some(v) => {
+                    return Err(err(format!("s: expected string or null, got {}", shape(v))))
+                }
             };
             let nchars = text.chars().count();
             if nchars > 1_000_000 {
@@ -278,7 +331,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["payload", "max_chars"])?;
             let mc = int_or(input, "max_chars", MAX_JSON_CHARS, 0, MAX_JSON_CHARS)? as usize;
             if input.get("payload").is_none() {
-                return Err(err("payload required"));
+                return Err(err("payload: missing required field"));
             }
             validate_payload(&input["payload"])?;
             let falsy = input["payload"].is_null()
@@ -301,26 +354,34 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "array_budget" => {
             check_fields(input, &["sizes", "max_elems"])?;
             let max_elems = int_or(input, "max_elems", 2_000_000, 0, 2_000_000)?;
-            let sizes = input["sizes"]
+            let sizes_v = field(input, "sizes")?;
+            let sizes = sizes_v
                 .as_array()
-                .ok_or_else(|| err("sizes array required"))?;
+                .ok_or_else(|| err(format!("sizes: expected array, got {}", shape(sizes_v))))?;
             if sizes.len() > 100_000 {
                 return Err(err("sizes exceeds 100000"));
             }
             let mut total: i128 = 0;
-            for v in sizes {
-                let n = v
-                    .as_i64()
-                    .filter(|n| *n >= 0)
-                    .ok_or_else(|| err("sizes must be non-negative ints"))?;
-                total += n as i128;
+            for (si, v) in sizes.iter().enumerate() {
+                // Wave142: u64 sizes above i64::MAX were called
+                // mistyped; they are real sizes over budget.
+                let n = int128(v).filter(|n| *n >= 0).ok_or_else(|| {
+                    err(format!(
+                        "sizes[{si}]: expected non-negative integer, got {}",
+                        shape(v)
+                    ))
+                })?;
+                total += n;
             }
             if total > max_elems as i128 {
                 return Err(err(format!("array budget exceeded: {total}>{max_elems}")));
             }
             Ok(serde_json::json!({"total": total as i64, "max_elems": max_elems, "ok": true}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -336,35 +397,35 @@ pub fn manifest() -> OrganelleManifest {
                 op: "constants".to_string(),
                 description: "Cap constants".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "clamp_int".to_string(),
-                description: "Validate int within [lo, hi]".to_string(),
+                description: "Validate int within [lo, hi]; canonical identity name".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","lo","hi","name"],"properties":{"name":{"type":"string","minLength":1,"maxLength":4096},"x":{"type":"integer"},"lo":{"type":"integer"},"hi":{"type":"integer"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "cap_text".to_string(),
-                description: "Cap text length (codepoints), report truncation".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"maxLength":1000000},"limit":{"type":"integer","minimum":0,"maximum":20000,"default":20000}}}),
-                mutation_class: None,
+                description: "Cap text length (codepoints), report truncation; s is string or null".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"maxLength":1000000,"description":"string or null"},"limit":{"type":"integer","minimum":0,"maximum":20000,"default":20000}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "bounded_payload".to_string(),
-                description: "Sorted-key JSON payload capped to max_chars".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{},"max_chars":{"type":"integer","minimum":0,"maximum":8000,"default":8000}}}),
-                mutation_class: None,
+                description: "Sorted-key JSON payload capped to max_chars; any JSON value; depth at most 100; 100000 nodes; falsy payload renders {}".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"description":"any JSON value; depth at most 100; 100000 nodes; falsy payload renders {}"},"max_chars":{"type":"integer","minimum":0,"maximum":8000,"default":8000}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "array_budget".to_string(),
-                description: "Reject array sizes over budget".to_string(),
+                description: "Reject array sizes over budget; sizes are non-negative integers".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sizes"],"properties":{"sizes":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0}},"max_elems":{"type":"integer","minimum":0,"maximum":2000000,"default":2000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

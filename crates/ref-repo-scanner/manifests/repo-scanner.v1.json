@@ -8,7 +8,7 @@
  "codon": "rw",
  "contracts": [
   {
-   "description": "Sliding window chunks with whitespace-normalized dedup",
+   "description": "Sliding window chunks with whitespace-normalized dedup; chunk/work cap; integers within i64",
    "input_schema": {
     "additionalProperties": false,
     "properties": {
@@ -32,10 +32,11 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "sliding_window"
   },
   {
-   "description": "Binary-search geometry to file approx line",
+   "description": "Binary-search geometry to file approx line; canonical identity file; sorted non-overlapping spans; char_start < char_end; integers within i64",
    "input_schema": {
     "additionalProperties": false,
     "properties": {
@@ -83,10 +84,11 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "char_to_file_line"
   },
   {
-   "description": "Skip extension/dir filter",
+   "description": "Skip extension/dir filter; canonical identity paths; 10000000 total path text",
    "input_schema": {
     "additionalProperties": false,
     "properties": {
@@ -105,6 +107,7 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "skip_filter"
   },
   {
@@ -115,6 +118,7 @@
     "required": [],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "defaults"
   }
  ],

@@ -15,10 +15,11 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "constants"
     },
     {
-      "description": "Validate int within [lo, hi]",
+      "description": "Validate int within [lo, hi]; canonical identity name",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -45,10 +46,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "clamp_int"
     },
     {
-      "description": "Cap text length (codepoints), report truncation",
+      "description": "Cap text length (codepoints), report truncation; s is string or null",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -59,6 +61,7 @@
             "type": "integer"
           },
           "s": {
+            "description": "string or null",
             "maxLength": 1000000
           }
         },
@@ -67,10 +70,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "cap_text"
     },
     {
-      "description": "Sorted-key JSON payload capped to max_chars",
+      "description": "Sorted-key JSON payload capped to max_chars; any JSON value; depth at most 100; 100000 nodes; falsy payload renders {}",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -80,17 +84,20 @@
             "minimum": 0,
             "type": "integer"
           },
-          "payload": {}
+          "payload": {
+            "description": "any JSON value; depth at most 100; 100000 nodes; falsy payload renders {}"
+          }
         },
         "required": [
           "payload"
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "bounded_payload"
     },
     {
-      "description": "Reject array sizes over budget",
+      "description": "Reject array sizes over budget; sizes are non-negative integers",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -114,6 +121,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "array_budget"
     }
   ],
