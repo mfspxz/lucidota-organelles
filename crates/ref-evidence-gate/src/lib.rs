@@ -21,6 +21,19 @@
 
 mod forged;
 
+/// Wave158: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank) — identities, echoes, and claim normalization.
+pub(crate) fn invisible_ext(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
 pub use forged::*;
 
 /// Bound gate (wave-2 row 31): the string lint in [`gate`] is not
@@ -46,9 +59,7 @@ pub fn gate_bound(
                 .chars()
                 .take(64)
                 .map(|c| {
-                    if c.is_control()
-                        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-                    {
+                    if c.is_control() || invisible_ext(c) {
                         '?'
                     } else {
                         c
@@ -56,7 +67,7 @@ pub fn gate_bound(
                 })
                 .collect();
             if rest.chars().count() > 64 {
-                echo.push_str("...");
+                echo.push('\u{2026}');
             }
             *b = format!("unrecognized_status:{echo}");
         }
@@ -73,7 +84,7 @@ pub fn gate_bound(
     // non-canonical (classify_status trims for the lint only).
     if claim_text
         .chars()
-        .all(|c| c.is_whitespace() || c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+        .all(|c| c.is_whitespace() || c.is_control() || invisible_ext(c))
     {
         v.blockers.push("empty_claim".into());
     } else if v.claim_class == ClaimClass::Neutral {
@@ -81,7 +92,7 @@ pub fn gate_bound(
     }
     if claim_text.chars().any(|c| {
         (c.is_control() && c != '\n' && c != '\t')
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{061c}')
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{061c}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
     }) {
         v.blockers.push("claim_contains_bidi_or_control".into());
     }
@@ -102,17 +113,7 @@ pub fn gate_bound(
             v.blockers.push(format!("missing_{name}"));
         } else if value.trim() != value
             || value.chars().count() > 4096
-            || value.chars().any(|c| {
-                c.is_control()
-                    || matches!(c,
-                        '\u{00ad}' | '\u{061c}' | '\u{180e}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{2028}' | '\u{2029}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}'
-                        | '\u{2066}'..='\u{206f}'
-                        | '\u{feff}')
-            })
+            || value.chars().any(|c| c.is_control() || invisible_ext(c))
         {
             // Wave89: padded/control/invisible/oversized binding
             // identities would never match the enrolled binding.
@@ -204,10 +205,10 @@ mod organelle_impl {
             name: "evidence-gate".to_string(),
             codon: "ev".to_string(),
             version: "1.0.0".to_string(),
-            description: "anti-overclaim claim/status evidence gate producing GateVerdicts (pt-forged harvest)".to_string(),
+            description: "anti-overclaim claim/status evidence gate producing GateVerdicts (pt-forged harvest); strict fields (missing/null/mistyped named), extended-invisible claim evasion normalized, echoes masked".to_string(),
             contracts: vec![Contract {
                 op: "gate".to_string(),
-                description: "admit or block a (claim, status) pair, with named blockers".to_string(),
+                description: "admit or block a bound (claim, status, claim_id, scope, schema_revision) tuple, with named blockers; absent schema_recognized fails closed".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "required": ["claim", "status", "claim_id", "scope", "schema_revision"],
@@ -221,7 +222,7 @@ mod organelle_impl {
                         "schema_recognized": {"type": "boolean"}
                     }
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             }],
             authority: Authority {
@@ -267,7 +268,20 @@ mod organelle_impl {
                     // silently defaulted to ""/false (direct handle
                     // bypasses the host schema gate).
                     let obj = input.as_object().ok_or_else(|| {
-                        OrganelleError::new("rejected", "gate input must be an object")
+                        OrganelleError::new(
+                            "rejected",
+                            format!(
+                                "gate input must be an object, got {}",
+                                match &input {
+                                    Value::Null => "null",
+                                    Value::Bool(_) => "boolean",
+                                    Value::Number(_) => "number",
+                                    Value::String(_) => "string",
+                                    Value::Array(_) => "array",
+                                    Value::Object(_) => "object",
+                                }
+                            ),
+                        )
                     })?;
                     for k in obj.keys() {
                         if !matches!(
@@ -283,9 +297,7 @@ mod organelle_impl {
                                 .chars()
                                 .take(64)
                                 .map(|c| {
-                                    if c.is_control()
-                                        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-                                    {
+                                    if c.is_control() || super::invisible_ext(c) {
                                         '?'
                                     } else {
                                         c
@@ -293,7 +305,7 @@ mod organelle_impl {
                                 })
                                 .collect();
                             if k.chars().count() > 64 {
-                                echo.push_str("...");
+                                echo.push('\u{2026}');
                             }
                             return Err(OrganelleError::new(
                                 "rejected",
@@ -301,15 +313,56 @@ mod organelle_impl {
                             ));
                         }
                     }
+                    // Wave158: missing/null/mistyped distinct.
                     let s = |k: &str| -> Result<String, OrganelleError> {
-                        input[k].as_str().map(|v| v.to_string()).ok_or_else(|| {
-                            OrganelleError::new("rejected", format!("missing string field \"{k}\""))
-                        })
+                        match input.get(k) {
+                            None => Err(OrganelleError::new(
+                                "rejected",
+                                format!("missing field \"{k}\""),
+                            )),
+                            Some(Value::Null) => Err(OrganelleError::new(
+                                "rejected",
+                                format!("field \"{k}\" must be a string, got null"),
+                            )),
+                            Some(v) => v.as_str().map(|x| x.to_string()).ok_or_else(|| {
+                                OrganelleError::new(
+                                    "rejected",
+                                    format!(
+                                        "field \"{k}\" must be a string, got {}",
+                                        match v {
+                                            Value::Bool(_) => "boolean",
+                                            Value::Number(_) => "number",
+                                            Value::Array(_) => "array",
+                                            Value::Object(_) => "object",
+                                            _ => "string",
+                                        }
+                                    ),
+                                )
+                            }),
+                        }
                     };
                     let schema_recognized = match input.get("schema_recognized") {
                         None => false,
+                        Some(Value::Null) => {
+                            return Err(OrganelleError::new(
+                                "rejected",
+                                "field \"schema_recognized\" must be a boolean, got null",
+                            ))
+                        }
                         Some(v) => v.as_bool().ok_or_else(|| {
-                            OrganelleError::new("rejected", "schema_recognized must be a boolean")
+                            OrganelleError::new(
+                                "rejected",
+                                format!(
+                                    "field \"schema_recognized\" must be a boolean, got {}",
+                                    match v {
+                                        Value::Number(_) => "number",
+                                        Value::String(_) => "string",
+                                        Value::Array(_) => "array",
+                                        Value::Object(_) => "object",
+                                        _ => "boolean",
+                                    }
+                                ),
+                            )
                         })?,
                     };
                     // Fail closed: absent schema_recognized is NOT
@@ -327,20 +380,18 @@ mod organelle_impl {
                 }
                 _ => Err(OrganelleError::not_found(format!("unknown op {}", {
                     let mut echo: String = op
-                            .chars()
-                            .take(64)
-                            .map(|c| {
-                                if c.is_control()
-                                    || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-                                {
-                                    '?'
-                                } else {
-                                    c
-                                }
-                            })
-                            .collect();
+                        .chars()
+                        .take(64)
+                        .map(|c| {
+                            if c.is_control() || super::invisible_ext(c) {
+                                '?'
+                            } else {
+                                c
+                            }
+                        })
+                        .collect();
                     if op.chars().count() > 64 {
-                        echo.push_str("...");
+                        echo.push('\u{2026}');
                     }
                     echo
                 }))),

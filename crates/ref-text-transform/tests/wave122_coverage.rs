@@ -39,7 +39,7 @@ fn defect_echo_invisible_lookalikes_and_unmarked_truncation() {
         call(json!({"text": "x", "mode": format!("m\u{2066}{}", "x".repeat(100))})).unwrap_err();
     assert!(!e.message.contains('\u{2066}'), "bidi isolate echo");
     assert!(
-        e.message.contains("..."),
+        e.message.contains('\u{2026}'),
         "truncation unmarked: {:?}",
         e.message
     );

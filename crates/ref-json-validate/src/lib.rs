@@ -17,17 +17,17 @@ fn manifest() -> OrganelleManifest {
         name: "json-validate".to_string(),
         codon: "jv".to_string(),
         version: "1.0.0".to_string(),
-        description: "reference JSON-schema validation organelle".to_string(),
+        description: "reference JSON-schema validation organelle; strict fields (missing/null/mistyped named), extended-invisible echoes masked, contradictory bounds named exactly".to_string(),
         contracts: vec![Contract {
             op: "validate".to_string(),
-            description: "validate value against schema".to_string(),
+            description: "validate value against schema (subset validator); explicit null value is present, schema must be an object".to_string(),
             // Wave89: schema was open and `value` undeclared.
             input_schema: serde_json::json!({
                 "type": "object", "required": ["value", "schema"],
                 "additionalProperties": false,
                 "properties": {"value": {}, "schema": {"type": "object"}}
             }),
-            mutation_class: None,
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }],
         authority: Authority {
@@ -58,15 +58,15 @@ pub fn organelle() -> Arc<dyn Organelle> {
 /// Wave89: bounded/masked echo; error lists capped in count and size.
 fn invisible(c: char) -> bool {
     // Wave123: canonical invisible/bidi set, masked in echoes.
+    // Wave158: extended invisible set.
     c.is_control()
         || matches!(c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}' | '\u{2029}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206f}'
-            | '\u{feff}')
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 fn bounded(s: &str) -> String {
     let mut out: String = s
@@ -75,7 +75,7 @@ fn bounded(s: &str) -> String {
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().count() > 64 {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
 }
@@ -91,7 +91,7 @@ fn cap_errors(errs: Vec<String>) -> Vec<String> {
                 .map(|c| if invisible(c) { '?' } else { c })
                 .collect();
             if e.chars().count() > 256 {
-                s.push_str("...");
+                s.push('\u{2026}');
             }
             s
         })
@@ -124,8 +124,17 @@ impl Organelle for JsonValidate {
         // the host gate enforces this too, but direct handle must not
         // report valid:true for a missing value/schema
         let Some(obj) = input.as_object() else {
+            // Wave158: name the actual JSON shape.
+            let shape = match &input {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            };
             return Ok(
-                serde_json::json!({"valid": false, "errors": ["input must be an object with value and schema"]}),
+                serde_json::json!({"valid": false, "errors": [format!("input must be an object with value and schema, got {shape}")]}),
             );
         };
         // Wave56: unknown top-level fields were silently ignored.
@@ -134,14 +143,27 @@ impl Organelle for JsonValidate {
                 serde_json::json!({"valid": false, "errors": [format!("unknown field \"{}\"", bounded(k))]}),
             );
         }
-        if !obj.contains_key("value") || !obj.contains_key("schema") {
-            return Ok(
-                serde_json::json!({"valid": false, "errors": ["value and schema are required"]}),
-            );
+        // Wave158: missing value vs missing schema are distinct;
+        // explicit null value stays present/valid.
+        if !obj.contains_key("value") {
+            return Ok(serde_json::json!({"valid": false, "errors": ["missing field \"value\""]}));
+        }
+        if !obj.contains_key("schema") {
+            return Ok(serde_json::json!({"valid": false, "errors": ["missing field \"schema\""]}));
         }
         let schema = &input["schema"];
         if !schema.is_object() {
-            return Ok(serde_json::json!({"valid": false, "errors": ["schema must be an object"]}));
+            let shape = match schema {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            };
+            return Ok(
+                serde_json::json!({"valid": false, "errors": [format!("schema must be an object, got {shape}")]}),
+            );
         }
         // bound recursion/work: depth and node caps on value+schema,
         // counted iteratively so the check itself cannot stack-overflow
@@ -235,6 +257,42 @@ impl Organelle for JsonValidate {
             ) {
                 if lo > hi {
                     errs.push(format!("minItems {lo} exceeds maxItems {hi}"));
+                }
+            }
+            // Wave158: integral-float length bounds (2.0) escaped the
+            // manifest probe's as_u64 contradiction check, and
+            // minimum/maximum beyond f64 precision compared equal.
+            if let (Some(lo), Some(hi)) = (
+                obj.get("minLength").and_then(keyword_u64),
+                obj.get("maxLength").and_then(keyword_u64),
+            ) {
+                if lo > hi {
+                    errs.push(format!(
+                        "unsatisfiable schema: minLength {lo} exceeds maxLength {hi}"
+                    ));
+                }
+            }
+            if let (Some(lo), Some(hi)) = (obj.get("minimum"), obj.get("maximum")) {
+                let exact = |v: &Value| -> Option<i128> {
+                    let n = v.as_number()?;
+                    if let Some(i) = n.as_i64() {
+                        return Some(i as i128);
+                    }
+                    if let Some(u) = n.as_u64() {
+                        return Some(u as i128);
+                    }
+                    let f = n.as_f64()?;
+                    (f.is_finite() && f.fract() == 0.0 && f.abs() < 1.7e38).then_some(f as i128)
+                };
+                let contra = match (exact(lo), exact(hi)) {
+                    (Some(a), Some(b)) => a > b,
+                    _ => match (lo.as_f64(), hi.as_f64()) {
+                        (Some(a), Some(b)) => a > b,
+                        _ => false,
+                    },
+                };
+                if contra {
+                    errs.push("unsatisfiable schema: minimum exceeds maximum (exact)".to_string());
                 }
             }
             if let Some(req) = obj.get("required").and_then(|v| v.as_array()) {

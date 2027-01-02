@@ -55,7 +55,7 @@ fn bidi_identities_intent_and_echoes_rejected_masked() {
     let e = call(&format!("op\u{202e}{}", "y".repeat(200)), json!({})).unwrap_err();
     assert!(!e.message.contains('\u{202e}'), "{:?}", e.message);
     assert!(
-        e.message.contains("..."),
+        e.message.contains('\u{2026}'),
         "truncation unmarked: {:?}",
         e.message
     );
@@ -128,7 +128,7 @@ fn manifest_schemas_declare_handler_bounds() {
     );
     assert_eq!(
         schema("propose")["properties"]["intent"]["maxLength"],
-        json!(100000)
+        json!(4096)
     );
     assert_eq!(
         schema("propose")["properties"]["agent_id"]["maxLength"],

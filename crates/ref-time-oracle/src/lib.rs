@@ -18,13 +18,13 @@ fn manifest() -> OrganelleManifest {
         name: "time-oracle".to_string(),
         codon: "to".to_string(),
         version: "1.0.0".to_string(),
-        description: "reference system-clock time organelle".to_string(),
+        description: "reference system-clock time organelle (Candidate: clock unverified, not attested); strict empty-object input, extended-invisible echoes masked, missing/null/mistyped named".to_string(),
         contracts: vec![
             Contract {
                 op: "now".to_string(),
-                description: "current UTC time; returns {utc_iso, unix_secs}".to_string(),
+                description: "current UTC time from one captured instant; returns {utc_iso (microsecond precision), unix_secs}".to_string(),
                 input_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -33,7 +33,7 @@ fn manifest() -> OrganelleManifest {
                     "monotonic nanoseconds since organelle start; returns {monotonic_nanos}"
                         .to_string(),
                 input_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
@@ -53,14 +53,16 @@ fn manifest() -> OrganelleManifest {
 }
 
 fn invisible(c: char) -> bool {
-    // Wave122: canonical invisible/bidi lookalike set (wave121 set
-    // plus bidi isolates U+2066..=U+2069).
+    // Wave158: extended invisible set (variation selectors incl.
+    // supplement, tag chars, Hangul fillers, grapheme joiner,
+    // braille blank) — these leaked into error echoes/receipts.
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-                | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-        )
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 fn bounded(s: &str) -> String {
@@ -70,7 +72,7 @@ fn bounded(s: &str) -> String {
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().nth(64).is_some() {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
 }
@@ -125,13 +127,38 @@ impl Organelle for TimeOracle {
         if matches!(op, "now" | "tick") {
             // Wave122: input errors are schema-class rejections,
             // not organelle failures.
-            let obj = input
-                .as_object()
-                .ok_or_else(|| OrganelleError::new("rejected", "input must be an empty object"))?;
-            if let Some(k) = obj.keys().next() {
+            let obj = input.as_object().ok_or_else(|| {
+                OrganelleError::new(
+                    "rejected",
+                    format!(
+                        "input must be an empty object, got {}",
+                        match &input {
+                            Value::Null => "null",
+                            Value::Bool(_) => "boolean",
+                            Value::Number(_) => "number",
+                            Value::String(_) => "string",
+                            Value::Array(_) => "array",
+                            Value::Object(_) => "object",
+                        }
+                    ),
+                )
+            })?;
+            if let Some((k, v)) = obj.iter().next() {
+                // Wave158: name the mistyped value's shape too.
                 return Err(OrganelleError::new(
                     "rejected",
-                    format!("unknown field \"{}\" for op {op}", bounded(k)),
+                    format!(
+                        "unknown field \"{}\" (got {}) for op {op}",
+                        bounded(k),
+                        match v {
+                            Value::Null => "null",
+                            Value::Bool(_) => "boolean",
+                            Value::Number(_) => "number",
+                            Value::String(_) => "string",
+                            Value::Array(_) => "array",
+                            Value::Object(_) => "object",
+                        }
+                    ),
                 ));
             }
         }

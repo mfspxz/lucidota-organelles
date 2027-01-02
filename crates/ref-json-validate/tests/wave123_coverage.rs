@@ -38,7 +38,7 @@ fn error_echoes_mask_invisible_and_mark_truncation() {
     let out = direct(inp);
     let e = out["errors"][0].as_str().unwrap();
     assert!(!e.contains('\u{202e}'), "{e:?}");
-    assert!(e.contains("..."), "truncation unmarked: {e:?}");
+    assert!(e.contains('\u{2026}'), "truncation unmarked: {e:?}");
     assert!(e.chars().count() <= 128, "{e:?}");
     let out = vv(
         json!({format!("k\u{2066}{}", "z".repeat(400)): 1}),
@@ -46,7 +46,7 @@ fn error_echoes_mask_invisible_and_mark_truncation() {
     );
     let e = out["errors"][0].as_str().unwrap();
     assert!(!e.contains('\u{2066}'), "{e:?}");
-    assert!(e.contains("..."), "truncation unmarked: {e:?}");
+    assert!(e.contains('\u{2026}'), "truncation unmarked: {e:?}");
 }
 #[test]
 fn enum_size_capped_against_quadratic_validation() {

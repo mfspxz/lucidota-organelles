@@ -26,12 +26,35 @@ use wreck_protocol::{ChangeClaim, Sha};
 // shared helpers
 // ---------------------------------------------------------------------------
 
+fn shape_of(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 fn str_in(v: &Value, key: &str) -> Result<String, OrganelleError> {
-    let s = v
-        .get(key)
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| rejected(format!("missing string field {key:?}")))?;
-    if s.len() > 100_000 {
+    // Wave158: missing/null/mistyped distinct, naming shape; cap
+    // counts characters as the error/schema state, not bytes.
+    let s = match v.get(key) {
+        None => return Err(rejected(format!("missing field {key:?}"))),
+        Some(Value::Null) => {
+            return Err(rejected(format!(
+                "field {key:?} must be a string, got null"
+            )))
+        }
+        Some(x) => x.as_str().ok_or_else(|| {
+            rejected(format!(
+                "field {key:?} must be a string, got {}",
+                shape_of(x)
+            ))
+        })?,
+    };
+    if s.chars().count() > 100_000 {
         return Err(rejected(format!(
             "string field {key:?} exceeds 100000 chars"
         )));
@@ -45,9 +68,12 @@ fn opt_merged(input: &Value) -> Result<HashSet<String>, OrganelleError> {
     match input.get("merged") {
         None => Ok(HashSet::new()),
         Some(v) => {
-            let arr = v
-                .as_array()
-                .ok_or_else(|| rejected("merged must be an array of strings".to_string()))?;
+            let arr = v.as_array().ok_or_else(|| {
+                rejected(format!(
+                    "merged must be an array of strings, got {}",
+                    shape_of(v)
+                ))
+            })?;
             if arr.len() > 100_000 {
                 return Err(rejected("merged exceeds 100000 entries".to_string()));
             }
@@ -76,9 +102,9 @@ fn opt_in_flight(input: &Value) -> Result<Vec<ChangeView>, OrganelleError> {
     match input.get("in_flight") {
         None => Ok(Vec::new()),
         Some(v) => {
-            let arr = v
-                .as_array()
-                .ok_or_else(|| rejected("in_flight must be an array".to_string()))?;
+            let arr = v.as_array().ok_or_else(|| {
+                rejected(format!("in_flight must be an array, got {}", shape_of(v)))
+            })?;
             if arr.len() > 10_000 {
                 return Err(rejected("in_flight exceeds 10000 entries".to_string()));
             }
@@ -173,7 +199,7 @@ fn opt_ts(input: &Value) -> Result<String, OrganelleError> {
         Some(v) => {
             let s = v
                 .as_str()
-                .ok_or_else(|| rejected("ts must be a string".to_string()))?;
+                .ok_or_else(|| rejected(format!("ts must be a string, got {}", shape_of(v))))?;
             if s.len() > 128
                 || s.trim() != s
                 || s.trim().is_empty()
@@ -199,15 +225,15 @@ fn rejected(s: String) -> OrganelleError {
 }
 
 fn invisible(c: char) -> bool {
+    // Wave158: extended invisible set.
     c.is_control()
         || matches!(c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}' | '\u{2029}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206f}'
-            | '\u{feff}')
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// Wave89: bounded/masked error echo.
@@ -218,7 +244,7 @@ fn bounded(s: &str) -> String {
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().count() > 64 {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
 }
@@ -263,7 +289,8 @@ fn contract(op: &str, description: &str, schema: Value) -> Contract {
         op: op.to_string(),
         description: description.to_string(),
         input_schema: schema,
-        mutation_class: None,
+        // Wave158: read-only ops declare it per-contract.
+        mutation_class: Some(MutationClass::ReadOnly),
         required_capability: None,
     }
 }
@@ -294,9 +321,12 @@ fn obj_schema(props: Value, required: &[&str]) -> Value {
 /// silently fall back to its absent default). Nested claim/view/policy
 /// objects are closed at their top level too.
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
-    let obj = input
-        .as_object()
-        .ok_or_else(|| rejected(format!("{what} input must be an object")))?;
+    let obj = input.as_object().ok_or_else(|| {
+        rejected(format!(
+            "{what} input must be an object, got {}",
+            shape_of(input)
+        ))
+    })?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(rejected(format!(
@@ -413,7 +443,7 @@ fn claim_schema() -> Value {
         serde_json::json!({
             "change_id": {"type": "string", "maxLength": 256}, "agent_id": {"type": "string", "maxLength": 256},
             "task_id": {"type": "string", "maxLength": 256}, "base": {"type": "string", "maxLength": 256},
-            "head": {"type": "string", "maxLength": 256}, "intent": {"type": "string", "maxLength": 100000},
+            "head": {"type": "string", "maxLength": 256}, "intent": {"type": "string", "maxLength": 4096},
             "scope": {"type": "array", "maxItems": 100000, "items": {"type": "object"}},
             "claims": {"type": "array", "maxItems": 100000, "items": {"type": "object"}},
             "evidence": {"type": "array", "maxItems": 100000, "items": {"type": "object"}},
@@ -466,10 +496,10 @@ fn rule_schema() -> Value {
 fn wg_manifest() -> OrganelleManifest {
     manifest_base(
         "wreck-govern", "wg", "0.1.0",
-        "deterministic merge authority: change claims, policy classification, sealed verdicts, canon rules",
+        "deterministic merge authority: change claims, policy classification, sealed verdicts, canon rules; strict fields (missing/null/mistyped named), extended-invisible identities rejected, echoes masked",
         vec![
-            contract("propose", "propose a change claim (PROPOSED)",
-                obj_schema(serde_json::json!({"change_id": {"type": "string", "maxLength": 256}, "agent_id": {"type": "string", "maxLength": 256}, "task_id": {"type": "string", "maxLength": 256}, "base": {"type": "string", "maxLength": 256}, "head": {"type": "string", "maxLength": 256}, "intent": {"type": "string", "maxLength": 100000}}), &["change_id", "agent_id", "task_id", "base", "head", "intent"])),
+            contract("propose", "propose a change claim (PROPOSED; intent <=4096 bytes)",
+                obj_schema(serde_json::json!({"change_id": {"type": "string", "maxLength": 256}, "agent_id": {"type": "string", "maxLength": 256}, "task_id": {"type": "string", "maxLength": 256}, "base": {"type": "string", "maxLength": 256}, "head": {"type": "string", "maxLength": 256}, "intent": {"type": "string", "maxLength": 4096}}), &["change_id", "agent_id", "task_id", "base", "head", "intent"])),
             contract("validate_change_id", "validate a change_id at the boundary",
                 obj_schema(serde_json::json!({"id": {"type": "string", "maxLength": 256}}), &["id"])),
             contract("classify", "classify conflicts between two change views under a policy",
@@ -567,16 +597,16 @@ impl Organelle for GovernOrganelle {
                     &str_in(&input, "change_id")?,
                     &str_in(&input, "agent_id")?,
                     &str_in(&input, "task_id")?,
-                    Sha::new(&str_in(&input, "base")?).map_err(failed)?,
-                    Sha::new(&str_in(&input, "head")?).map_err(failed)?,
+                    Sha::new(&str_in(&input, "base")?).map_err(rejected)?,
+                    Sha::new(&str_in(&input, "head")?).map_err(rejected)?,
                     &str_in(&input, "intent")?,
                 )
-                .map_err(failed)?;
+                .map_err(rejected)?;
                 to_json(&claim)
             }
             "validate_change_id" => {
                 check_fields(&input, &["id"], "validate_change_id")?;
-                ChangeClaim::validate_change_id(&str_in(&input, "id")?).map_err(failed)?;
+                ChangeClaim::validate_change_id(&str_in(&input, "id")?).map_err(rejected)?;
                 Ok(serde_json::json!({"valid": true}))
             }
             "classify" => {
@@ -637,12 +667,16 @@ impl Organelle for GovernOrganelle {
                                 || arr.iter().any(|p| {
                                     let Some(p) = p.as_str() else { return true };
                                     let body = p.strip_suffix('*').unwrap_or(p);
+                                    // Wave158: "src/*" bounded prefix
+                                    // (see wreck-canon pattern_shape).
+                                    let core = body.strip_suffix('/').unwrap_or(body);
                                     p.chars().count() > 4096
-                                        || body.is_empty()
+                                        || core.is_empty()
                                         || body.contains('*')
                                         || body.contains('\\')
                                         || body.starts_with('/')
-                                        || body
+                                        || (body.ends_with('/') && !p.ends_with("/*"))
+                                        || core
                                             .split('/')
                                             .any(|s| s.is_empty() || s == "." || s == "..")
                                         || p.chars().any(invisible)

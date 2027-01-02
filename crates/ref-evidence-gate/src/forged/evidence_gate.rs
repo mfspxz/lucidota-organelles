@@ -55,18 +55,21 @@ pub enum ClaimClass {
 pub fn classify_claim(text: &str) -> ClaimClass {
     // Wave123: invisible/bidi insertions ("wh\u{200b}ole") and
     // NBSP/whitespace runs evaded the word patterns.
+    // Wave158: extended invisibles (VS supplement, tags, Hangul
+    // fillers, braille blank) and fullwidth spellings evaded the
+    // word patterns.
     let normalized: String = text
         .chars()
-        .filter(|c| {
-            !matches!(c,
-                '\u{00ad}' | '\u{061c}' | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206f}'
-                | '\u{feff}')
+        .filter(|c| !crate::invisible_ext(*c))
+        .map(|c| {
+            if c.is_whitespace() {
+                ' '
+            } else if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+                char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
         })
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
         .collect();
     let broad = broad_myth_re().is_match(&normalized);
     let scoped = scoped_ok_re().is_match(&normalized);

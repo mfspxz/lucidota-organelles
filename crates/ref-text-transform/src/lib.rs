@@ -17,10 +17,10 @@ fn manifest() -> OrganelleManifest {
         name: "text-transform".to_string(),
         codon: "tt".to_string(),
         version: "1.0.0".to_string(),
-        description: "reference pure text-transform organelle".to_string(),
+        description: "reference pure text-transform organelle; strict fields (missing/null/mistyped named), extended-invisible echoes masked, text cap counts characters".to_string(),
         contracts: vec![Contract {
             op: "transform".to_string(),
-            description: "apply a named transform to text".to_string(),
+            description: "apply a named transform (upper/lower/reverse/slug/words/lines/trim) to text; words split on extended invisibles except joiners".to_string(),
             input_schema: serde_json::json!({
                 "type": "object", "required": ["text", "mode"],
                 "additionalProperties": false,
@@ -29,7 +29,7 @@ fn manifest() -> OrganelleManifest {
                     "mode": {"type": "string", "maxLength": 16, "enum": ["upper","lower","reverse","slug","words","lines","trim"]}
                 }
             }),
-            mutation_class: None,
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }],
         authority: Authority {
@@ -118,14 +118,14 @@ fn is_combining_mark(c: char) -> bool {
 }
 
 fn invisible(c: char) -> bool {
-    // Wave122: canonical invisible/bidi lookalike set (wave121 set
-    // plus bidi isolates U+2066..=U+2069).
+    // Wave158: extended invisible set (see time-oracle).
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-                | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-        )
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// Wave89: error echoes are bounded/masked — an unknown op/field/mode
@@ -139,7 +139,7 @@ fn bounded(s: &str) -> String {
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().nth(64).is_some() {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
 }
@@ -162,9 +162,27 @@ impl Organelle for TextTransform {
                 bounded(op)
             )));
         }
+        // Wave158: non-object input names its actual JSON shape
+        // instead of masking as a missing mode.
+        let Some(obj) = input.as_object() else {
+            return Err(OrganelleError::new(
+                "rejected",
+                format!(
+                    "input must be an object, got {}",
+                    match &input {
+                        Value::Null => "null",
+                        Value::Bool(_) => "boolean",
+                        Value::Number(_) => "number",
+                        Value::String(_) => "string",
+                        Value::Array(_) => "array",
+                        Value::Object(_) => "object",
+                    }
+                ),
+            ));
+        };
         // Wave56: unknown/typo'd fields (locale, grapheme, separator...)
         // were silently ignored; the caller believed they applied.
-        if let Some(obj) = input.as_object() {
+        {
             for k in obj.keys() {
                 if k != "text" && k != "mode" {
                     return Err(OrganelleError::new(
@@ -178,10 +196,35 @@ impl Organelle for TextTransform {
         // required fields to "" (host schema gate is bypassable direct).
         // Wave89: mode (scalar) is validated before the text size cap,
         // so a mistyped/unknown mode is not masked by oversized text.
-        let mode = input
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| OrganelleError::new("rejected", "missing string field \"mode\""))?;
+        // Wave158: missing/null/mistyped are distinct, naming shape.
+        let field = |k: &str| -> Result<&str, OrganelleError> {
+            match input.get(k) {
+                None => Err(OrganelleError::new(
+                    "rejected",
+                    format!("missing field \"{k}\""),
+                )),
+                Some(Value::Null) => Err(OrganelleError::new(
+                    "rejected",
+                    format!("field \"{k}\" must be a string, got null"),
+                )),
+                Some(v) => v.as_str().ok_or_else(|| {
+                    OrganelleError::new(
+                        "rejected",
+                        format!(
+                            "field \"{k}\" must be a string, got {}",
+                            match v {
+                                Value::Bool(_) => "boolean",
+                                Value::Number(_) => "number",
+                                Value::Array(_) => "array",
+                                Value::Object(_) => "object",
+                                _ => "string",
+                            }
+                        ),
+                    )
+                }),
+            }
+        };
+        let mode = field("mode")?;
         if !matches!(
             mode,
             "upper" | "lower" | "reverse" | "slug" | "words" | "lines" | "trim"
@@ -191,14 +234,13 @@ impl Organelle for TextTransform {
                 format!("unknown mode {}", bounded(mode)),
             ));
         }
-        let text = input
-            .get("text")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| OrganelleError::new("rejected", "missing string field \"text\""))?;
-        if text.len() > 1_000_000 {
+        let text = field("text")?;
+        // Wave158: schema maxLength counts characters; the byte cap
+        // refused schema-valid multibyte text.
+        if text.chars().count() > 1_000_000 {
             return Err(OrganelleError::new(
                 "rejected",
-                "text exceeds 1000000 bytes",
+                "text exceeds 1000000 chars",
             ));
         }
         let result = match mode {
@@ -215,10 +257,14 @@ impl Organelle for TextTransform {
                     .to_string(),
             ),
             // Wave89: BOM/ZWSP separate words, agreeing with trim.
+            // Wave158: words agree with trim on the extended
+            // invisible set (joiners U+200D/U+2060 still join).
             "words" => Value::from(
-                text.split(|c: char| c.is_whitespace() || c == '\u{feff}' || c == '\u{200b}')
-                    .filter(|w| !w.is_empty())
-                    .count() as u64,
+                text.split(|c: char| {
+                    c.is_whitespace() || (invisible(c) && c != '\u{200d}' && c != '\u{2060}')
+                })
+                .filter(|w| !w.is_empty())
+                .count() as u64,
             ),
             // Wave56: CR and CRLF are line terminators too
             // (str::lines splits on LF / CRLF only).

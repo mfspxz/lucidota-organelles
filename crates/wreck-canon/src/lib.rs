@@ -20,8 +20,13 @@ pub struct CanonRule {
     pub authority: String,
     pub created: String,
     /// id of the rule this one replaces, if any
+    /// Wave158: optional in JSON (govern rule_schema declares only
+    /// id/statement/authority/created required) — absent means None,
+    /// like contract_file_patterns; present null also None.
+    #[serde(default)]
     pub supersedes: Option<String>,
     /// the contract scope this rule forbids touching (for policy use)
+    #[serde(default)]
     pub forbids_contract: Option<String>,
     /// file path patterns that imply touching the forbidden contract,
     /// measured from the diff (see PolicyRule::file_patterns).
@@ -61,18 +66,16 @@ impl CanonStore {
         // would bypass the duplicate-id append-only rule (" R" != "R"),
         // padded supersedes/forbids would silently never match.
         fn invisible(c: char) -> bool {
-            // Wave123: full canonical invisible/bidi set (wave122
-            // identity set) — bidi overrides/isolates mint lookalike
-            // ids and inject direction into policy reasons.
+            // Wave158: extended invisible set (variation selectors
+            // incl. supplement, tag chars, Hangul fillers, grapheme
+            // joiner, braille blank) — lookalike ids / policy reasons.
             c.is_control()
-                || matches!(c,
-                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{2028}' | '\u{2029}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{206f}'
-                    | '\u{feff}')
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                    | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                    | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
         }
         fn canonical(s: &str) -> bool {
             // Wave89/123: invisible padding is not trim/control, yet
@@ -169,12 +172,17 @@ impl CanonStore {
         // alone matches everything; interior '*', backslash, and
         // ./ ../ // spellings silently never match as written.
         fn pattern_shape(p: &str) -> bool {
+            // Wave158: "src/*" is a bounded prefix the matcher
+            // honors (prefix "src/") but shape rejected it for the
+            // empty final segment; "*" alone stays refused.
             let body = p.strip_suffix('*').unwrap_or(p);
-            !body.is_empty()
+            let core = body.strip_suffix('/').unwrap_or(body);
+            !core.is_empty()
                 && !body.contains('*')
                 && !body.contains('\\')
                 && !body.starts_with('/')
-                && !body
+                && (!body.ends_with('/') || p.ends_with("/*"))
+                && !core
                     .split('/')
                     .any(|seg| seg.is_empty() || seg == "." || seg == "..")
         }
@@ -328,11 +336,12 @@ impl CanonStore {
                 .map(|c| {
                     if c.is_control()
                         || matches!(c,
-                            '\u{00ad}' | '\u{061c}' | '\u{180e}'
-                            | '\u{200b}'..='\u{200f}'
-                            | '\u{202a}'..='\u{202e}'
-                            | '\u{2060}'..='\u{206f}'
-                            | '\u{feff}')
+                            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                            | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
                     {
                         '?'
                     } else {
@@ -341,7 +350,7 @@ impl CanonStore {
                 })
                 .collect();
             if msg.chars().count() > 192 {
-                out.push_str("...");
+                out.push('\u{2026}');
             }
             format!("wreck-canon: {out}")
         })?;
