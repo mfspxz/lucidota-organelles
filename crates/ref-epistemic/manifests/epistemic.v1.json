@@ -8,7 +8,7 @@
   "codon": "ec",
   "contracts": [
     {
-      "description": "Certainty flag with caps",
+      "description": "Certainty flag with caps; confidence_bps in [0, 10000]; evidence_refs non-blank unpadded <=4096 no invisible/control; rationale capped 512 chars; generated_at calendar-valid ISO",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -59,6 +59,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "certainty"
     },
     {
@@ -91,6 +92,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "filesystem_observation"
     },
     {
@@ -123,6 +125,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "parser_extraction"
     },
     {
@@ -152,6 +155,7 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "abductive_hypothesis"
     },
     {
@@ -181,6 +185,7 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "comment_prior"
     },
     {
@@ -210,6 +215,7 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "contradiction"
     },
     {
@@ -230,6 +236,7 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "normalize_flag"
     }
   ],

@@ -8,7 +8,7 @@
   "codon": "fh",
   "contracts": [
     {
-      "description": "Circular convolution bind (complex pairs)",
+      "description": "Circular convolution bind (complex pairs); dimension in 1..=8192; alpha in [-1000000, 1000000]; bundle result non-zero; weights length matches hvs",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -29,6 +29,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "bind"
     },
     {
@@ -53,6 +54,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "unbind"
     },
     {
@@ -77,6 +79,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "fractional_power"
     },
     {
@@ -105,6 +108,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "bundle"
     },
     {
@@ -129,6 +133,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "similarity"
     },
     {
@@ -156,6 +161,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "cleanup"
     },
     {
@@ -183,6 +189,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "encode_sequence"
     },
     {
@@ -213,6 +220,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "fractional_blend"
     },
     {
@@ -223,6 +231,7 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "random_hv"
     }
   ],

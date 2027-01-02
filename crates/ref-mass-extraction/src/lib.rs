@@ -11,6 +11,49 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave151: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave151: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -61,10 +104,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn sha256_hex(b: &[u8]) -> String {
@@ -76,25 +119,22 @@ fn sha256_hex(b: &[u8]) -> String {
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input object required"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
 }
 
 fn invisible(c: char) -> bool {
-    // Wave116: bidi/invisible lookalikes passed the controls-only check.
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+    is_invisible(c)
 }
 
 fn clean_str(s: &str) -> bool {
@@ -142,11 +182,13 @@ fn check_str_array(v: &Value, key: &str) -> Result<(), OrganelleError> {
     }
     let mut seen = std::collections::HashSet::new();
     let mut total = 0usize;
-    for x in a {
-        let s = x
-            .as_str()
-            .filter(|s| identity_ok(s))
-            .ok_or_else(|| err(format!("{key} must contain non-blank unpadded strings")))?;
+    for (i, x) in a.iter().enumerate() {
+        let s = x.as_str().filter(|s| identity_ok(s)).ok_or_else(|| {
+            err(format!(
+                "{key}[{i}] must be a non-blank unpadded string, got {}",
+                shape(x)
+            ))
+        })?;
         total += s.chars().count();
         if total > 1_000_000 {
             return Err(err(format!("{key} exceeds 1000000 total chars")));
@@ -156,6 +198,73 @@ fn check_str_array(v: &Value, key: &str) -> Result<(), OrganelleError> {
         }
     }
     Ok(())
+}
+/// Wave151: duplicate keys in extracted JSON silently last-won.
+fn strict_parse(text: &str) -> Option<Value> {
+    struct StrictValue(Value);
+    impl<'de> serde::Deserialize<'de> for StrictValue {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = StrictValue;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("any JSON value without duplicate object keys")
+                }
+                fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<StrictValue, E> {
+                    Ok(StrictValue(Value::Bool(v)))
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<StrictValue, E> {
+                    Ok(StrictValue(serde_json::json!(v)))
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<StrictValue, E> {
+                    Ok(StrictValue(serde_json::json!(v)))
+                }
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<StrictValue, E> {
+                    serde_json::Number::from_f64(v)
+                        .map(|n| StrictValue(Value::Number(n)))
+                        .ok_or_else(|| E::custom("non-finite number"))
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<StrictValue, E> {
+                    Ok(StrictValue(Value::String(v.to_string())))
+                }
+                fn visit_string<E: serde::de::Error>(self, v: String) -> Result<StrictValue, E> {
+                    Ok(StrictValue(Value::String(v)))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<StrictValue, E> {
+                    Ok(StrictValue(Value::Null))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<StrictValue, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(StrictValue(v)) = seq.next_element()? {
+                        out.push(v);
+                    }
+                    Ok(StrictValue(Value::Array(out)))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<StrictValue, A::Error> {
+                    let mut out = serde_json::Map::new();
+                    while let Some((k, StrictValue(v))) = map.next_entry::<String, StrictValue>()? {
+                        if out.insert(k, v).is_some() {
+                            return Err(serde::de::Error::custom("duplicate JSON object key"));
+                        }
+                    }
+                    Ok(StrictValue(Value::Object(out)))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+    serde_json::from_str::<StrictValue>(text)
+        .ok()
+        .map(|StrictValue(v)| v)
 }
 fn extract_json(text: &str) -> Option<Value> {
     let mut cleaned = text.trim().to_string();
@@ -170,12 +279,12 @@ fn extract_json(text: &str) -> Option<Value> {
     }
     let start = cleaned.find('{')?;
     let cleaned = &cleaned[start..];
-    if let Ok(v) = serde_json::from_str::<Value>(cleaned) {
+    if let Some(v) = strict_parse(cleaned) {
         return Some(v);
     }
     if let Some(last) = cleaned.rfind('}') {
         if last > 0 {
-            if let Ok(v) = serde_json::from_str::<Value>(&cleaned[..last + 1]) {
+            if let Some(v) = strict_parse(&cleaned[..last + 1]) {
                 return Some(v);
             }
         }
@@ -208,7 +317,7 @@ fn extract_json(text: &str) -> Option<Value> {
             } else if c == '}' {
                 depth -= 1;
                 if depth == 0 {
-                    if let Ok(v) = serde_json::from_str::<Value>(&cleaned[start..start + i + 1]) {
+                    if let Some(v) = strict_parse(&cleaned[start..start + i + 1]) {
                         return Some(v);
                     }
                     break;
@@ -286,9 +395,9 @@ fn py_json(v: &Value) -> String {
     }
 }
 fn req_array<'a>(input: &'a Value, key: &str) -> Result<&'a Vec<Value>, OrganelleError> {
-    input[key]
-        .as_array()
-        .ok_or_else(|| err(format!("{key} array required")))
+    let v = field(input, key)?;
+    v.as_array()
+        .ok_or_else(|| err(format!("{key} must be an array, got {}", shape(v))))
 }
 fn req_nonempty(input: &Value, key: &str) -> Result<String, OrganelleError> {
     let s = text_of(input, key)?;
@@ -345,7 +454,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for line in text.trim().lines() {
                 let l = line.trim();
                 if l.starts_with('{') {
-                    if let Ok(v) = serde_json::from_str::<Value>(l) {
+                    if let Some(v) = strict_parse(l) {
                         results.push(v);
                     }
                 }
@@ -356,7 +465,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
             }
             if results.is_empty() {
-                if let Ok(v) = serde_json::from_str::<Value>(text.trim()) {
+                if let Some(v) = strict_parse(text.trim()) {
                     if let Some(a) = v.as_array() {
                         results = a.clone();
                     } else if let Some(a) = wrapped_records(&v) {
@@ -383,11 +492,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "chunk_records" => {
             check_fields(input, &["records", "chunk_size"])?;
             // chunk_size first; borrowed records, caps before cloning.
-            let size = input["chunk_size"]
-                .as_u64()
-                .filter(|n| *n >= 1)
-                .ok_or_else(|| err("chunk_size must be a positive integer"))?
-                as usize;
+            let size_v = field(input, "chunk_size")?;
+            let size = size_v.as_u64().filter(|n| *n >= 1).ok_or_else(|| {
+                err(format!(
+                    "chunk_size must be a positive integer, got {}",
+                    shape(size_v)
+                ))
+            })? as usize;
             let recs = req_array(input, "records")?;
             if recs.len() > 100_000 {
                 return Err(err("records exceeds 100000"));
@@ -423,9 +534,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("records/labels exceeds 100000"));
             }
             let mut map = std::collections::HashMap::new();
-            for lb in labels {
+            for (li, lb) in labels.iter().enumerate() {
                 if !lb.is_object() {
-                    return Err(err("label must be an object"));
+                    return Err(err(format!(
+                        "labels[{li}] must be an object, got {}",
+                        shape(lb)
+                    )));
                 }
                 // Trim-normalization pinned by wave83 guard.
                 let rid = lb["id"]
@@ -470,7 +584,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut seen_rids = std::collections::HashSet::new();
             for (idx, rec) in records.iter().enumerate() {
                 if !rec.is_object() {
-                    return Err(err("record must be an object"));
+                    return Err(err(format!(
+                        "records[{idx}] must be an object, got {}",
+                        shape(rec)
+                    )));
                 }
                 check_passthrough(rec, "record")?;
                 if let Some(v) = rec.get("claim_codes") {
@@ -597,7 +714,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"pairs":pairs}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
@@ -610,23 +730,23 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "extract_json".to_string(),
-                description: "Extract JSON object from fenced/truncated text".to_string(),
+                description: "Extract JSON object from fenced/truncated text; text <=1000000 chars; duplicate object keys rejected; chunk_size integer >= 1; ids non-blank unpadded <=4096 no invisible/control".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "extract_jsonl".to_string(),
                 description: "Extract JSONL objects or wrapped list".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "chunk_records".to_string(),
                 description: "Chunk records".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records", "chunk_size"],"properties":{"records":{"type":"array","items":{"type":"object"},"maxItems":100000},"chunk_size":{"type":"integer","minimum":1}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -634,7 +754,7 @@ pub fn manifest() -> OrganelleManifest {
                 description: "Merge labels with source records (timestamps caller-supplied)"
                     .to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records", "labels", "source_file", "source_sha"],"properties":{"records":{"type":"array","items":{"type":"object"},"maxItems":100000},"labels":{"type":"array","items":{"type":"object"},"maxItems":100000},"source_file":{"type":"string","minLength":1,"maxLength":4096},"source_sha":{"type":"string","minLength":1,"maxLength":4096},"now":{"type":"string","maxLength":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

@@ -13,6 +13,49 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave151: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave151: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -71,19 +114,22 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -97,12 +143,7 @@ fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
 fn cap_id(s: &str, what: &str) -> Result<(), OrganelleError> {
     // Wave110: control-only check let bidi/invisible lookalikes through
     // as distinct authority/path/ref identities.
-    if s.chars().count() > 4096
-        || s.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-        })
-    {
+    if s.chars().count() > 4096 || s.chars().any(is_invisible) {
         return Err(err(format!(
             "{what} exceeds 4096 chars or contains control characters"
         )));
@@ -169,11 +210,15 @@ fn timestamp_ok(s: &str) -> bool {
         return true;
     }
     let rb = rest.as_bytes();
+    // Wave151: offsets like +99:99 were accepted as timestamps.
     rb.len() == 6
         && (rb[0] == b'+' || rb[0] == b'-')
         && rb[3] == b':'
         && rest[1..3].bytes().all(|c| c.is_ascii_digit())
         && rest[4..6].bytes().all(|c| c.is_ascii_digit())
+        && rest[1..3].parse::<u32>().is_ok_and(|h| h <= 14)
+        && rest[4..6].parse::<u32>().is_ok_and(|m| m < 60)
+        && !(rest[1..3].parse::<u32>() == Ok(14) && rest[4..6].parse::<u32>().is_ok_and(|m| m != 0))
 }
 fn generated_at_of(input: &Value) -> Result<&str, OrganelleError> {
     match input.get("generated_at") {
@@ -181,8 +226,10 @@ fn generated_at_of(input: &Value) -> Result<&str, OrganelleError> {
         Some(v) => {
             let s = v
                 .as_str()
-                .filter(|s| !s.trim().is_empty() && !padded(s))
-                .ok_or_else(|| err("generated_at must be a non-blank unpadded string"))?;
+                .ok_or_else(|| err(format!("generated_at must be a string, got {}", shape(v))))?;
+            if s.trim().is_empty() || padded(s) {
+                return Err(err("generated_at must be a non-blank unpadded string"));
+            }
             cap_id(s, "generated_at")?;
             if !timestamp_ok(s) {
                 return Err(err(
@@ -237,7 +284,7 @@ fn refs_of(input: &Value) -> Result<Vec<String>, OrganelleError> {
         Some(v) => {
             let arr = v
                 .as_array()
-                .ok_or_else(|| err("evidence_refs must be a string array"))?;
+                .ok_or_else(|| err(format!("evidence_refs must be an array, got {}", shape(v))))?;
             if arr.len() > 100_000 {
                 return Err(err("evidence_refs exceeds 100000 entries"));
             }
@@ -253,10 +300,13 @@ fn refs_of(input: &Value) -> Result<Vec<String>, OrganelleError> {
                 }
             }
             let mut refs = Vec::with_capacity(arr.len());
-            for x in arr {
-                let r = x
-                    .as_str()
-                    .ok_or_else(|| err("evidence_refs must be a string array"))?;
+            for (i, x) in arr.iter().enumerate() {
+                let r = x.as_str().ok_or_else(|| {
+                    err(format!(
+                        "evidence_refs[{i}] must be a string, got {}",
+                        shape(x)
+                    ))
+                })?;
                 if r.trim().is_empty() || padded(r) {
                     return Err(err("evidence_refs entries must be non-blank and unpadded"));
                 }
@@ -276,7 +326,7 @@ fn rationale_of(input: &Value, default: &str) -> Result<String, OrganelleError> 
         Some(v) => {
             let r = v
                 .as_str()
-                .ok_or_else(|| err("rationale must be a string"))?;
+                .ok_or_else(|| err(format!("rationale must be a string, got {}", shape(v))))?;
             if r.trim().is_empty() {
                 return Err(err("rationale must be non-blank"));
             }
@@ -320,9 +370,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             flag(
                 input,
                 &text_of(input, "label")?,
-                input["confidence_bps"]
-                    .as_i64()
-                    .ok_or_else(|| err("confidence_bps required"))?,
+                field(input, "confidence_bps")?.as_i64().ok_or_else(|| {
+                    err(format!(
+                        "confidence_bps must be an integer, got {}",
+                        shape(&input["confidence_bps"])
+                    ))
+                })?,
                 &text_of(input, "authority_class")?,
                 &text_of(input, "rationale")?,
                 refs,
@@ -334,10 +387,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mtime = match input.get("mtime_utc") {
                 None => None,
                 Some(m) => {
-                    let m = m
-                        .as_str()
-                        .filter(|m| !m.trim().is_empty() && !padded(m))
-                        .ok_or_else(|| err("mtime_utc must be a non-blank unpadded string"))?;
+                    let m = m.as_str().ok_or_else(|| {
+                        err(format!("mtime_utc must be a string, got {}", shape(m)))
+                    })?;
+                    if m.trim().is_empty() || padded(m) {
+                        return Err(err("mtime_utc must be a non-blank unpadded string"));
+                    }
                     cap_id(m, "mtime_utc")?;
                     if !timestamp_ok(m) {
                         return Err(err("mtime_utc must be a calendar-valid ISO date/timestamp"));
@@ -347,6 +402,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             // Wave110: flag() truncates refs to 256 chars; a long path
             // silently lost its tail identity. Reject what would truncate.
+            let sha = sha_of(input)?;
             let path = non_blank(input, "path")?;
             if path.chars().count() > 251 {
                 return Err(err("path exceeds 251 chars (evidence ref bound)"));
@@ -354,7 +410,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if mtime.as_ref().is_some_and(|m| m.chars().count() > 250) {
                 return Err(err("mtime_utc exceeds 250 chars (evidence ref bound)"));
             }
-            let mut refs = vec![format!("sha256:{}", sha_of(input)?), format!("path:{path}")];
+            let mut refs = vec![format!("sha256:{sha}"), format!("path:{path}")];
             if let Some(m) = mtime {
                 refs.push(format!("mtime:{m}"));
             }
@@ -374,9 +430,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             generated_at_of(input)?;
             let injection = match input.get("injection_detected") {
                 None => false,
-                Some(v) => v
-                    .as_bool()
-                    .ok_or_else(|| err("injection_detected must be a boolean"))?,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    err(format!(
+                        "injection_detected must be a boolean, got {}",
+                        shape(v)
+                    ))
+                })?,
             };
             let method = non_blank(input, "extract_method")?;
             if method.chars().count() > 248 {
@@ -437,7 +496,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["value", "default"])?;
             let default_raw = match input.get("default") {
                 None => "SURE_MAYBE",
-                Some(v) => v.as_str().ok_or_else(|| err("default must be a string"))?,
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| err(format!("default must be a string, got {}", shape(v))))?,
             };
             cap_id(default_raw, "default")?;
             let default = default_raw.trim().to_uppercase();
@@ -447,7 +508,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let v = match input.get("value") {
                 None => default.clone(),
                 Some(v) => {
-                    let s = v.as_str().ok_or_else(|| err("value must be a string"))?;
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| err(format!("value must be a string, got {}", shape(v))))?;
                     cap_id(s, "value")?;
                     s.trim().to_uppercase()
                 }
@@ -455,7 +518,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"label":
                 if FLAGS.contains(&v.as_str()) { v } else { default }}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -470,51 +536,51 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "certainty".to_string(),
-                description: "Certainty flag with caps".to_string(),
+                description: "Certainty flag with caps; confidence_bps in [0, 10000]; evidence_refs non-blank unpadded <=4096 no invisible/control; rationale capped 512 chars; generated_at calendar-valid ISO".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["label","confidence_bps","authority_class","rationale"],"properties":{"label":{"type":"string","enum":["FACT","PROBABLE","POSSIBLE","BULLSHIT","SURE_MAYBE"]},"confidence_bps":{"type":"integer","minimum":0,"maximum":10000},"authority_class":{"type":"string","minLength":1,"maxLength":4096},"rationale":{"type":"string","minLength":1,"maxLength":1000000},"evidence_refs":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"generated_at":{"type":"string","maxLength":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "filesystem_observation".to_string(),
                 description: "FACT filesystem observation flag".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sha256","path"],"properties":{"sha256":{"type":"string","minLength":64,"maxLength":64},"path":{"type":"string","minLength":1,"maxLength":251},"mtime_utc":{"type":"string","maxLength":4096},"generated_at":{"type":"string","maxLength":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "parser_extraction".to_string(),
                 description: "PROBABLE/BULLSHIT parser flag".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sha256","extract_method"],"properties":{"sha256":{"type":"string","minLength":64,"maxLength":64},"extract_method":{"type":"string","minLength":1,"maxLength":248},"injection_detected":{"type":"boolean","default":false},"generated_at":{"type":"string","maxLength":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "abductive_hypothesis".to_string(),
                 description: "POSSIBLE hypothesis flag".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"rationale":{"type":"string","minLength":1,"maxLength":1000000},"evidence_refs":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"generated_at":{"type":"string","maxLength":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "comment_prior".to_string(),
                 description: "SURE_MAYBE comment flag".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"rationale":{"type":"string","minLength":1,"maxLength":1000000},"evidence_refs":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"generated_at":{"type":"string","maxLength":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "contradiction".to_string(),
                 description: "BULLSHIT contradiction flag".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"rationale":{"type":"string","minLength":1,"maxLength":1000000},"evidence_refs":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"generated_at":{"type":"string","maxLength":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "normalize_flag".to_string(),
                 description: "Normalize flag label".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"value":{"type":"string","maxLength":4096},"default":{"type":"string","maxLength":4096,"default":"SURE_MAYBE"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

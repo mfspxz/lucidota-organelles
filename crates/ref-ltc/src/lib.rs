@@ -13,6 +13,49 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave151: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave151: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn exact(v: &Value) -> Option<f64> {
     // Integer magnitude compared before f64 conversion (>2^53 rounds).
@@ -37,9 +80,10 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact(&input[key])
+    let v = field(input, key)?;
+    exact(v)
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key} must be a finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -80,10 +124,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn scaled_dot(a: &[f64], b: &[f64]) -> f64 {
@@ -143,22 +187,19 @@ fn norm(a: &[f64]) -> f64 {
 }
 
 fn invisible(c: char) -> bool {
-    // Wave116: bidi/invisible lookalikes passed the controls-only check.
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+    is_invisible(c)
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -192,8 +233,8 @@ struct Cell {
     attractor: Vec<f64>,
 }
 fn cell_of(input: &Value) -> Result<Cell, OrganelleError> {
-    let w = &input["weights"];
-    check_fields(
+    let w = field(input, "weights")?;
+    check_fields_named(
         w,
         &[
             "Wx_f",
@@ -207,6 +248,7 @@ fn cell_of(input: &Value) -> Result<Cell, OrganelleError> {
             "attractor",
             "A",
         ],
+        "weights",
     )?;
     if w.get("A").is_some() && w.get("attractor").is_some() {
         return Err(err("weights A and attractor are mutually exclusive"));
@@ -405,9 +447,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let mut states = Vec::new();
             let mut prev_t: Option<f64> = None;
-            let seq = input["sequence"]
-                .as_array()
-                .ok_or_else(|| err("sequence [[t, I],...] required"))?;
+            let seq = field(input, "sequence")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "sequence must be an array, got {}",
+                    shape(&input["sequence"])
+                ))
+            })?;
             if seq.len() > 100_000 {
                 return Err(err("sequence exceeds 100000 items"));
             }
@@ -434,6 +479,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         cell.wi_f[0].len()
                     )));
                 }
+                // Wave151: decreasing timestamps silently froze
+                // the cell (dt<=0 no-op in cell_step).
+                if prev_t.is_some_and(|p| t < p) {
+                    return Err(err("sequence timestamps must be non-decreasing"));
+                }
                 let raw_dt = prev_t.map_or(0.0, |p| t - p);
                 x = cell_step(&cell, x, &inp, raw_dt * dt_scale, 0.1)?;
                 states.push(x.clone());
@@ -454,7 +504,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let seed = match input.get("seed") {
                 None => "ltc-fh",
                 Some(v) => {
-                    let s = v.as_str().ok_or_else(|| err("seed must be a string"))?;
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| err(format!("seed must be a string, got {}", shape(v))))?;
                     if s.is_empty()
                         || s.trim() != s
                         || s.chars().count() > 4096
@@ -469,7 +521,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let dim = match input.get("dim") {
                 None => 32,
-                Some(v) => v.as_i64().ok_or_else(|| err("dim must be an integer"))?,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| err(format!("dim must be an integer, got {}", shape(v))))?,
             };
             if dim < 0 {
                 return Err(err("feature dimension must be non-negative"));
@@ -505,17 +559,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "evidence_intensity" => {
             check_fields(input, &["states"])?;
             // Borrowed shape caps before converting every element.
-            let raw = input["states"]
-                .as_array()
-                .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+            let raw = field(input, "states")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "states must be an array, got {}",
+                    shape(&input["states"])
+                ))
+            })?;
             if raw.len() > 100_000 {
                 return Err(err("states exceed 100000 rows"));
             }
             let mut elements = 0usize;
-            for r in raw {
-                let row = r
-                    .as_array()
-                    .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+            for (ri, r) in raw.iter().enumerate() {
+                let row = r.as_array().ok_or_else(|| {
+                    err(format!("states[{ri}] must be an array, got {}", shape(r)))
+                })?;
+                for (ci, x) in row.iter().enumerate() {
+                    if exact(x).is_none_or(|f| !f.is_finite()) {
+                        return Err(err(format!(
+                            "states[{ri}][{ci}] must be a finite number, got {}",
+                            shape(x)
+                        )));
+                    }
+                }
                 elements += row.len();
                 if elements > 1_000_000 {
                     return Err(err("states exceed 1000000 elements"));
@@ -589,7 +654,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "drift": nz(drift), "peak_norm": nz(norms[peak_idx]),
                 "peak_idx": peak_idx}))
         }
-        _ => Err(OrganelleError::not_found("unknown op".to_string())),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -603,37 +671,37 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "step".to_string(),
-                description: "LTCCell step, explicit weights".to_string(),
+                description: "LTCCell step, explicit weights; dim in [0, 1024]; seed non-blank unpadded <=4096 no invisible/control; sequence timestamps non-decreasing; hidden_size <= 512".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","I","dt","weights"],"properties":{"x":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":512},"I":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":1024},"dt":{"type":"number"},"max_sub_dt":{"type":"number","default":0.1},"weights":{"type":"object","additionalProperties":false,"required":["Wx_f","WI_f","b_f","Wx_tau","WI_tau","b_tau"],"properties":{"Wx_f":{"type":"array","items":{"type":"array","items":{"type":"number"}}},"WI_f":{"type":"array","items":{"type":"array","items":{"type":"number"}}},"b_f":{"type":"array","items":{"type":"number"}},"Wx_tau":{"type":"array","items":{"type":"array","items":{"type":"number"}}},"WI_tau":{"type":"array","items":{"type":"array","items":{"type":"number"}}},"b_tau":{"type":"array","items":{"type":"number"}},"tau_base":{"type":"number","default":1.0},"epsilon":{"type":"number","default":0.01},"attractor":{"type":"number","default":1.0},"A":{"type":"array","items":{"type":"number"}}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "sequence".to_string(),
                 description: "LTCSequence run, explicit weights".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sequence","weights"],"properties":{"sequence":{"type":"array","items":{"type":"array"},"maxItems":100000},"weights":{"type":"object"},"x0":{"type":"array","items":{"type":"number"},"maxItems":512},"dt_scale":{"type":"number","default":1.0/3600.0}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "feature_hash".to_string(),
                 description: "SHA256 feature hash vector".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"dim":{"type":"integer","minimum":0,"maximum":1024,"default":32},"seed":{"type":"string","minLength":1,"maxLength":4096,"default":"ltc-fh"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "evidence_intensity".to_string(),
                 description: "State trajectory intensity".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["states"],"properties":{"states":{"type":"array","items":{"type":"array","items":{"type":"number"}},"maxItems":100000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "constants".to_string(),
                 description: "Caps constants".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

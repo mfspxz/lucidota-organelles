@@ -8,7 +8,7 @@
   "codon": "eb",
   "contracts": [
     {
-      "description": "Record success/failure on breaker state",
+      "description": "Record success/failure on breaker state; failure_threshold integer >= 1; endpoints unique non-blank unpadded <=4096 no invisible/control; require_vram and prefer_cpu not both true; allow equals !open",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -53,6 +53,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "record"
     },
     {
@@ -81,6 +82,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "pool_available"
     },
     {
@@ -130,6 +132,7 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "select"
     },
     {
@@ -173,6 +176,7 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "plan"
     }
   ],

@@ -13,6 +13,49 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave151: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave151: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn exact_f64(v: &Value) -> Option<f64> {
     if let Some(i) = v.as_i64() {
@@ -115,26 +158,44 @@ fn norm(a: &[f64]) -> f64 {
 // Complex vectors as [re, im] pairs; naive DFT (exact definition of the
 // numpy FFT used by the source; parity tolerance covers summation order).
 type C = (f64, f64);
-fn cvec(v: &Value) -> Result<Vec<C>, OrganelleError> {
+fn cvec_named(v: &Value, what: &str) -> Result<Vec<C>, OrganelleError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| err("complex vector [[re,im],...] required"))?;
+        .ok_or_else(|| err(format!("{what} must be an array, got {}", shape(v))))?;
     if arr.is_empty() || arr.len() > 8192 {
         return Err(err("complex vector dimension must be in 1..=8192"));
     }
     arr.iter()
-        .map(|p| {
+        .enumerate()
+        .map(|(i, p)| {
             if p.is_number() {
                 let x = exact_f64(p).ok_or_else(|| err("finite numbers required"))?;
                 return Ok((x, 0.0));
             }
-            let a = f64_list(p)?;
+            let pair = p.as_array().ok_or_else(|| {
+                err(format!(
+                    "{what}[{i}] must be a number or [re, im], got {}",
+                    shape(p)
+                ))
+            })?;
+            let mut a = Vec::with_capacity(pair.len());
+            for (j, x) in pair.iter().enumerate() {
+                a.push(exact_f64(x).ok_or_else(|| {
+                    err(format!(
+                        "{what}[{i}][{j}] must be a finite number, got {}",
+                        shape(x)
+                    ))
+                })?);
+            }
             if a.len() != 2 {
                 return Err(err("complex pair [re, im] required"));
             }
             Ok((a[0], a[1]))
         })
         .collect()
+}
+fn cvec_field(input: &Value, key: &str) -> Result<Vec<C>, OrganelleError> {
+    cvec_named(field(input, key)?, key)
 }
 fn same_dim(a: &[C], b: &[C]) -> Result<(), OrganelleError> {
     if a.len() != b.len() {
@@ -149,7 +210,9 @@ fn finite_vec(v: &[C]) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn checked_alpha(input: &Value) -> Result<f64, OrganelleError> {
-    let a = num(input, "alpha")?;
+    let v = field(input, "alpha")?;
+    let a = exact_f64(v)
+        .ok_or_else(|| err(format!("alpha must be a finite number, got {}", shape(v))))?;
     if a.abs() > 1e6 {
         return Err(err("alpha magnitude capped at 1e6"));
     }
@@ -355,13 +418,18 @@ fn bundle(hvs: &[Vec<C>], weights: Option<Vec<f64>>) -> Result<Vec<C>, Organelle
             }
         }
     }
+    // Wave151: exact cancellation / all-zero input silently
+    // returned a zero "normalized" bundle.
+    if scale == 0.0 {
+        return Err(err("bundle result is the zero vector (cancellation)"));
+    }
     finite_vec(&result)?;
     Ok(result)
 }
-fn cvec_list(v: &Value) -> Result<Vec<Vec<C>>, OrganelleError> {
+fn cvec_list_named(v: &Value, what: &str) -> Result<Vec<Vec<C>>, OrganelleError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| err("array of complex vectors required"))?;
+        .ok_or_else(|| err(format!("{what} must be an array, got {}", shape(v))))?;
     if arr.len() > 10_000 {
         return Err(err("hypervector list capped at 10000"));
     }
@@ -373,7 +441,10 @@ fn cvec_list(v: &Value) -> Result<Vec<Vec<C>>, OrganelleError> {
     if total > 1_000_000 {
         return Err(err("hypervector list elements capped at 1000000"));
     }
-    arr.iter().map(cvec).collect()
+    arr.iter()
+        .enumerate()
+        .map(|(i, v)| cvec_named(v, &format!("{what}[{i}]")))
+        .collect()
 }
 
 fn unbind_direct(z: &[C], y: &[C]) -> Vec<C> {
@@ -418,12 +489,15 @@ fn unbind(z: &[C], y: &[C]) -> Vec<C> {
     r.iter().map(|c| (c.0 / sy * sz, c.1 / sy * sz)).collect()
 }
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -432,7 +506,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "bind" => {
             check_fields(input, &["X", "Y"])?;
-            let (x, y) = (cvec(&input["X"])?, cvec(&input["Y"])?);
+            let (x, y) = (cvec_field(input, "X")?, cvec_field(input, "Y")?);
             same_dim(&x, &y)?;
             let r = bind(&x, &y);
             finite_vec(&r)?;
@@ -440,8 +514,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "unbind" => {
             check_fields(input, &["Z", "Y"])?;
-            let z = cvec(&input["Z"])?;
-            let y = cvec(&input["Y"])?;
+            let z = cvec_field(input, "Z")?;
+            let y = cvec_field(input, "Y")?;
             same_dim(&z, &y)?;
             let r = unbind(&z, &y);
             finite_vec(&r)?;
@@ -450,14 +524,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "fractional_power" => {
             check_fields(input, &["Y", "alpha"])?;
             let alpha = checked_alpha(input)?;
-            let r = frac_power(&cvec(&input["Y"])?, alpha);
+            let r = frac_power(&cvec_field(input, "Y")?, alpha);
             finite_vec(&r)?;
             Ok(serde_json::json!({"result": cjson(&r)}))
         }
         "fractional_blend" => {
             check_fields(input, &["X", "Y", "alpha"])?;
             let alpha = checked_alpha(input)?;
-            let (x, y) = (cvec(&input["X"])?, cvec(&input["Y"])?);
+            let (x, y) = (cvec_field(input, "X")?, cvec_field(input, "Y")?);
             same_dim(&x, &y)?;
             let r = bind(&x, &frac_power(&y, alpha));
             finite_vec(&r)?;
@@ -471,16 +545,31 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     if v.as_array().is_some_and(|a| a.len() > 10_000) {
                         return Err(err("weights capped at 10000"));
                     }
-                    Some(f64_list(v)?)
+                    let a = v.as_array().ok_or_else(|| {
+                        err(format!("weights must be an array, got {}", shape(v)))
+                    })?;
+                    Some(
+                        a.iter()
+                            .enumerate()
+                            .map(|(i, x)| {
+                                exact_f64(x).ok_or_else(|| {
+                                    err(format!(
+                                        "weights[{i}] must be a finite number, got {}",
+                                        shape(x)
+                                    ))
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>()?,
+                    )
                 }
                 None => None,
             };
             Ok(serde_json::json!({"result":
-                cjson(&bundle(&cvec_list(&input["hvs"])?, w)?)}))
+                cjson(&bundle(&cvec_list_named(field(input, "hvs")?, "hvs")?, w)?)}))
         }
         "similarity" => {
             check_fields(input, &["X", "Y"])?;
-            let (x, y) = (cvec(&input["X"])?, cvec(&input["Y"])?);
+            let (x, y) = (cvec_field(input, "X")?, cvec_field(input, "Y")?);
             same_dim(&x, &y)?;
             let sim = similarity(&x, &y);
             if !sim.is_finite() {
@@ -490,8 +579,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "cleanup" => {
             check_fields(input, &["query", "codebook"])?;
-            let q = cvec(&input["query"])?;
-            let book = cvec_list(&input["codebook"])?;
+            let q = cvec_field(input, "query")?;
+            let book = cvec_list_named(field(input, "codebook")?, "codebook")?;
             if book.is_empty() {
                 return Err(err("codebook must not be empty"));
             }
@@ -515,11 +604,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "encode_sequence" => {
             check_fields(input, &["items", "pos"])?;
-            let items = cvec_list(&input["items"])?;
+            let items = cvec_list_named(field(input, "items")?, "items")?;
             if items.is_empty() {
                 return Err(err("encode_sequence requires at least one item"));
             }
-            let pos = cvec(&input["pos"])?;
+            let pos = cvec_field(input, "pos")?;
             for item in &items {
                 same_dim(item, &pos)?;
             }
@@ -557,7 +646,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "random_hv" => Err(err(
             "numpy default_rng hypervector not ported; supply explicit vectors/pos",
         )),
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -572,65 +664,65 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "bind".to_string(),
-                description: "Circular convolution bind (complex pairs)".to_string(),
+                description: "Circular convolution bind (complex pairs); dimension in 1..=8192; alpha in [-1000000, 1000000]; bundle result non-zero; weights length matches hvs".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X","Y"],"properties":{"X":{"type":"array","minItems":1,"maxItems":8192},"Y":{"type":"array","minItems":1,"maxItems":8192}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "unbind".to_string(),
                 description: "Circular correlation unbind".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["Z","Y"],"properties":{"Z":{"type":"array","minItems":1,"maxItems":8192},"Y":{"type":"array","minItems":1,"maxItems":8192}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "fractional_power".to_string(),
                 description: "Fractional power via FFT phase".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["Y","alpha"],"properties":{"Y":{"type":"array","minItems":1,"maxItems":8192},"alpha":{"type":"number","minimum":-1000000,"maximum":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "bundle".to_string(),
                 description: "Weighted normalized bundle".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["hvs"],"properties":{"hvs":{"type":"array","items":{"type":"array"},"minItems":1,"maxItems":10000},"weights":{"type":"array","items":{"type":"number"},"maxItems":10000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "similarity".to_string(),
                 description: "Cosine similarity (real part)".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X","Y"],"properties":{"X":{"type":"array","minItems":1,"maxItems":8192},"Y":{"type":"array","minItems":1,"maxItems":8192}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "cleanup".to_string(),
                 description: "Nearest codebook entry".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["query","codebook"],"properties":{"query":{"type":"array","minItems":1,"maxItems":8192},"codebook":{"type":"array","items":{"type":"array"},"minItems":1,"maxItems":10000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "encode_sequence".to_string(),
                 description: "Positional encode, supplied pos".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["items","pos"],"properties":{"items":{"type":"array","items":{"type":"array"},"minItems":1,"maxItems":10000},"pos":{"type":"array","minItems":1,"maxItems":8192}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "fractional_blend".to_string(),
                 description: "bind(X, Y^alpha)".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X","Y","alpha"],"properties":{"X":{"type":"array","minItems":1,"maxItems":8192},"Y":{"type":"array","minItems":1,"maxItems":8192},"alpha":{"type":"number","minimum":-1000000,"maximum":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "random_hv".to_string(),
                 description: "numpy RNG hypervector (rejected)".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

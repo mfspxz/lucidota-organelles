@@ -13,26 +13,66 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave151: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave151: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
 }
 
 fn invisible(c: char) -> bool {
-    // Wave115: bidi/invisible lookalikes passed the controls-only check.
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+    is_invisible(c)
 }
 fn unpadded(s: &str, what: &str) -> Result<(), OrganelleError> {
     // Timestamps are identities: bounded, no control characters.
@@ -145,7 +185,7 @@ fn opt_i64(input: &Value, key: &str) -> Result<Option<i64>, OrganelleError> {
         Some(v) => v
             .as_i64()
             .map(Some)
-            .ok_or_else(|| err(format!("{key} must be an integer"))),
+            .ok_or_else(|| err(format!("{key} must be an integer, got {}", shape(v)))),
     }
 }
 fn threshold_of(input: &Value) -> Result<Option<i64>, OrganelleError> {
@@ -162,9 +202,9 @@ fn breaker_state(
     let b = match breaker {
         None => &empty,
         Some(v) if v.is_object() => v,
-        Some(_) => return Err(err("breaker must be an object")),
+        Some(v) => return Err(err(format!("breaker must be an object, got {}", shape(v)))),
     };
-    check_fields(
+    check_fields_named(
         b,
         &[
             "failure_threshold",
@@ -173,6 +213,7 @@ fn breaker_state(
             "last_event_at",
             "allow",
         ],
+        "breaker",
     )?;
     let threshold = threshold_of(b)?.or(fallback_threshold).unwrap_or(3);
     let failures = match opt_i64(b, "failures")? {
@@ -184,13 +225,16 @@ fn breaker_state(
         None => false,
         Some(v) => v
             .as_bool()
-            .ok_or_else(|| err("breaker.open must be a boolean"))?,
+            .ok_or_else(|| err(format!("breaker.open must be a boolean, got {}", shape(v))))?,
     };
     let last = match b.get("last_event_at") {
         None => "",
-        Some(v) => v
-            .as_str()
-            .ok_or_else(|| err("breaker.last_event_at must be a string"))?,
+        Some(v) => v.as_str().ok_or_else(|| {
+            err(format!(
+                "breaker.last_event_at must be a string, got {}",
+                shape(v)
+            ))
+        })?,
     };
     unpadded(last, "breaker.last_event_at")?;
     // "allow" is emitted by record and round-trips back in; when
@@ -198,7 +242,7 @@ fn breaker_state(
     if let Some(v) = b.get("allow") {
         let allow = v
             .as_bool()
-            .ok_or_else(|| err("breaker.allow must be a boolean"))?;
+            .ok_or_else(|| err(format!("breaker.allow must be a boolean, got {}", shape(v))))?;
         if allow == open {
             return Err(err("breaker.allow must equal !open"));
         }
@@ -214,7 +258,7 @@ fn breakers_map(input: &Value) -> Result<&serde_json::Map<String, Value>, Organe
         Some(v) => {
             let obj = v
                 .as_object()
-                .ok_or_else(|| err("breakers must be an object"))?;
+                .ok_or_else(|| err(format!("breakers must be an object, got {}", shape(v))))?;
             if obj.len() > 100_000 {
                 return Err(err("breakers exceeds 100000 entries"));
             }
@@ -226,7 +270,9 @@ fn event_at_of(input: &Value) -> Result<&str, OrganelleError> {
     match input.get("event_at") {
         None => Ok(""),
         Some(v) => {
-            let s = v.as_str().ok_or_else(|| err("event_at must be a string"))?;
+            let s = v
+                .as_str()
+                .ok_or_else(|| err(format!("event_at must be a string, got {}", shape(v))))?;
             unpadded(s, "event_at")?;
             Ok(s)
         }
@@ -281,7 +327,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "generated_at",
             ],
         )?,
-        _ => return Err(OrganelleError::not_found("unknown op".to_string())),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(op)
+            )))
+        }
     }
     match op {
         "record" => {
@@ -292,25 +343,33 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             record(
                 input,
                 "breaker",
-                input["success"]
-                    .as_bool()
-                    .ok_or_else(|| err("success required"))?,
+                field(input, "success")?.as_bool().ok_or_else(|| {
+                    err(format!(
+                        "success must be a boolean, got {}",
+                        shape(&input["success"])
+                    ))
+                })?,
             )
         }
         "pool_available" => {
             threshold_of(input)?;
             // Borrowed identity scan (total-char budget, no clones)
             // before converting the endpoint list.
-            let raw = input["endpoints"]
-                .as_array()
-                .ok_or_else(|| err("string array required"))?;
+            let raw = field(input, "endpoints")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "endpoints must be an array, got {}",
+                    shape(&input["endpoints"])
+                ))
+            })?;
             if raw.len() > 100_000 {
                 return Err(err("string array exceeds 100000 entries"));
             }
             let mut total_chars = 0usize;
             let mut seen = std::collections::HashSet::new();
-            for v in raw {
-                let e = v.as_str().ok_or_else(|| err("string array required"))?;
+            for (i, v) in raw.iter().enumerate() {
+                let e = v.as_str().ok_or_else(|| {
+                    err(format!("endpoints[{i}] must be a string, got {}", shape(v)))
+                })?;
                 identity(e, "endpoint")?;
                 total_chars += e.chars().count();
                 if total_chars > 1_000_000 {
@@ -345,24 +404,30 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             event_at_of(input)?;
             let task_opt = match input.get("task_class") {
                 None => None,
-                Some(v) => Some(
-                    v.as_str()
-                        .ok_or_else(|| err("task_class must be a string"))?,
-                ),
+                Some(v) => Some(v.as_str().ok_or_else(|| {
+                    err(format!("task_class must be a string, got {}", shape(v)))
+                })?),
             };
             if op == "select" {
+                // Wave151: both flags true silently let require_vram win.
+                if input.get("require_vram").and_then(|v| v.as_bool()) == Some(true)
+                    && input.get("prefer_cpu").and_then(|v| v.as_bool()) == Some(true)
+                {
+                    return Err(err("require_vram and prefer_cpu contradict: not both true"));
+                }
                 for key in ["require_vram", "prefer_cpu"] {
                     if let Some(v) = input.get(key) {
-                        v.as_bool()
-                            .ok_or_else(|| err(format!("{key} must be a boolean")))?;
+                        v.as_bool().ok_or_else(|| {
+                            err(format!("{key} must be a boolean, got {}", shape(v)))
+                        })?;
                     }
                 }
             }
             if op == "plan" {
                 if let Some(v) = input.get("generated_at") {
-                    let s = v
-                        .as_str()
-                        .ok_or_else(|| err("generated_at must be a string"))?;
+                    let s = v.as_str().ok_or_else(|| {
+                        err(format!("generated_at must be a string, got {}", shape(v)))
+                    })?;
                     unpadded(s, "generated_at")?;
                 }
             }
@@ -379,16 +444,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // optional record applied first (composition of record+select)
             let mut state = input.clone();
             if let Some(rec) = input.get("record") {
-                check_fields(rec, &["engine_id", "success"])?;
-                let id = rec["engine_id"]
-                    .as_str()
-                    .ok_or_else(|| err("record.engine_id required"))?;
+                check_fields_named(rec, &["engine_id", "success"], "record")?;
+                let id_v = rec
+                    .get("engine_id")
+                    .ok_or_else(|| err("record.engine_id: missing required field"))?;
+                let id = id_v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "record.engine_id must be a string, got {}",
+                        shape(id_v)
+                    ))
+                })?;
                 if !known.contains(&id) {
                     return Err(err("unknown engine_id"));
                 }
-                let success = rec["success"]
-                    .as_bool()
-                    .ok_or_else(|| err("record.success required (boolean)"))?;
+                let success_v = rec
+                    .get("success")
+                    .ok_or_else(|| err("record.success: missing required field"))?;
+                let success = success_v.as_bool().ok_or_else(|| {
+                    err(format!(
+                        "record.success must be a boolean, got {}",
+                        shape(success_v)
+                    ))
+                })?;
                 let breakers = breakers_map(input)?;
                 let mut sub = serde_json::json!({
                     "breaker": breakers.get(id).cloned().unwrap_or_else(|| serde_json::json!({}))});
@@ -416,9 +493,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if op == "plan" {
                 let generated_at = match input.get("generated_at") {
                     None => "",
-                    Some(v) => v
-                        .as_str()
-                        .ok_or_else(|| err("generated_at must be a string"))?,
+                    Some(v) => v.as_str().ok_or_else(|| {
+                        err(format!("generated_at must be a string, got {}", shape(v)))
+                    })?,
                 };
                 unpadded(generated_at, "generated_at")?;
                 let mut ep_map = serde_json::Map::new();
@@ -472,7 +549,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     None => Ok(false),
                     Some(v) => v
                         .as_bool()
-                        .ok_or_else(|| err(format!("{key} must be a boolean"))),
+                        .ok_or_else(|| err(format!("{key} must be a boolean, got {}", shape(v)))),
                 }
             };
             let chosen = if flag("require_vram")? && has("gpu_q4_deepseek") {
@@ -506,7 +583,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     serde_json::json!({})
                 } }))
         }
-        _ => Err(OrganelleError::not_found("unknown op".to_string())),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -522,30 +602,30 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "record".to_string(),
-                description: "Record success/failure on breaker state".to_string(),
+                description: "Record success/failure on breaker state; failure_threshold integer >= 1; endpoints unique non-blank unpadded <=4096 no invisible/control; require_vram and prefer_cpu not both true; allow equals !open".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["success"],"properties":{"success":{"type":"boolean"},"breaker":{"type":"object","additionalProperties":false,"properties":{"failure_threshold":{"type":"integer","minimum":1},"failures":{"type":"integer","minimum":0},"open":{"type":"boolean"},"last_event_at":{"type":"string","maxLength":4096},"allow":{"type":"boolean"}}},"failure_threshold":{"type":"integer","minimum":1},"event_at":{"type":"string","maxLength":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "pool_available".to_string(),
                 description: "Available endpoints from breaker states".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["endpoints"],"properties":{"endpoints":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"breakers":{"type":"object"},"failure_threshold":{"type":"integer","minimum":1}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "select".to_string(),
                 description: "Dual-engine endpoint selection".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"breakers":{"type":"object"},"failure_threshold":{"type":"integer","minimum":1},"event_at":{"type":"string","maxLength":4096},"record":{"type":"object","additionalProperties":false,"required":["engine_id","success"],"properties":{"engine_id":{"type":"string","maxLength":4096},"success":{"type":"boolean"}}},"task_class":{"type":"string","maxLength":4096},"require_vram":{"type":"boolean"},"prefer_cpu":{"type":"boolean"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "plan".to_string(),
                 description: "Dual-engine pool plan".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"breakers":{"type":"object"},"failure_threshold":{"type":"integer","minimum":1},"event_at":{"type":"string","maxLength":4096},"record":{"type":"object","additionalProperties":false,"required":["engine_id","success"],"properties":{"engine_id":{"type":"string","maxLength":4096},"success":{"type":"boolean"}}},"generated_at":{"type":"string","maxLength":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

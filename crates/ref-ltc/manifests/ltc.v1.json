@@ -8,7 +8,7 @@
   "codon": "lc",
   "contracts": [
     {
-      "description": "LTCCell step, explicit weights",
+      "description": "LTCCell step, explicit weights; dim in [0, 1024]; seed non-blank unpadded <=4096 no invisible/control; sequence timestamps non-decreasing; hidden_size <= 512",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -124,6 +124,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "step"
     },
     {
@@ -159,6 +160,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "sequence"
     },
     {
@@ -188,6 +190,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "feature_hash"
     },
     {
@@ -211,6 +214,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "evidence_intensity"
     },
     {
@@ -221,6 +225,7 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "constants"
     }
   ],
