@@ -13,41 +13,44 @@ use organelle_manifest::{
 use serde_json::Value;
 use std::sync::Arc;
 
-/// Wave125: extended invisible/bidi set masked; truncation marked.
+/// Wave161: full extended invisible set (U+17B4/B5, U+2028/2029,
+/// U+2060-206F, U+2800, U+E0100-E01EF completed).
+fn is_invisible_format(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
+            | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
-                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}') {
-                '?'
-            } else {
-                c
-            }
-        })
+        .map(|c| if is_invisible_format(c) { '?' } else { c })
         .collect();
     if s.chars().nth(64).is_some() {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
 }
-/// Identity fields (channel): full extended invisible set refused.
-fn is_invisible_format(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
-                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
-}
+
 /// Prose fields (title): bidi/tag/filler refused, but legitimate emoji
-/// joiners (ZWJ/ZWNJ) and variation selectors are content, not spoofing.
+/// joiners (ZWJ/ZWNJ) and variation selector are content, not spoofing.
 fn is_title_format(c: char) -> bool {
     is_invisible_format(c) && !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe0f}')
+}
+
+/// Wave161: JSON shape name for missing/null/mistyped distinction.
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 fn manifest() -> OrganelleManifest {
@@ -56,16 +59,16 @@ fn manifest() -> OrganelleManifest {
         name: "notify".to_string(),
         codon: "nt".to_string(),
         version: "1.0.0".to_string(),
-        description: "reference notification-outbox organelle".to_string(),
+        description: "reference notification-outbox organelle; strict invisible/missing-null-mistyped handling".to_string(),
         contracts: vec![Contract {
             op: "send".to_string(),
-            description: "queue a notification into the local outbox".to_string(),
+            description: "queue a notification into the local outbox; strict invisible/missing-null-mistyped handling".to_string(),
             input_schema: serde_json::json!({
                 "type": "object", "required": ["channel", "title", "body"],
                 "additionalProperties": false,
                 "properties": {
                     "channel": {"type": "string", "minLength": 1, "maxLength": 256, "description": "canonical: non-blank, unpadded, no control/invisible chars"},
-                    "title": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "canonical: non-blank, unpadded, no control/bidi chars"},
+                    "title": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "canonical: non-blank, unpadded, no control/invisible chars"},
                     "body": {"type": "string", "maxLength": 100000}
                 }
             }),
@@ -139,15 +142,21 @@ impl Organelle for Notify {
         // Validate before approving/creating the outbox dir.
         // Wave125: non-object input and missing vs mistyped fields distinct.
         if !input.is_object() {
-            return Err(OrganelleError::new("rejected", "input must be an object"));
+            return Err(OrganelleError::new(
+                "rejected",
+                format!("input must be an object, got {}", shape(&input)),
+            ));
         }
         let field = |k: &str, min: usize, max: usize| -> Result<String, OrganelleError> {
             let v = input
                 .get(k)
                 .ok_or_else(|| OrganelleError::new("rejected", format!("missing field \"{k}\"")))?;
-            let s = v
-                .as_str()
-                .ok_or_else(|| OrganelleError::new("rejected", format!("{k} must be a string")))?;
+            let s = v.as_str().ok_or_else(|| {
+                OrganelleError::new(
+                    "rejected",
+                    format!("{k} must be a string, got {}", shape(v)),
+                )
+            })?;
             // Wave90: schema maxLength counts characters, not bytes.
             let n = s.chars().count();
             if n < min || n > max {
@@ -161,11 +170,11 @@ impl Organelle for Notify {
         // Wave58: unknown fields (recipient/priority) were silently
         // dropped; padded/blank/control channel or title queued verbatim.
         if let Some(obj) = input.as_object() {
-            for k in obj.keys() {
+            for (k, v) in obj {
                 if !["channel", "title", "body"].contains(&k.as_str()) {
                     return Err(OrganelleError::new(
                         "rejected",
-                        format!("unknown field \"{}\"", bounded(k)),
+                        format!("unknown field \"{}\" (value: {})", bounded(k), shape(v)),
                     ));
                 }
             }
@@ -180,7 +189,9 @@ impl Organelle for Notify {
             if v.trim() != v || v.trim().is_empty() || v.chars().any(bad) {
                 return Err(OrganelleError::new(
                     "rejected",
-                    format!("{k} must be canonical: non-blank, unpadded, no control chars"),
+                    format!(
+                        "{k} must be canonical: non-blank, unpadded, no control/invisible chars"
+                    ),
                 ));
             }
         }

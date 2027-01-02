@@ -17,11 +17,11 @@ fn manifest() -> OrganelleManifest {
         name: "hash-seal".to_string(),
         codon: "hs".to_string(),
         version: "1.0.0".to_string(),
-        description: "reference content-sealing organelle (sha256)".to_string(),
+        description: "reference content-sealing organelle (sha256); strict invisible/missing-null-mistyped handling".to_string(),
         contracts: vec![
             Contract {
                 op: "seal".to_string(),
-                description: "seal a value with its sha256".to_string(),
+                description: "seal a value with its sha256; strict invisible/missing-null-mistyped handling".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["data"],
                     "additionalProperties": false,
@@ -32,7 +32,7 @@ fn manifest() -> OrganelleManifest {
             },
             Contract {
                 op: "verify".to_string(),
-                description: "verify a seal against data".to_string(),
+                description: "verify a seal against data; strict invisible/missing-null-mistyped handling".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["data", "sha256"],
                     "additionalProperties": false,
@@ -57,27 +57,38 @@ fn manifest() -> OrganelleManifest {
     }
 }
 
-/// Wave125: extended invisible/bidi set masked; truncation marked.
+/// Wave161: full extended invisible set (U+17B4/B5, U+2028/2029,
+/// U+2060-206F, U+2800, U+E0100-E01EF completed).
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
+            | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
-                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}') {
-                '?'
-            } else {
-                c
-            }
-        })
+        .map(|c| if is_invisible(c) { '?' } else { c })
         .collect();
     if s.chars().nth(64).is_some() {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
+}
+
+/// Wave161: JSON shape name for missing/null/mistyped distinction.
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 pub struct HashSeal {
@@ -159,14 +170,17 @@ fn check_data(v: &Value) -> Result<(), OrganelleError> {
 /// Wave58: unknown/typo'd fields (e.g. algorithm:"md5") were silently
 /// ignored on direct handle; per-op allowlists now reject them.
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
-    let obj = input
-        .as_object()
-        .ok_or_else(|| OrganelleError::new("rejected", "input must be an object"))?;
-    for k in obj.keys() {
+    let obj = input.as_object().ok_or_else(|| {
+        OrganelleError::new(
+            "rejected",
+            format!("input must be an object, got {}", shape(input)),
+        )
+    })?;
+    for (k, v) in obj {
         if !allowed.contains(&k.as_str()) {
             return Err(OrganelleError::new(
                 "rejected",
-                format!("unknown field \"{}\"", bounded(k)),
+                format!("unknown field \"{}\" (value: {})", bounded(k), shape(v)),
             ));
         }
     }
@@ -217,16 +231,29 @@ impl Organelle for HashSeal {
                     None => {
                         return Err(OrganelleError::new("rejected", "missing field \"sha256\""))
                     }
-                    Some(v) => v
-                        .as_str()
-                        .filter(|s| {
-                            s.len() == 64
+                    // Wave161: null/mistyped digest names its JSON shape;
+                    // a malformed string is its own class.
+                    Some(v) => match v.as_str() {
+                        None => {
+                            return Err(OrganelleError::new(
+                                "rejected",
+                                format!("sha256 must be a string, got {}", shape(v)),
+                            ))
+                        }
+                        Some(s)
+                            if s.len() == 64
                                 && s.bytes()
-                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                        })
-                        .ok_or_else(|| {
-                            OrganelleError::new("rejected", "sha256 must be 64 lowercase hex chars")
-                        })?,
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+                        {
+                            s
+                        }
+                        Some(_) => {
+                            return Err(OrganelleError::new(
+                                "rejected",
+                                "sha256 must be 64 lowercase hex chars",
+                            ))
+                        }
+                    },
                 };
                 let digest = organelle_manifest::hash_value_checked(data_in(&input)?)
                     .map_err(|e| OrganelleError::new("rejected", format!("verify refused: {e}")))?;

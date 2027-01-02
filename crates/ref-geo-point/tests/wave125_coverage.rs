@@ -64,7 +64,7 @@ fn defect_unknown_op_echo_extended_invisible() {
         e.message
     );
     assert!(
-        e.message.contains("..."),
+        e.message.contains('\u{2026}'),
         "truncation unmarked: {:?}",
         e.message
     );
@@ -79,7 +79,7 @@ fn defect_unknown_field_echo_extended_invisible() {
     let e = call("distance", input).unwrap_err();
     assert!(!e.message.contains('\u{115f}'), "{:?}", e.message);
     assert!(
-        e.message.contains("..."),
+        e.message.contains('\u{2026}'),
         "truncation unmarked: {:?}",
         e.message
     );

@@ -13,27 +13,38 @@ use std::sync::Arc;
 
 const EARTH_M: f64 = 6_371_000.0;
 
-/// Wave125: extended invisible/bidi set masked; truncation marked.
+/// Wave161: full extended invisible set (U+17B4/B5, U+2028/2029,
+/// U+2060-206F, U+2800, U+E0100-E01EF completed).
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
+            | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
-                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}') {
-                '?'
-            } else {
-                c
-            }
-        })
+        .map(|c| if is_invisible(c) { '?' } else { c })
         .collect();
     if s.chars().nth(64).is_some() {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
+}
+
+/// Wave161: JSON shape name for missing/null/mistyped distinction.
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 fn manifest() -> OrganelleManifest {
@@ -44,11 +55,11 @@ fn manifest() -> OrganelleManifest {
         name: "geo-point".to_string(),
         codon: "gp".to_string(),
         version: "1.0.0".to_string(),
-        description: "reference geodesic math organelle".to_string(),
+        description: "reference geodesic math organelle; strict invisible/missing-null-mistyped handling".to_string(),
         contracts: vec![
             Contract {
                 op: "distance".to_string(),
-                description: "haversine distance in meters".to_string(),
+                description: "haversine distance in meters; strict invisible/missing-null-mistyped handling".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "additionalProperties": false,
                     "required": ["lat1", "lon1", "lat2", "lon2"],
@@ -60,7 +71,7 @@ fn manifest() -> OrganelleManifest {
             Contract {
                 op: "in_bbox".to_string(),
                 description:
-                    "point-in-bounding-box test (min_lon > max_lon crosses the antimeridian)"
+                    "point-in-bounding-box test (min_lon > max_lon crosses the antimeridian); strict invisible/missing-null-mistyped handling"
                         .to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "additionalProperties": false,
@@ -129,10 +140,12 @@ impl Organelle for GeoPoint {
             let v = input
                 .get(k)
                 .ok_or_else(|| OrganelleError::new("rejected", format!("missing field \"{k}\"")))?;
-            let x = v
-                .as_f64()
-                .filter(|x| x.is_finite())
-                .ok_or_else(|| OrganelleError::new("rejected", format!("{k} must be a number")))?;
+            let x = v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                OrganelleError::new(
+                    "rejected",
+                    format!("{k} must be a number, got {}", shape(v)),
+                )
+            })?;
             if x < lo || x > hi {
                 return Err(OrganelleError::new(
                     "rejected",
@@ -157,16 +170,26 @@ impl Organelle for GeoPoint {
         };
         match input.as_object() {
             Some(obj) => {
-                for k in obj.keys() {
+                for (k, v) in obj {
                     if !allowed.contains(&k.as_str()) {
                         return Err(OrganelleError::new(
                             "rejected",
-                            format!("unknown field {} in {} input", bounded(k), bounded(op)),
+                            format!(
+                                "unknown field \"{}\" (value: {}) in {} input",
+                                bounded(k),
+                                shape(v),
+                                bounded(op)
+                            ),
                         ));
                     }
                 }
             }
-            None => return Err(OrganelleError::new("rejected", "input must be an object")),
+            None => {
+                return Err(OrganelleError::new(
+                    "rejected",
+                    format!("input must be an object, got {}", shape(&input)),
+                ))
+            }
         }
         match op {
             "distance" => {

@@ -49,7 +49,7 @@ fn defect_echo_and_identity_extended_invisible() {
         )
         .unwrap_err();
     assert!(
-        !e.message.contains('\u{fe0f}') && e.message.contains("..."),
+        !e.message.contains('\u{fe0f}') && e.message.contains('\u{2026}'),
         "{:?}",
         e.message
     );

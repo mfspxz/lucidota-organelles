@@ -56,7 +56,7 @@ fn defect_echo_extended_invisible_and_marker() {
     )
     .unwrap_err();
     assert!(
-        !e.message.contains('\u{fe0f}') && e.message.contains("..."),
+        !e.message.contains('\u{fe0f}') && e.message.contains('\u{2026}'),
         "{:?}",
         e.message
     );
@@ -65,7 +65,7 @@ fn defect_echo_extended_invisible_and_marker() {
     input.insert(format!("evil\u{e0001}{}", "y".repeat(5000)), json!(2));
     let e = call(Value::Object(input)).unwrap_err();
     assert!(
-        !e.message.contains('\u{e0001}') && e.message.contains("..."),
+        !e.message.contains('\u{e0001}') && e.message.contains('\u{2026}'),
         "{:?}",
         e.message
     );

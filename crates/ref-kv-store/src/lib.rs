@@ -19,11 +19,11 @@ fn manifest() -> OrganelleManifest {
         name: "kv-store".to_string(),
         codon: "kv".to_string(),
         version: "1.0.0".to_string(),
-        description: "reference in-memory key-value organelle".to_string(),
+        description: "reference in-memory key-value organelle; strict invisible/missing-null-mistyped handling".to_string(),
         contracts: vec![
             Contract {
                 op: "put".to_string(),
-                description: "store value under key".to_string(),
+                description: "store value under key; strict invisible/missing-null-mistyped handling".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["key", "value"],
                     "additionalProperties": false,
@@ -34,7 +34,7 @@ fn manifest() -> OrganelleManifest {
             },
             Contract {
                 op: "get".to_string(),
-                description: "read value by key".to_string(),
+                description: "read value by key; strict invisible/missing-null-mistyped handling".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["key"],
                     "additionalProperties": false,
@@ -45,7 +45,7 @@ fn manifest() -> OrganelleManifest {
             },
             Contract {
                 op: "delete".to_string(),
-                description: "delete key".to_string(),
+                description: "delete key; strict invisible/missing-null-mistyped handling".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["key"],
                     "additionalProperties": false,
@@ -56,7 +56,7 @@ fn manifest() -> OrganelleManifest {
             },
             Contract {
                 op: "list".to_string(),
-                description: "list all keys".to_string(),
+                description: "list all keys; strict invisible/missing-null-mistyped handling".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "additionalProperties": false, "properties": {}
                 }),
@@ -85,9 +85,9 @@ fn is_invisible(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
             | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
             | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 fn bounded(s: &str) -> String {
     let mut out: String = s
@@ -95,14 +95,26 @@ fn bounded(s: &str) -> String {
         .take(64)
         .map(|c| if is_invisible(c) { '?' } else { c })
         .collect();
-    if s.chars().count() > 64 {
-        out.push_str("...");
+    if s.chars().nth(64).is_some() {
+        out.push('\u{2026}');
     }
     out
 }
 
 fn is_format_char(c: char) -> bool {
     is_invisible(c) && !c.is_control()
+}
+
+/// Wave161: JSON shape name for missing/null/mistyped distinction.
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 pub struct KvStore {
@@ -141,9 +153,12 @@ fn checked_key(input: &Value) -> Result<String, OrganelleError> {
     // Wave126: missing vs mistyped, empty vs oversize, distinct.
     let key = match input.get("key") {
         None => return Err(OrganelleError::new("rejected", "key missing")),
-        Some(v) => v
-            .as_str()
-            .ok_or_else(|| OrganelleError::new("rejected", "key must be a string"))?,
+        Some(v) => v.as_str().ok_or_else(|| {
+            OrganelleError::new(
+                "rejected",
+                format!("key must be a string, got {}", shape(v)),
+            )
+        })?,
     };
     if key.is_empty() {
         return Err(OrganelleError::new("rejected", "key must not be empty"));
@@ -263,13 +278,16 @@ impl Organelle for KvStore {
         // Wave91: non-object input was accepted by list (no fields to
         // check) and fell through to field errors elsewhere.
         let Some(obj) = input.as_object() else {
-            return Err(OrganelleError::new("rejected", "input must be an object"));
+            return Err(OrganelleError::new(
+                "rejected",
+                format!("input must be an object, got {}", shape(&input)),
+            ));
         };
-        for k in obj.keys() {
+        for (k, v) in obj {
             if !allowed.contains(&k.as_str()) {
                 return Err(OrganelleError::new(
                     "rejected",
-                    format!("unknown field \"{}\"", bounded(k)),
+                    format!("unknown field \"{}\" (value: {})", bounded(k), shape(v)),
                 ));
             }
         }

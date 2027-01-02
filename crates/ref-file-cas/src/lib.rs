@@ -20,11 +20,11 @@ fn manifest() -> OrganelleManifest {
         name: "file-cas".to_string(),
         codon: "fc".to_string(),
         version: "1.0.0".to_string(),
-        description: "reference content-addressed file store".to_string(),
+        description: "reference content-addressed file store; strict invisible/missing-null-mistyped handling".to_string(),
         contracts: vec![
             Contract {
                 op: "put".to_string(),
-                description: "store text content under its sha256 id".to_string(),
+                description: "store text content under its sha256 id; strict invisible/missing-null-mistyped handling".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["content"],
                     "additionalProperties": false,
@@ -35,7 +35,7 @@ fn manifest() -> OrganelleManifest {
             },
             Contract {
                 op: "get".to_string(),
-                description: "retrieve content by id".to_string(),
+                description: "retrieve content by id; strict invisible/missing-null-mistyped handling".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["id"],
                     "additionalProperties": false,
@@ -67,9 +67,9 @@ fn is_invisible(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
             | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
             | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 fn bounded(s: &str) -> String {
     let mut out: String = s
@@ -77,10 +77,22 @@ fn bounded(s: &str) -> String {
         .take(64)
         .map(|c| if is_invisible(c) { '?' } else { c })
         .collect();
-    if s.chars().count() > 64 {
-        out.push_str("...");
+    if s.chars().nth(64).is_some() {
+        out.push('\u{2026}');
     }
     out
+}
+
+/// Wave161: JSON shape name for missing/null/mistyped distinction.
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 pub struct FileCas {
@@ -164,13 +176,16 @@ impl Organelle for FileCas {
         }
         // Wave91: non-object input fell through to field errors.
         let Some(obj) = input.as_object() else {
-            return Err(OrganelleError::new("rejected", "input must be an object"));
+            return Err(OrganelleError::new(
+                "rejected",
+                format!("input must be an object, got {}", shape(&input)),
+            ));
         };
-        for k in obj.keys() {
+        for (k, v) in obj {
             if !allowed.contains(&k.as_str()) {
                 return Err(OrganelleError::new(
                     "rejected",
-                    format!("unknown field \"{}\"", bounded(k)),
+                    format!("unknown field \"{}\" (value: {})", bounded(k), shape(v)),
                 ));
             }
         }
@@ -184,7 +199,10 @@ impl Organelle for FileCas {
                         return Err(OrganelleError::new("rejected", "content missing"));
                     }
                     Some(v) => v.as_str().ok_or_else(|| {
-                        OrganelleError::new("rejected", "content must be a string")
+                        OrganelleError::new(
+                            "rejected",
+                            format!("content must be a string, got {}", shape(v)),
+                        )
                     })?,
                 };
                 if content.chars().count() > MAX_CONTENT_CHARS {
@@ -261,7 +279,14 @@ impl Organelle for FileCas {
                         .map_err(|e| OrganelleError::failed(format!("write: {e}")))?;
                     // rename while open is fine on unix; tmp_file drops after.
                     std::fs::rename(&tmp, &path)
-                        .map_err(|e| OrganelleError::failed(format!("write: {e}")))
+                        .map_err(|e| OrganelleError::failed(format!("write: {e}")))?;
+                    // Wave161: fsync the store dir after rename so an
+                    // ok reply survives a crash (notify already did).
+                    #[cfg(unix)]
+                    std::fs::File::open(&dir)
+                        .and_then(|d| d.sync_all())
+                        .map_err(|e| OrganelleError::failed(format!("write: {e}")))?;
+                    Ok(())
                 };
                 if let Err(e) = write_tmp() {
                     let _ = std::fs::remove_file(&tmp);
@@ -272,9 +297,12 @@ impl Organelle for FileCas {
             "get" => {
                 let id = match input.get("id") {
                     None => return Err(OrganelleError::new("rejected", "id missing")),
-                    Some(v) => v
-                        .as_str()
-                        .ok_or_else(|| OrganelleError::new("rejected", "id must be a string"))?,
+                    Some(v) => v.as_str().ok_or_else(|| {
+                        OrganelleError::new(
+                            "rejected",
+                            format!("id must be a string, got {}", shape(v)),
+                        )
+                    })?,
                 };
                 if !valid_id(id) {
                     // Wave126: caller validation, not an authority denial.

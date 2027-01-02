@@ -18,10 +18,10 @@ fn manifest() -> OrganelleManifest {
         name: "scrape-extract".to_string(),
         codon: "se".to_string(),
         version: "1.0.0".to_string(),
-        description: "reference scrape-and-extract organelle".to_string(),
+        description: "reference scrape-and-extract organelle; strict invisible/missing-null-mistyped handling".to_string(),
         contracts: vec![Contract {
             op: "extract".to_string(),
-            description: "fetch page, extract title/text/links".to_string(),
+            description: "fetch page, extract title/text/links; strict invisible/missing-null-mistyped handling".to_string(),
             input_schema: serde_json::json!({
                 "type": "object", "required": ["url"], "additionalProperties": false,
                 "properties": {
@@ -48,34 +48,42 @@ fn manifest() -> OrganelleManifest {
     }
 }
 
-/// Wave125: extended invisible/bidi set masked; truncation marked.
+/// Wave161: full extended invisible set (U+17B4/B5, U+2028/2029,
+/// U+2060-206F, U+2800, U+E0100-E01EF completed).
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
+            | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
-                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}') {
-                '?'
-            } else {
-                c
-            }
-        })
+        .map(|c| if is_invisible(c) { '?' } else { c })
         .collect();
     if s.chars().nth(64).is_some() {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
 }
+
 fn is_format_char(c: char) -> bool {
-    matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
-                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+    is_invisible(c) && !c.is_control()
+}
+
+/// Wave161: JSON shape name for missing/null/mistyped distinction.
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 pub struct ScrapeExtract {
@@ -114,26 +122,39 @@ impl Organelle for ScrapeExtract {
         // before egress (userinfo/fragment/backslash/control/empty
         // host/bad port must not reach the egress gate or the wire).
         if let Some(obj) = input.as_object() {
-            for k in obj.keys() {
+            for (k, v) in obj {
                 if !["url", "timeout_ms", "max_bytes"].contains(&k.as_str()) {
                     return Err(OrganelleError::new(
                         "rejected",
-                        format!("unknown field \"{}\"", bounded(k)),
+                        format!("unknown field \"{}\" (value: {})", bounded(k), shape(v)),
                     ));
                 }
             }
         } else {
-            return Err(OrganelleError::new("rejected", "input must be an object"));
+            return Err(OrganelleError::new(
+                "rejected",
+                format!("input must be an object, got {}", shape(&input)),
+            ));
         }
         // Wave125: missing vs mistyped url distinct; scheme/host are
         // case-insensitive and canonicalized to lowercase for fetch/output.
         let url = match input.get("url") {
             None => return Err(OrganelleError::new("rejected", "missing field \"url\"")),
-            Some(v) => v
-                .as_str()
-                .ok_or_else(|| OrganelleError::new("rejected", "url must be a string"))?,
+            Some(v) => v.as_str().ok_or_else(|| {
+                OrganelleError::new(
+                    "rejected",
+                    format!("url must be a string, got {}", shape(v)),
+                )
+            })?,
         };
-        if url.len() > 8192 || url.len() < 8 || !url[..7].eq_ignore_ascii_case("http://") {
+        // Wave161: url[..7] panicked when a multibyte char crossed
+        // byte 7 (e.g. "http:/éx"); get() refuses instead. Length is
+        // schema chars, not bytes.
+        if !(8..=8192).contains(&url.chars().count())
+            || !url
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
             return Err(OrganelleError::new(
                 "rejected",
                 "url must be an http:// URL of at most 8192 chars",
@@ -156,7 +177,7 @@ impl Organelle for ScrapeExtract {
         {
             return Err(OrganelleError::new(
                 "rejected",
-                "url host must not contain whitespace, control, format, backslash or fragment",
+                "url host/path must not contain whitespace, control, invisible/format, backslash or fragment",
             ));
         }
         if !url.is_ascii() || bad_percent {
@@ -187,6 +208,18 @@ impl Organelle for ScrapeExtract {
             authority.to_ascii_lowercase(),
             path_query.split('?').next().unwrap_or("/")
         );
+        // Wave161: trailing junk after an IPv6 literal ("[::1]junk")
+        // was accepted as authority and reached the egress gate.
+        if let Some(rest) = authority.strip_prefix('[') {
+            if let Some((_, after)) = rest.split_once(']') {
+                if !after.is_empty() && !after.starts_with(':') {
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        "url authority after IPv6 literal must be :port",
+                    ));
+                }
+            }
+        }
         if authority.contains('@') {
             return Err(OrganelleError::new(
                 "rejected",
@@ -297,7 +330,13 @@ impl Organelle for ScrapeExtract {
             Some(v) => int_field(v)
                 .filter(|t| (1..=30_000).contains(t))
                 .ok_or_else(|| {
-                    OrganelleError::new("rejected", "timeout_ms must be an integer in 1..=30000")
+                    OrganelleError::new(
+                        "rejected",
+                        format!(
+                            "timeout_ms must be an integer in 1..=30000, got {}",
+                            shape(v)
+                        ),
+                    )
                 })?,
         };
         let max_bytes = match input.get("max_bytes") {
@@ -305,7 +344,13 @@ impl Organelle for ScrapeExtract {
             Some(v) => int_field(v)
                 .filter(|t| (1..=10_000_000).contains(t))
                 .ok_or_else(|| {
-                    OrganelleError::new("rejected", "max_bytes must be an integer in 1..=10000000")
+                    OrganelleError::new(
+                        "rejected",
+                        format!(
+                            "max_bytes must be an integer in 1..=10000000, got {}",
+                            shape(v)
+                        ),
+                    )
                 })? as usize,
         };
         // P1 lane 3: host egress policy gates the fetch (default deny).
@@ -344,7 +389,12 @@ impl Organelle for ScrapeExtract {
                     continue;
                 }
             }
-            if !l.chars().any(|c| c.is_control() || c == ' ') {
+            // Wave161: invisible-carrying links (incl. scheme-smuggling
+            // "java<U+200B>script:") were kept verbatim.
+            if !l
+                .chars()
+                .any(|c| c.is_control() || c == ' ' || is_format_char(c))
+            {
                 links.push(l.to_string());
             }
         }

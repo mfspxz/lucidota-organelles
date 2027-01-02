@@ -53,7 +53,7 @@ fn defect_echo_extended_invisible_and_marker() {
         e.message
     );
     assert!(
-        e.message.contains("..."),
+        e.message.contains('\u{2026}'),
         "truncation unmarked: {:?}",
         e.message
     );
@@ -62,7 +62,7 @@ fn defect_echo_extended_invisible_and_marker() {
     input.insert(format!("evil\u{e0001}{}", "y".repeat(5000)), json!(2));
     let e = call("seal", Value::Object(input)).unwrap_err();
     assert!(
-        !e.message.contains('\u{e0001}') && e.message.contains("..."),
+        !e.message.contains('\u{e0001}') && e.message.contains('\u{2026}'),
         "{:?}",
         e.message
     );
@@ -84,7 +84,7 @@ fn defect_caller_errors_rejected_and_distinct() {
     let e = call("verify", json!({"data": 1})).unwrap_err();
     assert!(e.message.contains("missing"), "{}", e.message);
     let e = call("verify", json!({"data": 1, "sha256": 42})).unwrap_err();
-    assert!(e.message.contains("64 lowercase hex"), "{}", e.message);
+    assert!(e.message.contains("number"), "{}", e.message); // wave161 shape
 }
 #[test]
 fn defect_canonical_byte_accounting_nested_quotes() {
