@@ -45,6 +45,49 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration;
 
+// Wave163: canonical identities + bounded echoes for the consumer
+// surface (grant header injection, invisible respellings).
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('…');
+    }
+    out
+}
+
+fn check_identity(what: &str, v: &str) -> Result<(), String> {
+    if v.trim().is_empty()
+        || v.trim() != v
+        || v.chars().count() > 4096
+        || v.chars()
+            .any(|c| c.is_control() || is_invisible(c) || c.is_whitespace())
+    {
+        return Err(format!(
+            "{what} must be canonical non-blank <=4096 chars: {:?}",
+            bounded(v)
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- mint (F4)
 
 /// Load the 32-byte grant key from a file (preferred) or env.
@@ -156,6 +199,11 @@ pub fn load_grant(grant_file: Option<&Path>) -> Result<Option<String>, String> {
             if t.is_empty() {
                 return Err("grant file is empty".into());
             }
+            if t.chars()
+                .any(|c| c.is_control() || is_invisible(c) || c.is_whitespace())
+            {
+                return Err("grant token is not canonical".into());
+            }
             Ok(Some(t))
         }
         None => Ok(std::env::var("ORGANELLE_GRANT")
@@ -193,22 +241,38 @@ pub fn mint(
 // -------------------------------------------------------------- append (wire)
 
 fn parse_loopback_base(base: &str) -> Result<(String, u16), String> {
-    let rest = base
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("base must be http://127.0.0.1:<port>, got {base:?}"))?;
-    let rest = rest.trim_end_matches('/');
+    let rest = base.strip_prefix("http://").ok_or_else(|| {
+        format!(
+            "base must be http://127.0.0.1:<port>, got {:?}",
+            bounded(base)
+        )
+    })?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    // Wave163: userinfo/path/query bases and port 0 were accepted
+    // or misparsed; the base is exactly scheme://host:port[/].
+    if rest.contains(['/', '@', '?', '#'])
+        || rest.chars().any(|c| c.is_control() || is_invisible(c))
+    {
+        return Err(format!(
+            "base must be http://127.0.0.1:<port>, got {:?}",
+            bounded(base)
+        ));
+    }
     let (host, port) = rest
         .rsplit_once(':')
-        .ok_or_else(|| format!("base must carry a port, got {base:?}"))?;
+        .ok_or_else(|| format!("base must carry a port, got {:?}", bounded(base)))?;
     if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
         return Err(format!(
-            "refusing non-loopback base {host:?}: beyond-loopback exposure \
-             is a deployment decision (TLS/proxy), not a consumer default"
+            "refusing non-loopback base {:?}: beyond-loopback exposure \
+             is a deployment decision (TLS/proxy), not a consumer default",
+            bounded(host)
         ));
     }
     let port: u16 = port
         .parse()
-        .map_err(|_| format!("base port must be 0-65535, got {port:?}"))?;
+        .ok()
+        .filter(|p| *p >= 1)
+        .ok_or_else(|| format!("base port must be 1-65535, got {:?}", bounded(port)))?;
     Ok((
         host.trim_matches(|c| c == '[' || c == ']').to_string(),
         port,
@@ -227,6 +291,20 @@ pub fn call_raw(
     input: Value,
 ) -> Result<(u16, Value), String> {
     let (host, port) = parse_loopback_base(base)?;
+    // Wave163: CRLF in the bearer grant was HTTP header
+    // injection; caller/codon/op identities were unchecked.
+    check_identity("caller", caller)?;
+    check_identity("codon", codon)?;
+    check_identity("op", op)?;
+    if let Some(g) = grant {
+        if g.is_empty()
+            || g.len() > 16384
+            || g.chars()
+                .any(|c| c.is_control() || is_invisible(c) || c.is_whitespace())
+        {
+            return Err("grant token is not canonical (control/whitespace/invisible)".into());
+        }
+    }
     let body = serde_json::json!({
         "caller": caller, "codon": codon, "op": op, "input": input
     })
@@ -309,6 +387,7 @@ pub fn append(
     idempotency_key: Option<&str>,
 ) -> Result<(u16, Value), String> {
     if let Some(key) = idempotency_key {
+        check_identity("idempotency_key", key)?;
         if !entry.is_object() {
             return Err("entry must be a JSON object to carry an idempotency key".into());
         }
@@ -367,6 +446,14 @@ pub fn load_verified_chain(path: &Path) -> Result<Vec<Receipt>, String> {
         }
         match receipts.last() {
             None => {
+                // Wave163: genesis seq was unchecked (0 / 999
+                // verified); the chain starts at seq 1.
+                if receipt.seq != 1 {
+                    return Err(format!(
+                        "first receipt seq {} is not 1 (splice/truncation)",
+                        receipt.seq
+                    ));
+                }
                 if receipt.prev != "GENESIS" {
                     return Err(format!(
                         "first receipt seq {} prev is {:?}, not GENESIS (splice/truncation)",
@@ -392,6 +479,9 @@ pub fn load_verified_chain(path: &Path) -> Result<Vec<Receipt>, String> {
         }
         receipts.push(receipt);
         off = end;
+    }
+    if receipts.is_empty() {
+        return Err("receipt log is empty: no genesis record".into());
     }
     Ok(receipts)
 }
@@ -559,7 +649,51 @@ pub fn sign_anchor(anchor: ReceiptAnchor, key: [u8; 32], key_id: Option<String>)
 
 /// Verify a signed anchor's MAC (constant-time via hmac crate).
 /// Wrong key / tampered field / unknown alg all fail closed.
+/// Wave163: anchor fields are validated before MAC trust —
+/// newline-bearing head/ts made the canonical encoding ambiguous,
+/// format/count/seq were unchecked, uppercase MAC accepted.
+fn check_anchor_fields(a: &ReceiptAnchor) -> Result<(), String> {
+    if a.format != 1 {
+        return Err(format!("anchor format {} refused (only 1)", a.format));
+    }
+    if a.seq < 1 || a.count < 1 || a.count as u64 > a.seq {
+        return Err(format!(
+            "anchor seq/count inconsistent: seq {} count {}",
+            a.seq, a.count
+        ));
+    }
+    if a.head_id.len() != 64
+        || !a
+            .head_id
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    {
+        return Err("anchor head_id must be 64 lowercase hex chars".into());
+    }
+    if a.ts.is_empty()
+        || a.ts.len() > 64
+        || a.ts
+            .chars()
+            .any(|c| c.is_control() || is_invisible(c) || c.is_whitespace())
+    {
+        return Err("anchor ts is not canonical".into());
+    }
+    Ok(())
+}
+
 pub fn verify_signed_anchor(signed: &SignedAnchor, key: [u8; 32]) -> Result<(), String> {
+    check_anchor_fields(&signed.anchor)?;
+    if let Some(kid) = &signed.key_id {
+        check_identity("key_id", kid)?;
+    }
+    if signed.mac.len() != 64
+        || !signed
+            .mac
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    {
+        return Err("signed anchor mac must be 64 lowercase hex chars".into());
+    }
     if signed.alg != "hmac-sha256" {
         return Err(format!(
             "signed anchor alg {:?} refused (only hmac-sha256 v1)",
@@ -615,6 +749,7 @@ pub fn verify_claim_proven(
 /// truncation/rewind at or before the anchor; says nothing about
 /// records after it.
 pub fn check_anchor(chain: &[Receipt], anchor: &ReceiptAnchor) -> Result<(), String> {
+    check_anchor_fields(anchor)?;
     if chain.len() < anchor.count {
         return Err(format!(
             "chain has {} records, anchor pins {}: tail truncated below anchor",

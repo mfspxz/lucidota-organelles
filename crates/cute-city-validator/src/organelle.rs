@@ -54,26 +54,68 @@ fn check_input_bounds(v: &Value) -> Result<(), OrganelleError> {
     Ok(())
 }
 
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     // Wave59: unknown/typo'd fields were silently ignored.
+    // Wave163: missing/null/mistyped distinct, naming actual shape.
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be object"))?;
-    for k in obj.keys() {
+        .ok_or_else(|| err(format!("input must be object, got {}", shape(input))))?;
+    for (k, v) in obj {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {:?}", crate::bounded(k))));
+            return Err(err(format!(
+                "unknown field {:?} ({})",
+                crate::bounded(k),
+                shape(v)
+            )));
         }
     }
     Ok(())
+}
+
+/// Required field with distinct missing/null/mistyped errors.
+/// `want` is a shape name, or "any" (null still distinct unless
+/// `allow_null`).
+fn req<'a>(
+    input: &'a Value,
+    field: &str,
+    want: &str,
+    allow_null: bool,
+) -> Result<&'a Value, OrganelleError> {
+    match input.get(field) {
+        None => Err(err(format!("missing field {field:?}"))),
+        Some(v) if v.is_null() && !allow_null => Err(err(format!("null field {field:?}"))),
+        Some(v) if want != "any" && shape(v) != want => Err(err(format!(
+            "mistyped field {field:?}: must be {} {want}, got {}",
+            if want == "object" || want == "array" {
+                "an"
+            } else {
+                "a"
+            },
+            shape(v)
+        ))),
+        Some(v) => Ok(v),
+    }
 }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "validate" => {
             check_fields(input, &["dataset"])?;
-            let ds = input
-                .get("dataset")
-                .ok_or_else(|| err("dataset required"))?;
+            // Pinned (wave29): a present non-object dataset is a
+            // validation verdict (valid:false), not an organelle
+            // error; only missing is distinct here.
+            let ds = req(input, "dataset", "any", true)?;
             check_input_bounds(ds)?;
             let errors = crate::validate(ds);
             Ok(
@@ -82,18 +124,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "canonical_json" => {
             check_fields(input, &["value"])?;
-            let v = input.get("value").ok_or_else(|| err("value required"))?;
+            let v = req(input, "value", "any", true)?;
             check_input_bounds(v)?;
             Ok(serde_json::json!({"canonical": crate::canonical_json(v)}))
         }
         "receipt_digest" => {
             check_fields(input, &["receipt"])?;
-            let r = input
-                .get("receipt")
-                .ok_or_else(|| err("receipt required"))?;
-            if !r.is_object() {
-                return Err(err("receipt must be object"));
-            }
+            let r = req(input, "receipt", "object", false)?;
             // Wave59: typo'd receipt fields silently digested as null.
             // Signing fields plus signature are the receipt shape.
             let mut allowed: Vec<&str> = crate::RECEIPT_SIGNING_FIELDS.to_vec();
@@ -114,7 +151,7 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "cute-city-validator".to_string(), codon: "uv".to_string(),
         version: "0.1.0".to_string(),
-        description: "Canonical primitives validator: 10 executable-contract invariants over a dataset value (registry row 205)".to_string(),
+        description: "Canonical primitives validator: 10 executable-contract invariants over a dataset value (registry row 205); strict invisible/missing-null-mistyped handling".to_string(),
         contracts: vec![
             Contract { op: "validate".to_string(), description: "run all invariant checks over dataset, return errors".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["dataset"],"properties":{"dataset":{"type":"object"}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
             Contract { op: "canonical_json".to_string(), description: "canonical JSON encoding of value".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["value"],"properties":{"value":{}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },

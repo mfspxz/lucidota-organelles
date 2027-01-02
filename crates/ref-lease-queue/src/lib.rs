@@ -64,6 +64,84 @@ use organelle_manifest::{
     MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
 };
 
+// Wave163: canonical identities + bounded echoes. Blank, padded,
+// or invisible-carrying ids/claimants/keys were accepted, and
+// error/event echoes were unbounded.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+fn bounded(s: &str) -> String {
+    bounded_len(s, 64)
+}
+
+fn bounded_len(s: &str, max: usize) -> String {
+    let mut out: String = s
+        .chars()
+        .take(max)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+fn check_identity(what: &str, v: &str) -> Result<(), QueueError> {
+    if v.trim().is_empty()
+        || v.trim() != v
+        || v.chars().count() > 4096
+        || v.chars().any(|c| c.is_control() || is_invisible(c))
+    {
+        return Err(QueueError::InvalidState(format!(
+            "{what} must be canonical non-blank <=4096 chars: {:?}",
+            bounded(v)
+        )));
+    }
+    Ok(())
+}
+
+/// Wave163: payload/result depth+node+byte bounds (iterative).
+fn check_value_bounds(what: &str, v: &Value) -> Result<(), QueueError> {
+    let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
+    let (mut nodes, mut bytes) = (0usize, 0usize);
+    while let Some((cur, depth)) = stack.pop() {
+        nodes += 1;
+        if depth > 64 || nodes > 100_000 || bytes > 1_000_000 {
+            return Err(QueueError::InvalidState(format!(
+                "{what} exceeds depth/node/byte bounds"
+            )));
+        }
+        match cur {
+            Value::String(s) => bytes += s.len() + 2,
+            Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            Value::Object(o) => {
+                for (k, x) in o {
+                    bytes += k.len() + 3;
+                    stack.push((x, depth + 1));
+                }
+            }
+            _ => bytes += 8,
+        }
+    }
+    if bytes > 1_000_000 {
+        return Err(QueueError::InvalidState(format!(
+            "{what} exceeds depth/node/byte bounds"
+        )));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------
 // Configuration.  Every knob is required construction data; the
 // crate states no defaults, because a default would be a behaviour
@@ -125,6 +203,14 @@ impl BackoffPolicy {
                 factor,
                 cap_ms,
             } => {
+                // Wave163: base 0 (or factor 1) looped once per
+                // attempt — delay_after(u32::MAX) was a DoS.
+                if *base_ms == 0 || *cap_ms == 0 {
+                    return 0;
+                }
+                if *factor <= 1 {
+                    return (*base_ms).min(*cap_ms);
+                }
                 let mut delay = *base_ms;
                 for _ in 1..n {
                     delay = delay.saturating_mul(u64::from(*factor));
@@ -145,6 +231,7 @@ impl BackoffPolicy {
 /// The queue's complete configuration.  No `Default`, no optional
 /// fields: construction requires every knob, stated.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueueConfig {
     /// How long a claim's lease lives before it expires, in
     /// milliseconds.  Must be > 0.
@@ -172,6 +259,30 @@ impl QueueConfig {
         }
         if self.max_attempts == 0 {
             return Err(QueueError::Config("max_attempts must be >= 1".to_string()));
+        }
+        // Wave163: durations above i64::MAX cast negative when
+        // added to epoch-ms times (lease already expired).
+        if self.lease_duration_ms > i64::MAX as u64 {
+            return Err(QueueError::Config(
+                "lease_duration_ms must be <= i64::MAX".to_string(),
+            ));
+        }
+        let delays_ok = match &self.backoff {
+            BackoffPolicy::Fixed { delay_ms } => *delay_ms <= i64::MAX as u64,
+            BackoffPolicy::Linear { base_ms, step_ms } => {
+                *base_ms <= i64::MAX as u64 && *step_ms <= i64::MAX as u64
+            }
+            BackoffPolicy::Exponential {
+                base_ms, cap_ms, ..
+            } => *base_ms <= i64::MAX as u64 && *cap_ms <= i64::MAX as u64,
+            BackoffPolicy::Schedule { delays_ms } => {
+                delays_ms.iter().all(|d| *d <= i64::MAX as u64)
+            }
+        };
+        if !delays_ok {
+            return Err(QueueError::Config(
+                "backoff delays must be <= i64::MAX".to_string(),
+            ));
         }
         match &self.backoff {
             BackoffPolicy::Exponential { factor, .. } if *factor == 0 => {
@@ -341,17 +452,23 @@ pub enum QueueError {
 impl fmt::Display for QueueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            QueueError::Config(m) => write!(f, "lease-queue config: {m}"),
-            QueueError::DuplicateId(id) => write!(f, "lease-queue: duplicate item id {id}"),
-            QueueError::NotFound(id) => write!(f, "lease-queue: no item {id}"),
-            QueueError::InvalidState(m) => write!(f, "lease-queue: invalid state: {m}"),
+            QueueError::Config(m) => write!(f, "lease-queue config: {}", bounded(m)),
+            QueueError::DuplicateId(id) => {
+                write!(f, "lease-queue: duplicate item id {}", bounded(id))
+            }
+            QueueError::NotFound(id) => write!(f, "lease-queue: no item {}", bounded(id)),
+            QueueError::InvalidState(m) => write!(f, "lease-queue: invalid state: {}", bounded(m)),
             QueueError::NotLeaseHolder(id) => {
-                write!(f, "lease-queue: not the lease holder for item {id}")
+                write!(
+                    f,
+                    "lease-queue: not the lease holder for item {}",
+                    bounded(id)
+                )
             }
             QueueError::LeaseExpired(id) => {
-                write!(f, "lease-queue: lease expired for item {id}")
+                write!(f, "lease-queue: lease expired for item {}", bounded(id))
             }
-            QueueError::Store(m) => write!(f, "lease-queue store: {m}"),
+            QueueError::Store(m) => write!(f, "lease-queue store: {}", bounded(m)),
         }
     }
 }
@@ -635,6 +752,11 @@ impl<S: Store, C: Clock> LeaseQueue<S, C> {
         payload: Value,
         idempotency_key: Option<&str>,
     ) -> Result<EnqueueOutcome, QueueError> {
+        check_identity("id", id)?;
+        if let Some(key) = idempotency_key {
+            check_identity("idempotency_key", key)?;
+        }
+        check_value_bounds("payload", &payload)?;
         let now = self.now();
         let mut store = self.store.lock().expect("store lock");
         if let Some(key) = idempotency_key {
@@ -693,9 +815,18 @@ impl<S: Store, C: Clock> LeaseQueue<S, C> {
     /// item with `available_at_ms <= now` is claimed via CAS.
     /// Returns `None` when nothing is claimable.
     pub fn claim(&self, claimant: &str) -> Result<Option<Claim>, QueueError> {
+        check_identity("claimant", claimant)?;
         let now = self.now();
         let mut store = self.store.lock().expect("store lock");
         self.reap_expired(&mut store, now)?;
+        // Wave163: a queued item already at the attempt cap
+        // (seeded/restored store) exhausted instead of claiming
+        // attempt cap+1.
+        for item in store.list()? {
+            if item.state == ItemState::Queued && item.attempts >= self.config.max_attempts {
+                self.retire_attempt(&mut store, &item, now, "attempt cap reached")?;
+            }
+        }
 
         let items = store.list()?;
         // (2) Resume: this claimant's own live lease comes back.
@@ -773,6 +904,7 @@ impl<S: Store, C: Clock> LeaseQueue<S, C> {
     /// A lease that has expired is transitioned first, so a late
     /// resume is refused with `None`, not with a dead lease.
     pub fn resume_claim(&self, claimant: &str) -> Result<Option<Claim>, QueueError> {
+        check_identity("claimant", claimant)?;
         let now = self.now();
         let mut store = self.store.lock().expect("store lock");
         // Lazy-expire only this claimant's lease if it is stale.
@@ -850,6 +982,7 @@ impl<S: Store, C: Clock> LeaseQueue<S, C> {
         claimant: &str,
         result: Value,
     ) -> Result<Item, QueueError> {
+        check_value_bounds("result", &result)?;
         let now = self.now();
         let mut store = self.store.lock().expect("store lock");
         let item = self.load_leased_for_op(&mut store, lease_id, claimant, now)?;
@@ -887,6 +1020,8 @@ impl<S: Store, C: Clock> LeaseQueue<S, C> {
         let now = self.now();
         let mut store = self.store.lock().expect("store lock");
         let item = self.load_leased_for_op(&mut store, lease_id, claimant, now)?;
+        // Wave163: reason echoed unbounded into events/last_error.
+        let reason = bounded_len(reason, 256);
         self.emit(
             now,
             EventKind::Failed,
@@ -894,7 +1029,7 @@ impl<S: Store, C: Clock> LeaseQueue<S, C> {
             Some(claimant),
             format!("attempt {} failed: {reason}", item.attempts),
         );
-        self.retire_attempt(&mut store, &item, now, reason)
+        self.retire_attempt(&mut store, &item, now, &reason)
     }
 
     /// Transition every expired lease in the queue and report
@@ -955,6 +1090,8 @@ impl<S: Store, C: Clock> LeaseQueue<S, C> {
         claimant: &str,
         now: i64,
     ) -> Result<Item, QueueError> {
+        check_identity("lease_id", lease_id)?;
+        check_identity("claimant", claimant)?;
         let item = store
             .list()?
             .into_iter()
@@ -1152,7 +1289,7 @@ fn manifest() -> OrganelleManifest {
         codon: "lq".to_string(),
         version: "1.0.0".to_string(),
         description:
-            "job queue with leases: atomic single-winner claim, claim-resume, heartbeat, \
+            "strict invisible/missing-null-mistyped handling; job queue with leases: atomic single-winner claim, claim-resume, heartbeat, \
              complete/fail with caller-supplied backoff, lease-expiry reap, idempotency keys; \
              all policy (lease duration, attempt cap, backoff, exhausted action) is \
              configuration the caller states in full"
@@ -1302,18 +1439,77 @@ fn rejected<T>(msg: impl Into<String>) -> Result<T, OrganelleError> {
 }
 
 #[cfg(feature = "organelle")]
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Wave163: missing/null/mistyped distinct, naming actual shape;
+/// unknown fields name field + value shape. All validation runs
+/// before the queue clock is set, so a rejected call cannot move
+/// time and expire live leases.
+#[cfg(feature = "organelle")]
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input.as_object().ok_or_else(|| {
+        rejected::<()>(format!("input must be object, got {}", shape(input))).unwrap_err()
+    })?;
+    for (k, v) in obj {
+        if !allowed.contains(&k.as_str()) {
+            return rejected(format!("unknown field {:?} ({})", bounded(k), shape(v)));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "organelle")]
+fn req<'a>(input: &'a Value, field: &str, want: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(field) {
+        None => rejected(format!("missing field {field:?}")),
+        Some(v) if v.is_null() => rejected(format!("null field {field:?}")),
+        Some(v) if want != "any" && shape(v) != want => rejected(format!(
+            "mistyped field {field:?}: must be {} {want}, got {}",
+            if want == "object" || want == "array" {
+                "an"
+            } else {
+                "a"
+            },
+            shape(v)
+        )),
+        Some(v) => Ok(v),
+    }
+}
+
+#[cfg(feature = "organelle")]
 fn req_str(input: &Value, field: &str) -> Result<String, OrganelleError> {
-    match input[field].as_str() {
-        Some(s) if !s.is_empty() => Ok(s.to_string()),
-        _ => rejected(format!("{field} must be a non-empty string")),
+    Ok(req(input, field, "string")?.as_str().unwrap().to_string())
+}
+
+#[cfg(feature = "organelle")]
+fn opt_str(input: &Value, field: &str) -> Result<Option<String>, OrganelleError> {
+    match input.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_str() {
+            Some(s) => Ok(Some(s.to_string())),
+            None => rejected(format!(
+                "mistyped field {field:?}: must be a string, got {}",
+                shape(v)
+            )),
+        },
     }
 }
 
 #[cfg(feature = "organelle")]
 fn req_now(input: &Value) -> Result<i64, OrganelleError> {
-    match input["now_ms"].as_i64() {
+    let v = req(input, "now_ms", "number")?;
+    match v.as_i64() {
         Some(n) => Ok(n),
-        None => rejected("now_ms must be an integer (epoch milliseconds); time is an input"),
+        None => rejected("mistyped field \"now_ms\": must be an integer (epoch milliseconds)"),
     }
 }
 
@@ -1331,8 +1527,10 @@ impl Organelle for LeaseQueueOrganelle {
         input: Value,
     ) -> Result<Value, OrganelleError> {
         if op == "configure" {
-            let config: QueueConfig = serde_json::from_value(input["config"].clone())
-                .map_err(|e| OrganelleError::new("rejected", format!("config: {e}")))?;
+            check_fields(&input, &["config"])?;
+            let config: QueueConfig =
+                serde_json::from_value(req(&input, "config", "object")?.clone())
+                    .map_err(|e| OrganelleError::new("rejected", format!("config: {e}")))?;
             let mut inner = self.inner.lock().expect("organelle lock");
             if inner.is_some() {
                 return rejected("already configured");
@@ -1358,72 +1556,66 @@ impl Organelle for LeaseQueueOrganelle {
         }
         match op {
             "enqueue" => {
-                queue.clock().set(req_now(&input)?);
+                check_fields(&input, &["id", "payload", "idempotency_key", "now_ms"])?;
                 let id = req_str(&input, "id")?;
-                if input["payload"].is_null() {
-                    return rejected("payload is required");
-                }
-                let outcome = queue
-                    .enqueue(
-                        &id,
-                        input["payload"].clone(),
-                        input["idempotency_key"].as_str(),
-                    )
-                    .map_err(fail)?;
+                let payload = req(&input, "payload", "any")?.clone();
+                let key = opt_str(&input, "idempotency_key")?;
+                queue.clock().set(req_now(&input)?);
+                let outcome = queue.enqueue(&id, payload, key.as_deref()).map_err(fail)?;
                 to_json(&outcome)
             }
             "claim" => {
-                queue.clock().set(req_now(&input)?);
+                check_fields(&input, &["claimant", "now_ms"])?;
                 let claimant = req_str(&input, "claimant")?;
+                queue.clock().set(req_now(&input)?);
                 match queue.claim(&claimant).map_err(fail)? {
                     Some(claim) => to_json(&claim),
                     None => Ok(Value::Null),
                 }
             }
             "resume" => {
-                queue.clock().set(req_now(&input)?);
+                check_fields(&input, &["claimant", "now_ms"])?;
                 let claimant = req_str(&input, "claimant")?;
+                queue.clock().set(req_now(&input)?);
                 match queue.resume_claim(&claimant).map_err(fail)? {
                     Some(claim) => to_json(&claim),
                     None => Ok(Value::Null),
                 }
             }
             "heartbeat" => {
+                check_fields(&input, &["lease_id", "claimant", "now_ms"])?;
+                let lease_id = req_str(&input, "lease_id")?;
+                let claimant = req_str(&input, "claimant")?;
                 queue.clock().set(req_now(&input)?);
-                let lease = queue
-                    .heartbeat(&req_str(&input, "lease_id")?, &req_str(&input, "claimant")?)
-                    .map_err(fail)?;
+                let lease = queue.heartbeat(&lease_id, &claimant).map_err(fail)?;
                 to_json(&lease)
             }
             "complete" => {
+                check_fields(&input, &["lease_id", "claimant", "result", "now_ms"])?;
+                let lease_id = req_str(&input, "lease_id")?;
+                let claimant = req_str(&input, "claimant")?;
+                let result = req(&input, "result", "any")?.clone();
                 queue.clock().set(req_now(&input)?);
-                let item = queue
-                    .complete(
-                        &req_str(&input, "lease_id")?,
-                        &req_str(&input, "claimant")?,
-                        input["result"].clone(),
-                    )
-                    .map_err(fail)?;
+                let item = queue.complete(&lease_id, &claimant, result).map_err(fail)?;
                 to_json(&item)
             }
             "fail" => {
+                check_fields(&input, &["lease_id", "claimant", "reason", "now_ms"])?;
+                let lease_id = req_str(&input, "lease_id")?;
+                let claimant = req_str(&input, "claimant")?;
+                let reason = opt_str(&input, "reason")?.unwrap_or_default();
                 queue.clock().set(req_now(&input)?);
-                let reason = input["reason"].as_str().unwrap_or("");
-                let outcome = queue
-                    .fail(
-                        &req_str(&input, "lease_id")?,
-                        &req_str(&input, "claimant")?,
-                        reason,
-                    )
-                    .map_err(fail)?;
+                let outcome = queue.fail(&lease_id, &claimant, &reason).map_err(fail)?;
                 to_json(&outcome)
             }
             "reap" => {
+                check_fields(&input, &["now_ms"])?;
                 queue.clock().set(req_now(&input)?);
                 let reaped = queue.reap().map_err(fail)?;
                 Ok(serde_json::json!({"reaped": to_json(&reaped)?}))
             }
             "get" => {
+                check_fields(&input, &["id", "now_ms"])?;
                 let id = req_str(&input, "id")?;
                 match queue.get(&id).map_err(fail)? {
                     Some(item) => to_json(&item),
@@ -1431,18 +1623,28 @@ impl Organelle for LeaseQueueOrganelle {
                 }
             }
             "list" => {
-                let state = match input["state"].as_str() {
+                check_fields(&input, &["state", "now_ms"])?;
+                let state = match opt_str(&input, "state")? {
                     None => None,
                     Some(s) => Some(
-                        serde_json::from_value::<ItemState>(Value::String(s.to_string()))
+                        serde_json::from_value::<ItemState>(Value::String(s))
                             .map_err(|e| OrganelleError::new("rejected", format!("state: {e}")))?,
                     ),
                 };
                 to_json(&queue.list(state).map_err(fail)?)
             }
-            "stats" => to_json(&queue.stats().map_err(fail)?),
-            "events" => to_json(&queue.events()),
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            "stats" => {
+                check_fields(&input, &["now_ms"])?;
+                to_json(&queue.stats().map_err(fail)?)
+            }
+            "events" => {
+                check_fields(&input, &["now_ms"])?;
+                to_json(&queue.events())
+            }
+            _ => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            ))),
         }
     }
 }

@@ -65,6 +65,14 @@ impl MultiSigWallet {
             threshold as usize <= signers.len(),
             "threshold cannot exceed signer count"
         );
+        // Wave163: duplicate/zero signers counted toward threshold;
+        // >7 signers made state data exceed OP_PUSHDATA's 255-byte
+        // limit and compile() panicked instead of failing closed.
+        assert!(signers.len() <= 7, "at most 7 signers fit the state blob");
+        for (i, pk) in signers.iter().enumerate() {
+            assert!(pk.iter().any(|b| *b != 0), "signer pubkey must be non-zero");
+            assert!(!signers[..i].contains(pk), "duplicate signer pubkey");
+        }
         Self {
             threshold,
             signers,
@@ -78,8 +86,8 @@ impl MultiSigWallet {
     /// can move funds instead of the full `threshold`.
     pub fn with_recovery(mut self, recovery_threshold: u8, delay_seconds: u64) -> Self {
         assert!(
-            recovery_threshold <= self.threshold,
-            "recovery threshold must be <= standard threshold"
+            recovery_threshold >= 1 && recovery_threshold <= self.threshold,
+            "recovery threshold must be in 1..=standard threshold"
         );
         self.recovery_threshold = recovery_threshold;
         self.recovery_delay_seconds = delay_seconds;
@@ -147,6 +155,16 @@ impl Contract for MultiSigWallet {
         // OP_CHECK_MULTISIG pops N pubkeys + M sigs, pushes kernel validity.
         sb.push_op(OpCode::CheckMultiSig);
         sb.push_op(OpCode::Verify);
+
+        // Wave163: a configured recovery path was silently
+        // ignored — the script always required the full threshold
+        // and never checked the delay. Fail closed like the daily
+        // limit until the VM can read state fields / context time
+        // against the recovery delay.
+        if self.recovery_delay_seconds > 0 || self.recovery_threshold != self.threshold {
+            sb.push_int(0);
+            sb.push_op(OpCode::Verify);
+        }
 
         // ── Daily withdrawal limit check (if enabled) ──
         if self.daily_withdrawal_limit > 0 {

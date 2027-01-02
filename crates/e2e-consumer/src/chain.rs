@@ -244,6 +244,17 @@ fn preflight(spec: &Value, opts: &ChainOptions) -> Result<Preflight, String> {
         }
         _ => {}
     }
+    // Wave163: unknown spec fields were silently ignored.
+    if let Some(obj) = spec.as_object() {
+        const SPEC_FIELDS: [&str; 5] = ["name", "transport", "caps", "steps", "description"];
+        for k in obj.keys() {
+            if !SPEC_FIELDS.contains(&k.as_str()) {
+                return Err(format!("spec: unknown field {k:?}"));
+            }
+        }
+    } else {
+        return Err("spec must be an object".into());
+    }
     let steps = spec["steps"]
         .as_array()
         .filter(|s| !s.is_empty())
@@ -253,6 +264,23 @@ fn preflight(spec: &Value, opts: &ChainOptions) -> Result<Preflight, String> {
     let mut step_caps = Vec::new();
     let mut required: BTreeSet<String> = BTreeSet::new();
     for (i, step) in steps.iter().enumerate() {
+        // Wave163: unknown step fields and mistyped expect were
+        // silently ignored (expect assertions never checked).
+        if let Some(obj) = step.as_object() {
+            const STEP_FIELDS: [&str; 5] = ["codon", "op", "input", "bind", "expect"];
+            for k in obj.keys() {
+                if !STEP_FIELDS.contains(&k.as_str()) {
+                    return Err(format!("step {i}: unknown field {k:?}"));
+                }
+            }
+        } else {
+            return Err(format!("step {i}: must be an object"));
+        }
+        if let Some(expect) = step.get("expect") {
+            if !expect.is_object() {
+                return Err(format!("step {i}: expect must be an object"));
+            }
+        }
         let codon = step["codon"]
             .as_str()
             .ok_or_else(|| format!("step {i}: codon must be a string"))?;
@@ -280,14 +308,18 @@ fn preflight(spec: &Value, opts: &ChainOptions) -> Result<Preflight, String> {
                 }
             }
         }
-        let manifest = manifests
+        // Wave163: duplicate codon manifests were first-wins.
+        let mut matching = manifests
             .iter()
-            .find(|m| m["codon"].as_str() == Some(codon))
-            .ok_or_else(|| {
-                format!(
-                    "step {i}: codon {codon:?} not registered on this host (discovery: {source})"
-                )
-            })?;
+            .filter(|m| m["codon"].as_str() == Some(codon));
+        let manifest = matching.next().ok_or_else(|| {
+            format!("step {i}: codon {codon:?} not registered on this host (discovery: {source})")
+        })?;
+        if matching.next().is_some() {
+            return Err(format!(
+                "step {i}: duplicate manifest for codon {codon:?} (discovery: {source})"
+            ));
+        }
         let transports: Vec<&str> = manifest["transports"]
             .as_array()
             .map(|a| a.iter().filter_map(|t| t.as_str()).collect())
@@ -303,10 +335,23 @@ fn preflight(spec: &Value, opts: &ChainOptions) -> Result<Preflight, String> {
             .as_array()
             .and_then(|cs| cs.iter().find(|c| c["op"].as_str() == Some(op)))
             .ok_or_else(|| format!("step {i}: {codon} has no op {op:?}"))?;
-        let cap = contract["required_capability"]
-            .as_str()
-            .or_else(|| manifest["authority"]["required_capability"].as_str())
-            .map(|s| s.to_string());
+        // Wave163: mistyped required_capability was dropped to
+        // None, minting a capless grant for a capped op.
+        fn cap_of(v: &Value, what: &str) -> Result<Option<String>, String> {
+            match v {
+                Value::Null => Ok(None),
+                Value::String(s) if !s.trim().is_empty() && s.trim() == s.as_str() => {
+                    Ok(Some(s.clone()))
+                }
+                _ => Err(format!(
+                    "{what} required_capability must be a string or null"
+                )),
+            }
+        }
+        let cap = match cap_of(&contract["required_capability"], "contract")? {
+            Some(c) => Some(c),
+            None => cap_of(&manifest["authority"]["required_capability"], "authority")?,
+        };
         if let Some(c) = &cap {
             required.insert(c.clone());
         }
@@ -314,7 +359,7 @@ fn preflight(spec: &Value, opts: &ChainOptions) -> Result<Preflight, String> {
     }
     let caps: Vec<String> = match spec.get("caps") {
         Some(v) => {
-            let declared: BTreeSet<String> = v
+            let declared_list: Vec<String> = v
                 .as_array()
                 .ok_or("spec.caps must be an array of strings")?
                 .iter()
@@ -324,6 +369,15 @@ fn preflight(spec: &Value, opts: &ChainOptions) -> Result<Preflight, String> {
                         .ok_or("spec.caps must be an array of strings")
                 })
                 .collect::<Result<_, _>>()?;
+            // Wave163: duplicate/blank caps silently deduped.
+            let declared: BTreeSet<String> = declared_list.iter().cloned().collect();
+            if declared.len() != declared_list.len()
+                || declared_list
+                    .iter()
+                    .any(|c| c.trim().is_empty() || c.trim() != c.as_str())
+            {
+                return Err("spec.caps must be unique canonical capability names".into());
+            }
             let missing: Vec<&String> = required.difference(&declared).collect();
             if !missing.is_empty() {
                 return Err(format!(
@@ -560,7 +614,20 @@ fn finish(mut record: Value, opts: &ChainOptions) -> Value {
             let mut cursor = 0usize;
             let mut problem: Option<String> = None;
             for step in record["steps"].as_array().unwrap() {
+                // Wave163: a step claiming ok/failed with no
+                // receipt id was skipped, verifying vacuously.
                 let Some(id) = step["receipt_id"].as_str() else {
+                    if step["verdict"].as_str() != Some("transport_failed")
+                        && step["verdict"].as_str() != Some("bind_failed")
+                    {
+                        problem = Some(format!(
+                            "step {}.{} verdict {} carries no receipt id",
+                            step["codon"].as_str().unwrap_or(""),
+                            step["op"].as_str().unwrap_or(""),
+                            step["verdict"].as_str().unwrap_or("")
+                        ));
+                        break;
+                    }
                     continue;
                 };
                 match chain[cursor..].iter().position(|r| r.id == id) {

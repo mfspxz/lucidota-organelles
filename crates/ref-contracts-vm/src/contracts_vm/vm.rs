@@ -587,20 +587,9 @@ impl Vm {
                             OpCode::Add => a.checked_add(b),
                             OpCode::Sub => a.checked_sub(b),
                             OpCode::Mul => a.checked_mul(b),
-                            OpCode::Div => {
-                                if b == 0 {
-                                    None
-                                } else {
-                                    Some(a / b)
-                                }
-                            }
-                            OpCode::Mod => {
-                                if b == 0 {
-                                    None
-                                } else {
-                                    Some(a % b)
-                                }
-                            }
+                            // Wave163: i64::MIN / -1 panicked.
+                            OpCode::Div => a.checked_div(b),
+                            OpCode::Mod => a.checked_rem(b),
                             _ => unreachable!(),
                         };
                         match result {
@@ -764,21 +753,40 @@ impl Vm {
                         let n_val = stack.pop().unwrap().as_int().ok_or_else(|| {
                             ContractError::Vm("OP_CHECK_MULTISIG: expected N".into())
                         })?;
-                        let n = n_val as usize;
-                        if n == 0 {
+                        // Wave163: negative N cast to huge usize;
+                        // duplicate/zero/short pubkeys passed.
+                        if !(1..=20).contains(&n_val) {
                             return Err(ContractError::Vm(
-                                "OP_CHECK_MULTISIG: N must be >= 1".into(),
+                                "OP_CHECK_MULTISIG: N must be in 1..=20".into(),
                             ));
                         }
+                        let n = n_val as usize;
                         if stack.len() < n {
                             return Err(ContractError::StackUnderflow {
                                 needed: n,
                                 have: stack.len(),
                             });
                         }
+                        let mut pubkeys: Vec<Vec<u8>> = Vec::with_capacity(n);
                         for _ in 0..n {
-                            stack.pop();
-                        } // pubkeys
+                            let pk = stack.pop().unwrap();
+                            let blob = pk.as_blob().ok_or_else(|| {
+                                ContractError::Vm(
+                                    "OP_CHECK_MULTISIG: pubkey must be a 32-byte blob".into(),
+                                )
+                            })?;
+                            if blob.len() != 32 || blob.iter().all(|b| *b == 0) {
+                                return Err(ContractError::Vm(
+                                    "OP_CHECK_MULTISIG: pubkey must be non-zero 32 bytes".into(),
+                                ));
+                            }
+                            if pubkeys.iter().any(|p| p.as_slice() == blob) {
+                                return Err(ContractError::Vm(
+                                    "OP_CHECK_MULTISIG: duplicate pubkey".into(),
+                                ));
+                            }
+                            pubkeys.push(blob.to_vec());
+                        }
 
                         if stack.is_empty() {
                             return Err(ContractError::StackUnderflow { needed: 1, have: 0 });
@@ -786,6 +794,11 @@ impl Vm {
                         let m_val = stack.pop().unwrap().as_int().ok_or_else(|| {
                             ContractError::Vm("OP_CHECK_MULTISIG: expected M".into())
                         })?;
+                        if m_val < 1 {
+                            return Err(ContractError::Vm(
+                                "OP_CHECK_MULTISIG: M must be >= 1".into(),
+                            ));
+                        }
                         let m = m_val as usize;
                         if m > n {
                             return Err(ContractError::ThresholdExceedsKeys {
@@ -800,8 +813,17 @@ impl Vm {
                             });
                         }
                         for _ in 0..m {
-                            stack.pop();
-                        } // sigs (binary blobs)
+                            let sig = stack.pop().unwrap();
+                            match sig.as_blob() {
+                                Some(b) if b.len() == 64 => {}
+                                _ => {
+                                    return Err(ContractError::Vm(
+                                        "OP_CHECK_MULTISIG: signature must be a 64-byte blob"
+                                            .into(),
+                                    ))
+                                }
+                            }
+                        }
 
                         // The actual threshold check: the kernel signature already proves
                         // knowledge of excess = (sum in blindings - sum out blindings).
@@ -935,6 +957,11 @@ impl Vm {
                 }
                 OpCode::Else => {
                     gas.consume(gas_costs::CONTROL)?;
+                    // Wave163: OP_ELSE/OP_ENDIF without OP_IF were
+                    // silently ignored (malformed script passed).
+                    if exec_frame.is_empty() {
+                        return Err(ContractError::Vm("OP_ELSE without OP_IF".into()));
+                    }
                     if !exec_frame.is_empty() {
                         let n = exec_frame.len();
                         let parent = if n >= 2 { exec_frame[n - 2] } else { true };
@@ -948,6 +975,9 @@ impl Vm {
                 }
                 OpCode::EndIf => {
                     gas.consume(gas_costs::CONTROL)?;
+                    if exec_frame.is_empty() {
+                        return Err(ContractError::Vm("OP_ENDIF without OP_IF".into()));
+                    }
                     exec_frame.pop();
                     taken_frame.pop();
                     ip += 1;
@@ -967,13 +997,20 @@ impl Vm {
                 }
                 OpCode::Return => {
                     gas.consume(gas_costs::CONTROL)?;
-                    // OP_RETURN marks the script as provably unspendable (data carrier).
-                    // In our VM, it terminates with false.
-                    return Err(ContractError::PredicateFalse);
+                    // Wave163: OP_RETURN in a skipped branch
+                    // terminated execution anyway.
+                    if executing {
+                        return Err(ContractError::PredicateFalse);
+                    }
+                    ip += 1;
                 }
             }
         }
 
+        // Wave163: unclosed OP_IF is a malformed script.
+        if !exec_frame.is_empty() {
+            return Err(ContractError::Vm("unclosed OP_IF".into()));
+        }
         // Script result: top stack value determines pass/fail.
         let passed = stack.last().map(|v| v.as_bool()).unwrap_or(false);
 

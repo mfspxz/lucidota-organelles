@@ -150,7 +150,7 @@ pub fn fixed_judge(store: &dyn EvidenceResolver, c: &Claim) -> Verdict {
     if d.population == 0 {
         return Verdict::Malformed("denominator-population-zero");
     }
-    if d.selection.is_empty() {
+    if normalize_id(&d.selection).is_empty() {
         return Verdict::Malformed("denominator-selection-missing");
     }
     if d.end <= d.start {
@@ -159,7 +159,7 @@ pub fn fixed_judge(store: &dyn EvidenceResolver, c: &Claim) -> Verdict {
     if !d.dedup {
         return Verdict::Malformed("denominator-dedup-missing");
     }
-    if d.excluded_strata.is_empty() {
+    if normalize_id(&d.excluded_strata).is_empty() {
         return Verdict::Malformed("denominator-excluded-strata-missing");
     }
     if !d.leavers_recorded {
@@ -259,7 +259,14 @@ pub fn normalize_id(raw: &str) -> String {
     let mut last_space = true; // trims leading whitespace
     for ch in raw.chars() {
         let cp = ch as u32;
-        if matches!(cp, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0xFEFF | 0x00AD) {
+        // Wave163: extended invisibles (variation selectors
+        // supplement, tag chars, word joiners, blank glyphs)
+        // respelled identities past the overlap checks.
+        if matches!(cp, 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F
+            | 0xFE00..=0xFE0F | 0xFEFF | 0x00AD | 0x034F | 0x061C | 0x115F
+            | 0x1160 | 0x17B4 | 0x17B5 | 0x180E | 0x2800 | 0x3164 | 0xFFA0
+            | 0xE0001 | 0xE0020..=0xE007F | 0xE0100..=0xE01EF)
+        {
             continue;
         }
         if (0x0300..=0x036F).contains(&cp) {
@@ -570,10 +577,15 @@ pub fn derive_e(d: &DenominatorV2) -> Result<(u32, u64, u64), &'static str> {
 /// Exact outward-rounded interval: lo = floor(sat*included/total);
 /// hi = ceil((sat*included + 1000*unknown)/total), capped at 1000.
 pub fn interval_v2(d: &DenominatorV2, unknown: u64, total: u64) -> (u32, u32) {
-    let sat = d.satisfied_permille as u128;
+    // Wave163: total=0 panicked (division by zero); an unknown
+    // denominator is the full interval, never a point.
+    if total == 0 {
+        return (0, 1000);
+    }
+    let sat = d.satisfied_permille.min(1000) as u128;
     let lo = (sat * d.included as u128 / total as u128) as u32;
     let hi = ((sat * d.included as u128 + 1000 * unknown as u128).div_ceil(total as u128)) as u32;
-    (lo, hi.min(1000))
+    (lo.min(1000), hi.min(1000).max(lo.min(1000)))
 }
 
 /// Independence predicate: Ok only when every leg is positively
@@ -649,6 +661,15 @@ pub fn judge_v2(
         || any_empty_normalized(&d.audience)
     {
         malformed!("empty-id-in-denominator-record");
+    }
+    // Wave163: empty audience / empty or duplicate affected
+    // audience endorsed vacuously.
+    if d.audience.is_empty()
+        || c.affected_audience.is_empty()
+        || any_empty_normalized(&c.affected_audience)
+        || has_dup_normalized(&c.affected_audience)
+    {
+        malformed!("audience-empty-or-duplicate");
     }
     if has_dup_normalized(&d.denominator_operators)
         || has_dup_normalized(&d.gate_operators)

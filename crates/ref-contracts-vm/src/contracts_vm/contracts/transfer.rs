@@ -59,6 +59,18 @@ impl TransferContract {
 impl Contract for TransferContract {
     fn compile(&self) -> Script {
         let mut sb = ScriptBuilder::new();
+        // Wave163: zero recipient is the absent identity, and
+        // lock/maturity beyond i64 cast negative and passed
+        // instantly. Fail closed (compile has no Result).
+        if self.recipient.iter().all(|b| *b == 0)
+            || self.lock_until_block > i64::MAX as u64
+            || self.maturity_blocks > i64::MAX as u64
+        {
+            sb.push_int(0);
+            sb.push_op(OpCode::Verify);
+            sb.push_int(1);
+            return sb.build();
+        }
 
         // Push the current state data (contains current owner pubkey).
         sb.push_op(OpCode::StateLoad);

@@ -46,7 +46,7 @@ mod organelle_impl {
             name: "contracts-vm".to_string(),
             codon: "cv".to_string(),
             version: "1.0.0".to_string(),
-            description: "Bitcoin-Script-lineage predicate VM for OMOTE-URA contracts: transfer + multisig (pt-contracts harvest)".to_string(),
+            description: "Bitcoin-Script-lineage predicate VM for OMOTE-URA contracts: transfer + multisig (pt-contracts harvest); strict invisible/missing-null-mistyped handling".to_string(),
             contracts: vec![Contract {
                 op: "gas_costs".to_string(),
                 description: "the VM's fixed per-opcode-class gas costs".to_string(),
@@ -55,7 +55,7 @@ mod organelle_impl {
                     "required": [],
                     "properties": {}
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             }],
             authority: Authority {
@@ -97,13 +97,63 @@ mod organelle_impl {
             _ctx: &CallContext,
             _host: &dyn HostRef,
             op: &str,
-            _input: Value,
+            input: Value,
         ) -> Result<Value, OrganelleError> {
+            // Wave163: input was ignored entirely (unknown fields
+            // / non-object accepted); unknown-op echo unbounded.
+            fn shape(v: &Value) -> &'static str {
+                match v {
+                    Value::Null => "null",
+                    Value::Bool(_) => "boolean",
+                    Value::Number(_) => "number",
+                    Value::String(_) => "string",
+                    Value::Array(_) => "array",
+                    Value::Object(_) => "object",
+                }
+            }
+            fn bounded(s: &str) -> String {
+                let mut out: String = s
+                    .chars()
+                    .take(64)
+                    .map(|c| {
+                        if c.is_control()
+                            || ('\u{200b}'..='\u{200f}').contains(&c)
+                            || ('\u{2028}'..='\u{202e}').contains(&c)
+                            || ('\u{2060}'..='\u{206f}').contains(&c)
+                            || ('\u{fe00}'..='\u{fe0f}').contains(&c)
+                            || ('\u{e0020}'..='\u{e007f}').contains(&c)
+                            || ('\u{e0100}'..='\u{e01ef}').contains(&c)
+                        {
+                            '?'
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                if s.chars().count() > 64 {
+                    out.push('…');
+                }
+                out
+            }
             match op {
                 // The stateless half: full script execution needs a
                 // contract state + execution context and stays on
                 // the pure API.
-                "gas_costs" => Ok(serde_json::json!({
+                "gas_costs" => {
+                    let obj = input.as_object().ok_or_else(|| {
+                        OrganelleError::failed(format!(
+                            "input must be object, got {}",
+                            shape(&input)
+                        ))
+                    })?;
+                    if let Some((k, v)) = obj.iter().next() {
+                        return Err(OrganelleError::failed(format!(
+                            "unknown field {:?} ({})",
+                            bounded(k),
+                            shape(v)
+                        )));
+                    }
+                    Ok(serde_json::json!({
                     "constant": gas_costs::CONSTANT,
                     "stack": gas_costs::STACK,
                     "arithmetic": gas_costs::ARITHMETIC,
@@ -116,8 +166,12 @@ mod organelle_impl {
                     "state": gas_costs::STATE,
                     "control": gas_costs::CONTROL,
                     "default_limit": gas_costs::DEFAULT_LIMIT
-                })),
-                _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+                    }))
+                }
+                _ => Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    bounded(op)
+                ))),
             }
         }
     }

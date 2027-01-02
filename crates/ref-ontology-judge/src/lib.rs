@@ -76,7 +76,7 @@ mod organelle_impl {
             name: "ontology-judge".to_string(),
             codon: "oj".to_string(),
             version: "0.1.0".to_string(),
-            description: "ontology judge: judge_v2 lane-B denominator core (derived e, independence, exact interval) composed with evidence-pointer resolution; legacy judge op retained, never endorses (fail-closed empty evidence store by default)"
+            description: "strict invisible/missing-null-mistyped/unknown-field handling; ontology judge: judge_v2 lane-B denominator core (derived e, independence, exact interval) composed with evidence-pointer resolution; legacy judge op retained, never endorses (fail-closed empty evidence store by default)"
                 .to_string(),
             contracts: vec![Contract {
                 op: "judge".to_string(),
@@ -272,8 +272,42 @@ mod organelle_impl {
         fn judge(&self, input: Value) -> Value {
             let mut obj = match input {
                 Value::Object(map) => map,
+                Value::Array(_) => {
+                    return verdict_json(Verdict::Malformed("claim-malformed-array"))
+                }
+                Value::Null => return verdict_json(Verdict::Malformed("claim-malformed-null")),
                 _ => return verdict_json(Verdict::Malformed("claim-malformed")),
             };
+            // Wave163: unknown fields were silently ignored.
+            const JUDGE_FIELDS: [&str; 8] = [
+                "artifact",
+                "probe",
+                "witness",
+                "scope",
+                "subject",
+                "now",
+                "satisfied_permille",
+                "denominator",
+            ];
+            if obj.keys().any(|k| !JUDGE_FIELDS.contains(&k.as_str())) {
+                return verdict_json(Verdict::Malformed("unknown-field"));
+            }
+            if let Some(Value::Object(d)) = obj.get("denominator") {
+                const DENOM_FIELDS: [&str; 9] = [
+                    "population",
+                    "selection",
+                    "start",
+                    "end",
+                    "dedup",
+                    "excluded_strata",
+                    "leavers_recorded",
+                    "e_permille",
+                    "expiry",
+                ];
+                if d.keys().any(|k| !DENOM_FIELDS.contains(&k.as_str())) {
+                    return verdict_json(Verdict::Malformed("unknown-field"));
+                }
+            }
             let denominator = match obj.remove("denominator") {
                 None | Some(Value::Null) => None,
                 Some(v @ Value::Object(_)) => match serde_json::from_value::<Denominator>(v) {
@@ -328,13 +362,65 @@ mod organelle_impl {
                     "provenance-missing" => "provenance-missing",
                     "provenance-malformed" => "provenance-malformed",
                     "e-mode-unknown" => "e-mode-unknown",
+                    "unknown-field" => "unknown-field",
+                    "claim-malformed-array" => "claim-malformed-array",
+                    "claim-malformed-null" => "claim-malformed-null",
                     _ => "claim-malformed",
                 }))
             }
             let mut obj = match input {
                 Value::Object(map) => map,
+                Value::Array(_) => return malformed("claim-malformed-array"),
+                Value::Null => return malformed("claim-malformed-null"),
                 _ => return malformed("claim-malformed"),
             };
+            // Wave163: unknown top-level/nested fields were
+            // silently ignored.
+            {
+                const TOP: [&str; 5] = ["claim", "binding", "denominator", "provenance", "e_mode"];
+                const CLAIM: [&str; 5] = ["artifact", "probe", "witness", "scope", "subject"];
+                const BINDING: [&str; 5] = [
+                    "gate_id",
+                    "affected_audience",
+                    "window_start",
+                    "window_end",
+                    "now",
+                ];
+                const DENOM: [&str; 17] = [
+                    "included",
+                    "excluded_strata",
+                    "leavers",
+                    "leavers_recorded",
+                    "dedup",
+                    "satisfied_permille",
+                    "asserted_e_permille",
+                    "selection_mechanism",
+                    "selection_label",
+                    "gate_id",
+                    "gate_mechanism",
+                    "denominator_operators",
+                    "gate_operators",
+                    "denominator_sources",
+                    "audience",
+                    "start",
+                    "end",
+                ];
+                // expiry is the 18th denominator field.
+                let unknown = obj.keys().any(|k| !TOP.contains(&k.as_str()))
+                    || ["claim", "binding"].iter().any(|sec| {
+                        let allowed: &[&str] = if *sec == "claim" { &CLAIM } else { &BINDING };
+                        matches!(obj.get(*sec), Some(Value::Object(m))
+                            if m.keys().any(|k| !allowed.contains(&k.as_str())))
+                    })
+                    || matches!(obj.get("denominator"), Some(Value::Object(m))
+                        if m.keys().any(|k| !DENOM.contains(&k.as_str()) && k != "expiry"))
+                    || matches!(obj.get("provenance"), Some(Value::Array(rows))
+                        if rows.iter().any(|r| matches!(r, Value::Object(m)
+                            if m.keys().any(|k| k != "id" && k != "parents"))));
+                if unknown {
+                    return malformed("unknown-field");
+                }
+            }
             // e_mode: explicit, never inferred from record shape.
             let mode = match obj.remove("e_mode") {
                 None | Some(Value::Null) => EMode::Derived,
@@ -440,7 +526,23 @@ mod organelle_impl {
             match op {
                 "judge" => Ok(self.judge(input)),
                 "judge_v2" => Ok(self.judge_v2_op(input)),
-                _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+                _ => Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    op.chars()
+                        .take(64)
+                        .map(|c| {
+                            if c.is_control()
+                                || ('\u{e0100}'..='\u{e01ef}').contains(&c)
+                                || ('\u{200b}'..='\u{200f}').contains(&c)
+                                || ('\u{2028}'..='\u{202e}').contains(&c)
+                            {
+                                '?'
+                            } else {
+                                c
+                            }
+                        })
+                        .collect::<String>()
+                ))),
             }
         }
     }

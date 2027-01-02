@@ -143,7 +143,7 @@ fn bounded(s: &str) -> String {
                     | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
                     | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
                     | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
             {
                 '?'
             } else {
@@ -163,7 +163,7 @@ fn is_invisible(c: char) -> bool {
         | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
         | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
         | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 impl std::fmt::Display for ParseError {
@@ -341,7 +341,12 @@ pub fn enclosing_functions(source: &str, ranges: &[(u32, u32)]) -> Vec<String> {
     };
     let mut spans = vec![];
     collect_fn_spans(&file.items, &mut spans);
-    let mut iv: Vec<(u32, u32)> = ranges.iter().copied().filter(|(a, b)| a <= b).collect();
+    // Wave163: ranges are 1-indexed; a 0 bound is malformed.
+    let mut iv: Vec<(u32, u32)> = ranges
+        .iter()
+        .copied()
+        .filter(|(a, b)| *a >= 1 && a <= b)
+        .collect();
     iv.sort_unstable();
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(iv.len());
     for (a, b) in iv {
@@ -808,6 +813,32 @@ pub fn parse_files(cfg: &ParseConfig, files: &[SourceFile]) -> Result<CodeGraph,
                 )));
             }
         }
+        // Wave163: crate identity is a single segment (no ::/space
+        // ambiguity in qualified names); path is a relative,
+        // normalized, forward-slash path (no traversal/drive).
+        if !file
+            .crate_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(ParseError::Config(format!(
+                "file crate_name must be one canonical segment: {:?}",
+                bounded(&file.crate_name)
+            )));
+        }
+        if file.path.starts_with('/')
+            || file.path.contains('\\')
+            || file.path.contains(':')
+            || file
+                .path
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(ParseError::Config(format!(
+                "file path must be relative and normalized: {:?}",
+                bounded(&file.path)
+            )));
+        }
         if !seen_files.insert((file.crate_name.as_str(), file.path.as_str())) {
             return Err(ParseError::Config(format!(
                 "duplicate file identity {}:{}",
@@ -867,9 +898,9 @@ pub fn parse_files(cfg: &ParseConfig, files: &[SourceFile]) -> Result<CodeGraph,
         let mut seen_symbols: BTreeMap<String, String> = BTreeMap::new();
         for (idx, fs) in &per_file {
             for node in &fs.nodes {
-                if node.kind == "method" {
-                    continue;
-                }
+                // Wave163: methods included — inherent/trait owners
+                // are distinguished in the qualified name, so a
+                // duplicate method id is a true duplicate.
                 if let Some(prev_file) =
                     seen_symbols.insert(node.id.clone(), files[*idx].path.clone())
                 {
@@ -1001,6 +1032,9 @@ pub fn parse_files(cfg: &ParseConfig, files: &[SourceFile]) -> Result<CodeGraph,
                     } else {
                         call.module_path.split("::").collect()
                     };
+                    // Wave163: super:: past the crate root must not
+                    // silently resolve at the root (false Proven).
+                    let mut past_root = false;
                     loop {
                         if let Some(r) = rest.strip_prefix("crate::") {
                             candidates.push(format!("{}::{r}", file.crate_name));
@@ -1008,13 +1042,18 @@ pub fn parse_files(cfg: &ParseConfig, files: &[SourceFile]) -> Result<CodeGraph,
                         } else if let Some(r) = rest.strip_prefix("self::") {
                             rest = r;
                         } else if let Some(r) = rest.strip_prefix("super::") {
-                            module.pop();
+                            if module.pop().is_none() {
+                                past_root = true;
+                            }
                             rest = r;
                         } else {
                             break;
                         }
                     }
-                    if rest != call.callee_path {
+                    if past_root {
+                        candidates.clear();
+                    }
+                    if rest != call.callee_path && !past_root {
                         let prefix = if module.is_empty() {
                             file.crate_name.clone()
                         } else {
@@ -1115,7 +1154,7 @@ fn manifest() -> OrganelleManifest {
         name: "code-graph-parse".to_string(),
         codon: "cg".to_string(),
         version: "1.0.0".to_string(),
-        description: "Rust source parsing to a code graph (syn-based, tree-sitter replacement)"
+        description: "Rust source parsing to a code graph (syn-based, tree-sitter replacement); strict invisible/missing-null-mistyped handling, canonical crate/path identities"
             .to_string(),
         contracts: vec![
             Contract {
@@ -1206,38 +1245,59 @@ impl Organelle for CodeGraphParse {
         // Wave59: unknown fields were silently ignored, and mistyped
         // enclosing_functions input silently became empty/dropped
         // (including u64 line numbers truncating to u32).
+        // Wave163: missing/null/mistyped distinct, naming actual
+        // JSON shape; unknown fields name field + value shape.
+        fn shape(v: &serde_json::Value) -> &'static str {
+            match v {
+                serde_json::Value::Null => "null",
+                serde_json::Value::Bool(_) => "boolean",
+                serde_json::Value::Number(_) => "number",
+                serde_json::Value::String(_) => "string",
+                serde_json::Value::Array(_) => "array",
+                serde_json::Value::Object(_) => "object",
+            }
+        }
         let check_fields = |allowed: &[&str]| -> Result<(), OrganelleError> {
-            let obj = input
-                .as_object()
-                .ok_or_else(|| OrganelleError::failed("input must be object"))?;
-            for k in obj.keys() {
+            let obj = input.as_object().ok_or_else(|| {
+                OrganelleError::failed(format!("input must be object, got {}", shape(&input)))
+            })?;
+            for (k, v) in obj {
                 if !allowed.contains(&k.as_str()) {
                     return Err(OrganelleError::failed(format!(
-                        "unknown field {:?}",
-                        bounded(k)
+                        "unknown field {:?} ({})",
+                        bounded(k),
+                        shape(v)
                     )));
                 }
             }
             Ok(())
         };
+        let req = |field: &str, want: &str| -> Result<&serde_json::Value, OrganelleError> {
+            match input.get(field) {
+                None => Err(OrganelleError::failed(format!("missing field {field:?}"))),
+                Some(v) if v.is_null() => {
+                    Err(OrganelleError::failed(format!("null field {field:?}")))
+                }
+                Some(v) if shape(v) != want => Err(OrganelleError::failed(format!(
+                    "mistyped field {field:?}: must be {} {want}, got {}",
+                    if want == "object" || want == "array" {
+                        "an"
+                    } else {
+                        "a"
+                    },
+                    shape(v)
+                ))),
+                Some(v) => Ok(v),
+            }
+        };
         match op {
             "enclosing_functions" => {
                 check_fields(&["source", "ranges"])?;
-                let source = match input.get("source") {
-                    None => return Err(OrganelleError::failed("missing field \"source\"")),
-                    Some(v) => v.as_str().ok_or_else(|| {
-                        OrganelleError::failed("mistyped field \"source\": must be a string")
-                    })?,
-                };
+                let source = req("source", "string")?.as_str().unwrap();
                 if source.len() > MAX_FILE_BYTES {
                     return Err(OrganelleError::failed("source exceeds byte cap"));
                 }
-                let rs = match input.get("ranges") {
-                    None => return Err(OrganelleError::failed("missing field \"ranges\"")),
-                    Some(v) => v.as_array().ok_or_else(|| {
-                        OrganelleError::failed("mistyped field \"ranges\": must be an array")
-                    })?,
-                };
+                let rs = req("ranges", "array")?.as_array().unwrap();
                 if rs.len() > MAX_FILES {
                     return Err(OrganelleError::failed("ranges exceeds count cap"));
                 }
@@ -1277,25 +1337,8 @@ impl Organelle for CodeGraphParse {
             }
             "parse" => {
                 check_fields(&["config", "files"])?;
-                // Wave127: missing vs mistyped config/files.
-                match input.get("config") {
-                    None => return Err(OrganelleError::failed("missing field \"config\"")),
-                    Some(v) if !v.is_object() => {
-                        return Err(OrganelleError::failed(
-                            "mistyped field \"config\": must be an object",
-                        ))
-                    }
-                    _ => {}
-                }
-                match input.get("files") {
-                    None => return Err(OrganelleError::failed("missing field \"files\"")),
-                    Some(v) if !v.is_array() => {
-                        return Err(OrganelleError::failed(
-                            "mistyped field \"files\": must be an array",
-                        ))
-                    }
-                    _ => {}
-                }
+                req("config", "object")?;
+                req("files", "array")?;
                 // Wave92: whole files array cloned+deserialized before
                 // count/total caps; duplicate layers silently deduped.
                 if let Some(layers) = input["config"]["layers"].as_array() {

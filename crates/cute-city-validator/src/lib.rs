@@ -117,7 +117,7 @@ fn bounded_len(s: &str, max: usize) -> String {
                     | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
                     | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
                     | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
             {
                 '?'
             } else {
@@ -129,6 +129,29 @@ fn bounded_len(s: &str, max: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// Wave163: a holder/target/source identity counts only when it is
+/// a canonical non-blank string (whitespace/invisible-only and
+/// mistyped values are absent, not holders).
+fn is_identity(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::String(s)) => {
+            !s.trim().is_empty()
+                && s.trim() == s.as_str()
+                && !s.chars().any(|c| {
+                    c.is_control()
+                        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'
+                            | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+                            | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}'
+                            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                            | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                            | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                            | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+                })
+        }
+        _ => false,
+    }
 }
 
 fn sanitize_violations(v: Vec<String>) -> Vec<String> {
@@ -220,33 +243,67 @@ fn jcs_number(x: f64) -> String {
 }
 
 pub fn canonical_json(v: &Value) -> String {
-    match v {
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-        Value::String(s) => format!("\"{}\"", canonical_escape(s)),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i.to_string()
-            } else if let Some(u) = n.as_u64() {
-                u.to_string()
-            } else {
-                jcs_number(n.as_f64().expect("number is i64/u64/f64"))
+    // Wave163: recursive encoding overflowed the stack on deeply
+    // nested values (direct API has no organelle depth bound).
+    enum Frame<'a> {
+        Value(&'a Value),
+        Text(&'static str),
+        Key(&'a String),
+    }
+    let mut out = String::new();
+    let mut stack: Vec<Frame> = vec![Frame::Value(v)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Text(t) => out.push_str(t),
+            Frame::Key(k) => {
+                out.push('"');
+                out.push_str(&canonical_escape(k));
+                out.push_str("\":");
             }
-        }
-        Value::Array(a) => {
-            let parts: Vec<String> = a.iter().map(canonical_json).collect();
-            format!("[{}]", parts.join(","))
-        }
-        Value::Object(o) => {
-            let mut keys: Vec<&String> = o.keys().collect();
-            keys.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-            let parts: Vec<String> = keys
-                .iter()
-                .map(|k| format!("\"{}\":{}", canonical_escape(k), canonical_json(&o[*k])))
-                .collect();
-            format!("{{{}}}", parts.join(","))
+            Frame::Value(v) => match v {
+                Value::Null => out.push_str("null"),
+                Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                Value::String(s) => {
+                    out.push('"');
+                    out.push_str(&canonical_escape(s));
+                    out.push('"');
+                }
+                Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        out.push_str(&i.to_string());
+                    } else if let Some(u) = n.as_u64() {
+                        out.push_str(&u.to_string());
+                    } else {
+                        out.push_str(&jcs_number(n.as_f64().expect("number is i64/u64/f64")));
+                    }
+                }
+                Value::Array(a) => {
+                    out.push('[');
+                    stack.push(Frame::Text("]"));
+                    for (i, item) in a.iter().enumerate().rev() {
+                        stack.push(Frame::Value(item));
+                        if i > 0 {
+                            stack.push(Frame::Text(","));
+                        }
+                    }
+                }
+                Value::Object(o) => {
+                    let mut keys: Vec<&String> = o.keys().collect();
+                    keys.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                    out.push('{');
+                    stack.push(Frame::Text("}"));
+                    for (i, k) in keys.iter().enumerate().rev() {
+                        stack.push(Frame::Value(&o[*k]));
+                        stack.push(Frame::Key(k));
+                        if i > 0 {
+                            stack.push(Frame::Text(","));
+                        }
+                    }
+                }
+            },
         }
     }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -258,6 +315,15 @@ pub fn check_membership_one_active_per_pair(ds: &Value) -> Vec<String> {
     let mut seen: HashMap<(String, String), Value> = HashMap::new();
     for m in table(ds, "memberships") {
         if field(m, "status") != Some(&Value::String("active".into())) {
+            continue;
+        }
+        // Wave163: active membership with null/blank person or
+        // organization is malformed, not a pair member.
+        if !is_identity(field(m, "person")) || !is_identity(field(m, "organization")) {
+            violations.push(format!(
+                "MEMBERSHIP_ONE_ACTIVE_PER_PAIR: {} active membership lacks canonical person/organization",
+                bounded(&py_str(field(m, "id").unwrap_or(&Value::Null)))
+            ));
             continue;
         }
         let pair = (
@@ -286,8 +352,8 @@ pub fn check_membership_one_active_per_pair(ds: &Value) -> Vec<String> {
 pub fn check_capability_exactly_one_holder(ds: &Value) -> Vec<String> {
     let mut violations = Vec::new();
     for c in table(ds, "capabilities") {
-        let has_person = field(c, "holder_person").map(py_truthy).unwrap_or(false);
-        let has_org = field(c, "holder_org").map(py_truthy).unwrap_or(false);
+        let has_person = is_identity(field(c, "holder_person"));
+        let has_org = is_identity(field(c, "holder_org"));
         if has_person == has_org {
             violations.push(format!(
                 "CAPABILITY_EXACTLY_ONE_HOLDER: {} has holder_person={} holder_org={}",
@@ -315,7 +381,9 @@ pub fn check_workorder_done_requires_proof(ds: &Value) -> Vec<String> {
     }
     for e in table(ds, "evidence") {
         // Wave92: disproven evidence counted as proof of done.
-        if field(e, "verdict") == Some(&Value::String("disproven".into())) {
+        // Wave163: unknown/missing/invalid verdicts did too —
+        // only proven evidence proves a done work order.
+        if field(e, "verdict") != Some(&Value::String("proven".into())) {
             continue;
         }
         if let Some(subject) = field(e, "supports_work_order").filter(|v| !v.is_null()) {
@@ -355,7 +423,7 @@ pub fn check_evidence_ternary_and_sourced(ds: &Value) -> Vec<String> {
         }
         let sourced = ["artifact", "observation", "external_uri"]
             .iter()
-            .any(|f| field(e, f).map(py_truthy).unwrap_or(false));
+            .any(|f| is_identity(field(e, f)));
         if !sourced {
             violations.push(format!(
                 "EVIDENCE_REQUIRES_SOURCE: {} has no artifact, observation, or external_uri",
@@ -375,14 +443,8 @@ pub fn check_reservation_exactly_one_target_and_holder(ds: &Value) -> Vec<String
     let targets = ["target_place", "target_event", "target_resource"];
     let holders = ["holder_person", "holder_org"];
     for r in table(ds, "reservations") {
-        let n_targets = targets
-            .iter()
-            .filter(|f| field(r, f).map(py_truthy).unwrap_or(false))
-            .count();
-        let n_holders = holders
-            .iter()
-            .filter(|f| field(r, f).map(py_truthy).unwrap_or(false))
-            .count();
+        let n_targets = targets.iter().filter(|f| is_identity(field(r, f))).count();
+        let n_holders = holders.iter().filter(|f| is_identity(field(r, f))).count();
         if n_targets != 1 {
             violations.push(format!(
                 "RESERVATION_EXACTLY_ONE_TARGET: {} sets {} targets",
@@ -793,6 +855,8 @@ pub fn check_organization_last_owner(ds: &Value) -> Vec<String> {
     for m in table(ds, "memberships") {
         if field(m, "role") == Some(&Value::String("owner".into()))
             && field(m, "status") == Some(&Value::String("active".into()))
+            && is_identity(field(m, "person"))
+            && is_identity(field(m, "organization"))
         {
             *active_owners
                 .entry(vkey(field(m, "organization").unwrap_or(&Value::Null)))
@@ -1492,7 +1556,18 @@ const DATASET_TABLES: [&str; 13] = [
 fn dataset_shape_violations(ds: &Value) -> Vec<String> {
     let mut violations = Vec::new();
     let Some(obj) = ds.as_object() else {
-        return vec!["DATASET_MALFORMED: dataset must be object".to_string()];
+        // Wave163: name the actual shape.
+        let shape = match ds {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        };
+        return vec![format!(
+            "DATASET_MALFORMED: dataset must be object, got {shape}"
+        )];
     };
     for key in DATASET_TABLES {
         if let Some(v) = obj.get(key) {
