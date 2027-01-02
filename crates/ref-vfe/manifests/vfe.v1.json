@@ -8,7 +8,7 @@
   "codon": "ve",
   "contracts": [
     {
-      "description": "KL(q||p) Gaussian sum",
+      "description": "KL(q||p) Gaussian sum; mu_q sigma_q mu_p sigma_p number or array broadcast capped 100000; sigma_q sigma_p > 0; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -33,10 +33,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "kl"
     },
     {
-      "description": "KL + reconstruction",
+      "description": "KL + reconstruction; mu_q sigma_q mu_p sigma_p obs sigma_obs number or array broadcast capped 100000; sigma_q sigma_p sigma_obs > 0; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -69,10 +70,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "free_energy"
     },
     {
-      "description": "Gradient belief update",
+      "description": "Gradient belief update; mu_q obs number or array capped 100000; A matrix capped 100000 elements shape obs x mu_q; sigma_obs > 0 length 1 or obs; eta default 0.1",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -111,10 +113,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "belief_update"
     },
     {
-      "description": "Belief+action step, supplied world obs",
+      "description": "Belief+action step, supplied world obs; eta_belief default 0.1 eta_action default 0.05; obs_plus obs_minus length 1 or obs; sigma_q sigma_obs > 0",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -169,10 +172,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "active_inference"
     },
     {
-      "description": "Precision-weighted errors",
+      "description": "Precision-weighted errors; predictions obs_list equal shape non-empty rows capped 100000 elements; precisions >= 0 equal length",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -219,6 +223,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "precision_weighted"
     }
   ],

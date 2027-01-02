@@ -9,37 +9,67 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave150: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave150: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
 }
 fn clean_id(s: &str) -> Result<(), OrganelleError> {
-    if s.is_empty()
-        || s.trim() != s
-        || s.len() > 4096
-        || s.chars().any(|ch| {
-            ch.is_control()
-                || matches!(
-                    ch,
-                    '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                )
-        })
-    {
+    if s.is_empty() || s.trim() != s || s.len() > 4096 || s.chars().any(is_invisible) {
         return Err(err(
-            "ids/names must be non-blank, unpadded, <=4096, no controls",
+            "ids/names must be non-blank, unpadded, <=4096, no invisible/control characters",
         ));
     }
     Ok(())
@@ -48,7 +78,12 @@ fn u8_strict(v: &Value, what: &str) -> Result<u8, OrganelleError> {
     v.as_u64()
         .filter(|n| *n <= 255)
         .map(|n| n as u8)
-        .ok_or_else(|| err(format!("{what} must be an integer in [0,255]")))
+        .ok_or_else(|| {
+            err(format!(
+                "{what} must be an integer in [0,255], got {}",
+                shape(v)
+            ))
+        })
 }
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
@@ -95,25 +130,44 @@ impl Graph {
     }
 }
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
-    let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
+    let n_v = field(input, "n")?;
+    let n = n_v.as_u64().ok_or_else(|| {
+        err(format!(
+            "n must be a non-negative integer, got {}",
+            shape(n_v)
+        ))
+    })? as usize;
     if n > 100_000 {
         return Err(err("n out of range"));
     }
-    let edge_arr = input["edges"]
+    let edges_v = field(input, "edges")?;
+    let edge_arr = edges_v
         .as_array()
-        .ok_or_else(|| err("edges required"))?;
+        .ok_or_else(|| err(format!("edges must be an array, got {}", shape(edges_v))))?;
     if edge_arr.len() > 1_000_000 {
         return Err(err("edges exceeds 1000000"));
     }
     let mut edges: Vec<(u32, u32, u8)> = Vec::new();
-    for e in edge_arr {
+    for (ei, e) in edge_arr.iter().enumerate() {
         let a = e
             .as_array()
             .filter(|a| a.len() == 2 || a.len() == 3)
-            .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
+            .ok_or_else(|| {
+                err(format!(
+                    "edges[{ei}] must be [a,b] or [a,b,pred], got {}",
+                    shape(e)
+                ))
+            })?;
         let (x, y) = (a[0].as_u64(), a[1].as_u64());
+        if x.is_none() || y.is_none() {
+            let (j, v) = if x.is_none() { (0, &a[0]) } else { (1, &a[1]) };
+            return Err(err(format!(
+                "edges[{ei}][{j}] must be a non-negative integer, got {}",
+                shape(v)
+            )));
+        }
         let p = if a.len() == 3 {
-            u8_strict(&a[2], "edge predicate")?
+            u8_strict(&a[2], &format!("edges[{ei}][2] predicate"))?
         } else {
             0
         };
@@ -134,12 +188,13 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         Some(v) => {
             let a = v
                 .as_array()
-                .ok_or_else(|| err("node_types must be an array"))?;
+                .ok_or_else(|| err(format!("node_types must be an array, got {}", shape(v))))?;
             if a.len() != n {
                 return Err(err("node_types length must equal n"));
             }
             a.iter()
-                .map(|v| u8_strict(v, "node_types entry"))
+                .enumerate()
+                .map(|(i, v)| u8_strict(v, &format!("node_types[{i}]")))
                 .collect::<Result<_, _>>()?
         }
     };
@@ -148,14 +203,16 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         Some(v) => {
             let a = v
                 .as_array()
-                .ok_or_else(|| err("node_ids must be an array"))?;
+                .ok_or_else(|| err(format!("node_ids must be an array, got {}", shape(v))))?;
             if a.len() != n {
                 return Err(err("node_ids length must equal n"));
             }
             let mut seen = std::collections::HashSet::new();
             let mut out = Vec::new();
-            for v in a {
-                let id = v.as_str().ok_or_else(|| err("node_ids must be strings"))?;
+            for (i, v) in a.iter().enumerate() {
+                let id = v.as_str().ok_or_else(|| {
+                    err(format!("node_ids[{i}] must be a string, got {}", shape(v)))
+                })?;
                 clean_id(id)?;
                 if !seen.insert(id.to_string()) {
                     return Err(err("node_ids must be unique"));
@@ -178,16 +235,19 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         Some(v) => {
             let a = v
                 .as_array()
-                .ok_or_else(|| err("type_names must be an array"))?;
+                .ok_or_else(|| err(format!("type_names must be an array, got {}", shape(v))))?;
             if a.len() > 100_000 {
                 return Err(err("type_names exceeds 100000"));
             }
             let mut seen = std::collections::HashSet::new();
             let mut out = Vec::new();
-            for v in a {
-                let name = v
-                    .as_str()
-                    .ok_or_else(|| err("type_names must be strings"))?;
+            for (i, v) in a.iter().enumerate() {
+                let name = v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "type_names[{i}] must be a string, got {}",
+                        shape(v)
+                    ))
+                })?;
                 clean_id(name)?;
                 if !seen.insert(name.to_string()) {
                     return Err(err("type_names must be unique"));
@@ -559,41 +619,63 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(v) => v
                     .as_u64()
                     .filter(|n| (1..=1_000_000).contains(n))
-                    .ok_or_else(|| err("cap must be an integer in [1,1000000]"))?
-                    as usize,
+                    .ok_or_else(|| {
+                        err(format!(
+                            "cap must be an integer in [1,1000000], got {}",
+                            shape(v)
+                        ))
+                    })? as usize,
             };
             let sample_cap = match input.get("sample_cap") {
                 None => 10usize,
-                Some(v) => v
-                    .as_u64()
-                    .filter(|n| *n <= 10_000)
-                    .ok_or_else(|| err("sample_cap must be an integer in [0,10000]"))?
-                    as usize,
+                Some(v) => v.as_u64().filter(|n| *n <= 10_000).ok_or_else(|| {
+                    err(format!(
+                        "sample_cap must be an integer in [0,10000], got {}",
+                        shape(v)
+                    ))
+                })? as usize,
             };
             let g = graph_from_input(input)?;
-            let pat = &input["pattern"];
-            check_fields(pat, &["nodes", "edges", "non_edges", "monotone"])?;
-            let nodes = pat["nodes"]
-                .as_array()
-                .ok_or_else(|| err("pattern.nodes required"))?;
+            let pat = field(input, "pattern")?;
+            check_fields_named(pat, &["nodes", "edges", "non_edges", "monotone"], "pattern")?;
+            let nodes_v = pat
+                .get("nodes")
+                .ok_or_else(|| err("pattern.nodes: missing required field"))?;
+            let nodes = nodes_v.as_array().ok_or_else(|| {
+                err(format!(
+                    "pattern.nodes must be an array, got {}",
+                    shape(nodes_v)
+                ))
+            })?;
             if nodes.is_empty() || nodes.len() > 16 {
                 return Err(err("pattern 1..=16 nodes"));
             }
             let pn = nodes.len();
             let mut pat_nodes = Vec::new();
-            for nd in nodes {
-                check_fields(nd, &["types", "min_degree"])?;
+            for (ni, nd) in nodes.iter().enumerate() {
+                check_fields_named(
+                    nd,
+                    &["types", "min_degree"],
+                    &format!("pattern.nodes[{ni}]"),
+                )?;
                 let types = match nd.get("types") {
                     None => None,
                     Some(v) => {
-                        let a = v.as_array().ok_or_else(|| err("types must be an array"))?;
+                        let a = v.as_array().ok_or_else(|| {
+                            err(format!("types must be an array, got {}", shape(v)))
+                        })?;
+                        if a.is_empty() {
+                            // Wave150: types: [] silently matched
+                            // nothing; empty allowlist is malformed.
+                            return Err(err("types must be non-empty when present"));
+                        }
                         if a.len() > 256 {
                             return Err(err("types exceeds 256"));
                         }
                         let mut seen = std::collections::HashSet::new();
                         let mut out = Vec::new();
-                        for t in a {
-                            let t = u8_strict(t, "types entry")?;
+                        for (ti, t) in a.iter().enumerate() {
+                            let t = u8_strict(t, &format!("types[{ti}]"))?;
                             if !seen.insert(t) {
                                 return Err(err("types must be unique"));
                             }
@@ -604,12 +686,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 };
                 let min_degree = match nd.get("min_degree") {
                     None => None,
-                    Some(v) => Some(
-                        v.as_u64()
-                            .filter(|n| *n <= 100_000)
-                            .ok_or_else(|| err("min_degree must be an integer in [0,100000]"))?
-                            as usize,
-                    ),
+                    Some(v) => Some(v.as_u64().filter(|n| *n <= 100_000).ok_or_else(|| {
+                        err(format!(
+                            "min_degree must be an integer in [0,100000], got {}",
+                            shape(v)
+                        ))
+                    })? as usize),
                 };
                 pat_nodes.push(PatternNode { types, min_degree });
             }
@@ -619,28 +701,37 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                  -> Result<Vec<(usize, usize, Option<u8>)>, OrganelleError> {
                     let arr = match pat.get(key) {
                         None => return Ok(Vec::new()),
-                        Some(v) => v
-                            .as_array()
-                            .ok_or_else(|| err(format!("pattern.{key} must be an array")))?,
+                        Some(v) => v.as_array().ok_or_else(|| {
+                            err(format!("pattern.{key} must be an array, got {}", shape(v)))
+                        })?,
                     };
                     if arr.len() > 120 {
                         return Err(err(format!("pattern.{key} exceeds 120")));
                     }
                     let mut seen = std::collections::HashSet::new();
                     let mut out = Vec::new();
-                    for e in arr {
+                    for (ei, e) in arr.iter().enumerate() {
                         let e = e
                             .as_array()
                             .filter(|a| a.len() == 2 || (allow_pred && a.len() == 3))
-                            .ok_or_else(|| err(format!("pattern.{key} entries malformed")))?;
-                        let a = e[0]
-                            .as_u64()
-                            .ok_or_else(|| err("pattern edge index must be an integer"))?
-                            as usize;
-                        let b = e[1]
-                            .as_u64()
-                            .ok_or_else(|| err("pattern edge index must be an integer"))?
-                            as usize;
+                            .ok_or_else(|| {
+                                err(format!(
+                                    "pattern.{key}[{ei}] entries malformed, got {}",
+                                    shape(e)
+                                ))
+                            })?;
+                        let a = e[0].as_u64().ok_or_else(|| {
+                            err(format!(
+                                "pattern.{key}[{ei}][0] must be an integer, got {}",
+                                shape(&e[0])
+                            ))
+                        })? as usize;
+                        let b = e[1].as_u64().ok_or_else(|| {
+                            err(format!(
+                                "pattern.{key}[{ei}][1] must be an integer, got {}",
+                                shape(&e[1])
+                            ))
+                        })? as usize;
                         if a >= pn || b >= pn {
                             return Err(err("pattern edge out of range"));
                         }
@@ -652,7 +743,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             return Err(err(format!("pattern.{key} duplicates not allowed")));
                         }
                         let pred = if e.len() == 3 {
-                            Some(u8_strict(&e[2], "pattern predicate")?)
+                            Some(u8_strict(
+                                &e[2],
+                                &format!("pattern.{key}[{ei}][2] predicate"),
+                            )?)
                         } else {
                             None
                         };
@@ -678,7 +772,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => false,
                 Some(v) => v
                     .as_bool()
-                    .ok_or_else(|| err("monotone must be a boolean"))?,
+                    .ok_or_else(|| err(format!("monotone must be a boolean, got {}", shape(v))))?,
             };
             let pattern = Pattern {
                 nodes: pat_nodes,
@@ -691,7 +785,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 serde_json::json!({"count": r.count, "truncated": r.truncated, "samples": r.samples}),
             )
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -704,10 +801,10 @@ pub fn manifest() -> OrganelleManifest {
         description: "Reference VF2 subgraph matching organelle (inventory A12)".to_string(),
         contracts: vec![Contract {
             op: "match".to_string(),
-            description: "VF2 typed subgraph match count+samples; cap/sample_cap optional"
+            description: "VF2 typed subgraph match count+samples; n in [0, 100000]; edges capped 1000000 no self-loops; pattern 1..=16 nodes; types non-empty unique u8 when present; min_degree in [0, 100000]; cap in [1, 1000000] default 100000; sample_cap in [0, 10000] default 10; ids/names non-blank unpadded <=4096 no invisible/control"
                 .to_string(),
             input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"n":{"type":"integer","minimum":0,"maximum":100000},"edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}},"maxItems":1000000},"node_types":{"type":"array","items":{"type":"integer","minimum":0,"maximum":255},"maxItems":100000},"node_ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"type_names":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"pattern":{"type":"object","additionalProperties":false,"properties":{"nodes":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"types":{"type":"array","items":{"type":"integer","minimum":0,"maximum":255},"maxItems":256},"min_degree":{"type":"integer","minimum":0,"maximum":100000}}},"maxItems":16,"minItems":1},"edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}},"maxItems":120},"non_edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}},"maxItems":120},"monotone":{"type":"boolean","default":false}},"required":["nodes"]},"cap":{"type":"integer","minimum":1,"maximum":1000000,"default":100000},"sample_cap":{"type":"integer","minimum":0,"maximum":10000,"default":10}},"required":["n","edges","pattern"]}),
-            mutation_class: None,
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }],
         authority: Authority {

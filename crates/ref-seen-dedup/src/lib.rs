@@ -12,6 +12,49 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave150: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave150: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -62,10 +105,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -163,21 +206,15 @@ fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
 }
 
 fn invisible(c: char) -> bool {
-    // Wave114: bidi/invisible lookalikes passed the controls-only check.
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+    is_invisible(c)
 }
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -189,10 +226,10 @@ fn url_text(input: &Value, key: &str) -> Result<String, OrganelleError> {
     // normalize_url; internal spaces/controls are rejected.
     if t.trim()
         .chars()
-        .any(|c| (c as u32) < 32 || (c as u32) == 127 || c == ' ')
+        .any(|c| (c as u32) < 32 || (c as u32) == 127 || c == ' ' || is_invisible(c))
     {
         return Err(err(format!(
-            "{key} must not contain spaces or control characters"
+            "{key} must not contain spaces or invisible/control characters"
         )));
     }
     Ok(t)
@@ -214,7 +251,7 @@ fn clean_id(id: &str) -> Result<String, OrganelleError> {
         || id.chars().any(invisible)
     {
         return Err(err(
-            "id must be non-blank unpadded, <= 4096 chars, no control characters",
+            "id must be non-blank unpadded, <= 4096 chars, no invisible/control characters",
         ));
     }
     if is_valid_id(id) {
@@ -225,6 +262,28 @@ fn clean_id(id: &str) -> Result<String, OrganelleError> {
 }
 fn is_valid_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn pct_key(k: &str) -> String {
+    // Wave150: percent-encoded tracking names (utm_%73ource) evaded
+    // the drop list; decode %XX escapes before comparing.
+    let b = k.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && (b[i + 1] as char).is_ascii_hexdigit()
+            && (b[i + 2] as char).is_ascii_hexdigit()
+        {
+            let v = u8::from_str_radix(&k[i + 1..i + 3], 16).unwrap_or(b'%');
+            out.push((v as char).to_ascii_lowercase());
+            i += 3;
+        } else {
+            out.push((b[i] as char).to_ascii_lowercase());
+            i += 1;
+        }
+    }
+    out
 }
 fn normalize_url(raw: &str) -> String {
     // krx-core item::normalize_url (url crate semantics for http/https):
@@ -276,6 +335,10 @@ fn normalize_url(raw: &str) -> String {
             None => (hostport.clone(), None),
         }
     };
+    if host.is_empty() {
+        // Wave150: empty host canonicalized to malformed scheme:///
+        return s.to_string();
+    }
     let authority = match port {
         None => host,
         Some(p) => {
@@ -303,15 +366,18 @@ fn normalize_url(raw: &str) -> String {
         let mut segs: Vec<&str> = Vec::new();
         let mut trailing = false;
         for seg in path.split('/').skip(1) {
-            match seg {
+            // Wave150: percent-encoded dot segments (%2e, .%2e,
+            // %2e%2e) resolve like the url crate.
+            let decoded = seg.to_lowercase().replace("%2e", ".");
+            match decoded.as_str() {
                 "." => trailing = true,
                 ".." => {
                     segs.pop();
                     trailing = true;
                 }
-                other => {
-                    segs.push(other);
-                    trailing = other.is_empty();
+                _ => {
+                    segs.push(seg);
+                    trailing = seg.is_empty();
                 }
             }
         }
@@ -337,7 +403,7 @@ fn normalize_url(raw: &str) -> String {
     if let Some(q) = query {
         for pair in q.split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if !DROP.contains(&k.to_lowercase().as_str()) {
+            if !DROP.contains(&pct_key(k).as_str()) {
                 kept.push((k.to_string(), v.to_string()));
             }
         }
@@ -407,15 +473,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // malformed identity fields.
             let valid_from = match input.get("valid_from") {
                 None => 0,
-                Some(v) => v
-                    .as_i64()
-                    .ok_or_else(|| err("valid_from must be an integer"))?,
+                Some(v) => v.as_i64().ok_or_else(|| {
+                    err(format!("valid_from must be an integer, got {}", shape(v)))
+                })?,
             };
             let valid_to = match input.get("valid_to") {
                 None => i64::MAX,
                 Some(v) => v
                     .as_i64()
-                    .ok_or_else(|| err("valid_to must be an integer"))?,
+                    .ok_or_else(|| err(format!("valid_to must be an integer, got {}", shape(v))))?,
             };
             let ident = |key: &str| -> Result<String, OrganelleError> {
                 let t = capped_text(input, key)?;
@@ -425,7 +491,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     || t.chars().any(invisible)
                 {
                     return Err(err(format!(
-                        "{key} must be non-blank unpadded, <= 4096 chars, no control characters"
+                        "{key} must be non-blank unpadded, <= 4096 chars, no invisible/control characters"
                     )));
                 }
                 Ok(t)
@@ -450,7 +516,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => "krx",
                 Some(v) => match v.as_str() {
                     Some(m @ ("krx" | "triple")) => m,
-                    _ => return Err(err("mode must be krx or triple")),
+                    _ => return Err(err(format!("mode must be krx or triple, got {}", shape(v)))),
                 },
             };
             let text = text_of(input, "text")?;
@@ -493,25 +559,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // ids shape first (mistyped ids were masked by malformed
             // seen), then a borrowed total-identity budget before any
             // string is cloned.
-            let ids_arr = input["ids"]
+            let ids_v = field(input, "ids")?;
+            let ids_arr = ids_v
                 .as_array()
-                .ok_or_else(|| err("ids must be a string array"))?;
+                .ok_or_else(|| err(format!("ids must be a string array, got {}", shape(ids_v))))?;
             let seen_arr = match input.get("seen") {
                 None => None,
-                Some(v) => Some(
-                    v.as_array()
-                        .ok_or_else(|| err("seen must be a string array"))?,
-                ),
+                Some(v) => Some(v.as_array().ok_or_else(|| {
+                    err(format!("seen must be a string array, got {}", shape(v)))
+                })?),
             };
             if ids_arr.len() > 100_000 || seen_arr.map_or(0, |a| a.len()) > 100_000 {
                 return Err(err("seen/ids exceed 100000 entries"));
             }
             let mut total_chars = 0usize;
-            for v in seen_arr.iter().flat_map(|a| a.iter()).chain(ids_arr) {
-                let s = v.as_str().ok_or_else(|| err("seen/ids must be strings"))?;
-                total_chars += s.chars().count();
-                if total_chars > 1_000_000 {
-                    return Err(err("seen/ids identity chars exceed 1000000 total"));
+            for (which, arr) in [("seen", seen_arr), ("ids", Some(ids_arr))] {
+                for (i, v) in arr.iter().flat_map(|a| a.iter()).enumerate() {
+                    let s = v.as_str().ok_or_else(|| {
+                        err(format!("{which}[{i}] must be a string, got {}", shape(v)))
+                    })?;
+                    total_chars += s.chars().count();
+                    if total_chars > 1_000_000 {
+                        return Err(err("seen/ids identity chars exceed 1000000 total"));
+                    }
                 }
             }
             let seen_raw: Vec<String> = seen_arr
@@ -545,7 +615,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"results": results, "appended": appended,
                 "len": seen.len()}))
         }
-        _ => Err(OrganelleError::not_found("unknown op".to_string())),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -561,38 +634,38 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "item_id".to_string(),
-                description: "blake2b-512[:32] id over canonical item JSON".to_string(),
+                description: "blake2b-512[:32] id over canonical item JSON; title url summary capped 1000000 chars; url no spaces or invisible/control characters".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["title","url","summary"],"properties":{"title":{"type":"string","maxLength":1000000},"url":{"type":"string","maxLength":1000000},"summary":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "normalize_url".to_string(),
-                description: "Canonical URL form".to_string(),
+                description: "Canonical URL form; url capped 1000000 chars; tracking params incl percent-encoded names dropped; percent-encoded dot segments resolve; empty host unparseable returned trimmed".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["url"],"properties":{"url":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "triple_id".to_string(),
-                description: "sha256 id over canonical DedupKey JSON".to_string(),
+                description: "sha256 id over canonical DedupKey JSON; subject verb object non-blank unpadded <=4096 no invisible/control; valid_from default 0 valid_to default i64::MAX; valid_from <= valid_to".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["subject","verb","object"],"properties":{"subject":{"type":"string","maxLength":4096},"verb":{"type":"string","maxLength":4096},"object":{"type":"string","maxLength":4096},"valid_from":{"type":"integer"},"valid_to":{"type":"integer"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "load".to_string(),
-                description: "Parse persisted seen-set text (krx tolerate / triple fail-closed)"
+                description: "Parse persisted seen-set text (krx tolerate / triple fail-closed); text capped 10000000 chars 100000 lines; mode krx or triple default krx"
                     .to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":10000000},"mode":{"type":"string","enum":["krx","triple"],"default":"krx"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "check".to_string(),
-                description: "Check ids against seen-set, in order".to_string(),
+                description: "Check ids against seen-set, in order; seen ids capped 100000 entries 1000000 identity chars total; ids non-blank unpadded <=4096 no invisible/control".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ids"],"properties":{"seen":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"ids":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

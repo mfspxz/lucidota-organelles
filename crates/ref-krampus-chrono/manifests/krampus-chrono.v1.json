@@ -8,7 +8,7 @@
   "codon": "kh",
   "contracts": [
     {
-      "description": "Parse loose datetime to UTC epoch/iso",
+      "description": "Parse loose datetime to UTC epoch/iso; raw capped 4096 bytes; years 1900..=2099; month names incl Sept and day-first forms; ordinal suffix must agree; offset magnitude <= 14:00",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -22,10 +22,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "parse"
     },
     {
-      "description": "Date candidates from path+text (OS times supplied)",
+      "description": "Date candidates from path+text (OS times supplied); path capped 4096 bytes no invisible/control; text capped 1000000 chars; mtime birthtime epoch seconds in [0, 253402300800]",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -53,10 +54,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "candidates"
     },
     {
-      "description": "Best date candidate by priority then earliest",
+      "description": "Best date candidate by priority then earliest epoch; path capped 4096 bytes no invisible/control; text capped 1000000 chars; mtime birthtime epoch seconds in [0, 253402300800]",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -84,10 +86,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "file_date"
     },
     {
-      "description": "Normalized circadian activity curve",
+      "description": "Normalized circadian activity curve; timestamps capped 100000 finite integers within 2^53; bins in [1, 100000] default 48; sigma in (0, 100] default 1.35",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -115,10 +118,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "circadian"
     },
     {
-      "description": "Circadian match metrics",
+      "description": "Circadian match metrics; a_times b_times non-empty capped 100000; bins in [2, 100000] default 48; dead_quantile in [0, 1] default 0.3",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -157,6 +161,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "circadian_match"
     }
   ],

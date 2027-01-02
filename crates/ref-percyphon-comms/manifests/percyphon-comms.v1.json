@@ -8,7 +8,7 @@
   "codon": "pc",
   "contracts": [
     {
-      "description": "Classify comms pattern in text",
+      "description": "Classify comms pattern in text; text capped 1000000 chars; extended invisibles stripped before matching",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -22,10 +22,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "classify"
     },
     {
-      "description": "Classify batch of texts",
+      "description": "Classify batch of texts; texts capped 100000 entries 1000000 chars total; extended invisibles stripped before matching",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -43,10 +44,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "batch"
     },
     {
-      "description": "Enrich supplied villager row with classification",
+      "description": "Enrich supplied villager row with classification; row identity fields non-blank unpadded <=4096 no invisible/control; persona alias string or null; relevance_confidence_bps integer in [0, 10000]; slots capped 100000; snippet 200 grapheme clusters; text capped 1000000 chars",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -109,6 +111,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "enrich"
     }
   ],

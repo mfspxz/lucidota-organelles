@@ -13,6 +13,49 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave150: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave150: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn exact_f64(v: &Value) -> Option<f64> {
     // Integers beyond 2^53 round silently through as_f64; compare magnitude first.
@@ -29,15 +72,32 @@ fn exact_f64(v: &Value) -> Option<f64> {
     v.as_f64().filter(|f| f.is_finite())
 }
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    f64_list_named(v, "value")
+}
+fn f64_list_named(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
-        .ok_or_else(|| err("number array required"))?
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?
         .iter()
-        .map(|x| exact_f64(x).ok_or_else(|| err("finite numbers required")))
+        .enumerate()
+        .map(|(i, x)| {
+            exact_f64(x).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}] must be a finite number (integers within 2^53), got {}",
+                    shape(x)
+                ))
+            })
+        })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact_f64(v).ok_or_else(|| {
+        err(format!(
+            "{key} must be a finite number (integers within 2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -78,10 +138,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
@@ -168,8 +228,14 @@ fn epoch_to_iso(epoch: f64) -> String {
 fn normalize_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+const MONTH_ALT: &str = r"Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?";
 fn month_name_re() -> regex::Regex {
-    regex::Regex::new(r"(?i)\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+([0-3]?\d)(?:st|nd|rd|th)?,?\s+((?:20|19)\d{2})\b").unwrap()
+    // Wave150: Sept abbreviation and day-first forms (5 Jan 2026)
+    // were missed whole by both parse and candidate extraction.
+    regex::Regex::new(&format!(
+        r"(?i)\b(?:(?:{MONTH_ALT})\.?\s+[0-3]?\d(?:st|nd|rd|th)?,?\s+(?:20|19)\d{{2}}|[0-3]?\d(?:st|nd|rd|th)?\s+(?:{MONTH_ALT})\.?\s+(?:20|19)\d{{2}})\b"
+    ))
+    .unwrap()
 }
 fn parse_loose(raw: &str) -> Option<f64> {
     let text = normalize_ws(
@@ -182,27 +248,51 @@ fn parse_loose(raw: &str) -> Option<f64> {
     // Anchored: parse is whole-string; embedded month dates are for
     // candidates() text search, which passes the matched substring.
     // Ordinal suffix must agree with the day (Jan 5st is not a date).
-    let month_full = regex::Regex::new(
-        r"(?i)^(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+([0-3]?\d)(st|nd|rd|th)?,?\s+((?:20|19)\d{2})$",
-    )
+    let month_first = regex::Regex::new(&format!(
+        r"(?i)^({MONTH_ALT})\.?\s+([0-3]?\d)(st|nd|rd|th)?,?\s+((?:20|19)\d{{2}})$"
+    ))
     .unwrap();
-    if let Some(c) = month_full.captures(&text) {
-        let day: i64 = c[2].parse().unwrap_or(0);
+    let day_first = regex::Regex::new(&format!(
+        r"(?i)^([0-3]?\d)(st|nd|rd|th)?\s+({MONTH_ALT})\.?\s+((?:20|19)\d{{2}})$"
+    ))
+    .unwrap();
+    let month_parts = month_first
+        .captures(&text)
+        .map(|c| {
+            (
+                c[1].to_string(),
+                c[2].to_string(),
+                c.get(3).map(|s| s.as_str().to_string()),
+                c[4].to_string(),
+            )
+        })
+        .or_else(|| {
+            day_first.captures(&text).map(|c| {
+                (
+                    c[3].to_string(),
+                    c[1].to_string(),
+                    c.get(2).map(|s| s.as_str().to_string()),
+                    c[4].to_string(),
+                )
+            })
+        });
+    if let Some((mname_raw, day_raw, suffix, year_raw)) = month_parts {
+        let day: i64 = day_raw.parse().unwrap_or(0);
         let want = match day {
             1 | 21 | 31 => "st",
             2 | 22 => "nd",
             3 | 23 => "rd",
             _ => "th",
         };
-        if c.get(3).is_some_and(|s| s.as_str().to_lowercase() != want) {
+        if suffix.is_some_and(|s| s.to_lowercase() != want) {
             return None;
         }
         let months = [
             "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
         ];
-        let mname = c[1].to_lowercase();
+        let mname = mname_raw.to_lowercase();
         let m = months.iter().position(|&x| x == &mname[..3])? as i64 + 1;
-        let (y, d) = (c[4].parse::<i64>().ok()?, c[2].parse::<i64>().ok()?);
+        let (y, d) = (year_raw.parse::<i64>().ok()?, day);
         if !valid_date(y, m, d) {
             return None;
         }
@@ -488,10 +578,10 @@ fn circadian(timestamps: &[f64], bins: usize, sigma: f64) -> Result<Vec<f64>, Or
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -500,9 +590,12 @@ fn opt_bins(input: &Value) -> Result<usize, OrganelleError> {
     match input.get("bins") {
         None => Ok(48),
         Some(v) => {
-            let b = v
-                .as_u64()
-                .ok_or_else(|| err("bins must be a non-negative integer"))?;
+            let b = v.as_u64().ok_or_else(|| {
+                err(format!(
+                    "bins must be a non-negative integer, got {}",
+                    shape(v)
+                ))
+            })?;
             if b > 100_000 {
                 return Err(err("bins out of range"));
             }
@@ -517,7 +610,12 @@ fn opt_os_time(input: &Value, key: &str) -> Result<Option<f64>, OrganelleError> 
             let t = v
                 .as_f64()
                 .filter(|t| t.is_finite() && (0.0..=253_402_300_800.0).contains(t))
-                .ok_or_else(|| err(format!("{key} must be epoch seconds in [0, 253402300800]")))?;
+                .ok_or_else(|| {
+                    err(format!(
+                        "{key} must be epoch seconds in [0, 253402300800], got {}",
+                        shape(v)
+                    ))
+                })?;
             Ok(Some(if t == 0.0 { 0.0 } else { t }))
         }
     }
@@ -538,29 +636,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "candidates" | "file_date" => {
             check_fields(input, &["path", "text", "mtime", "birthtime"])?;
             let path = text_of(input, "path")?;
-            if path.len() > 4096
-                || path.chars().any(|ch| {
-                    ch.is_control()
-                        || matches!(
-                            ch,
-                            '\u{00ad}'
-                                | '\u{061c}'
-                                | '\u{180e}'
-                                | '\u{200b}'
-                                | '\u{200e}'
-                                | '\u{200f}'
-                                | '\u{202a}'
-                                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                        )
-                })
-            {
+            if path.len() > 4096 || path.chars().any(is_invisible) {
                 return Err(err("path too long or contains controls/invisibles"));
             }
             let mtime = opt_os_time(input, "mtime")?;
             let birthtime = opt_os_time(input, "birthtime")?;
             let text = match input.get("text") {
                 None => "",
-                Some(v) => v.as_str().ok_or_else(|| err("text must be a string"))?,
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| err(format!("text must be a string, got {}", shape(v))))?,
             };
             if text.chars().count() > 1_000_000 {
                 return Err(err("text too long"));
@@ -591,7 +676,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["timestamps", "bins", "sigma"])?;
             let bins = opt_bins(input)?;
             let sigma = num_or(input, "sigma", 1.35)?;
-            let ts = f64_list(&input["timestamps"])?;
+            let ts = f64_list_named(field(input, "timestamps")?, "timestamps")?;
             if ts.len() > 100_000 {
                 return Err(err("timestamps too long"));
             }
@@ -607,8 +692,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !(0.0..=1.0).contains(&dq) {
                 return Err(err("dead_quantile must be in [0, 1]"));
             }
-            let a_times = f64_list(&input["a_times"])?;
-            let b_times = f64_list(&input["b_times"])?;
+            let a_times = f64_list_named(field(input, "a_times")?, "a_times")?;
+            let b_times = f64_list_named(field(input, "b_times")?, "b_times")?;
             if a_times.is_empty() || b_times.is_empty() {
                 return Err(err("a_times and b_times must be non-empty"));
             }
@@ -661,7 +746,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "dead_mask_a": dead_a, "dead_mask_b": dead_b,
                 "pearson_r": corr, "dead_zone_overlap": overlap, "score": score}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -677,37 +765,37 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "parse".to_string(),
-                description: "Parse loose datetime to UTC epoch/iso".to_string(),
+                description: "Parse loose datetime to UTC epoch/iso; raw capped 4096 bytes; years 1900..=2099; month names incl Sept and day-first forms; ordinal suffix must agree; offset magnitude <= 14:00".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw"],"properties":{"raw":{"type":"string","maxLength":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "candidates".to_string(),
-                description: "Date candidates from path+text (OS times supplied)".to_string(),
+                description: "Date candidates from path+text (OS times supplied); path capped 4096 bytes no invisible/control; text capped 1000000 chars; mtime birthtime epoch seconds in [0, 253402300800]".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string","maxLength":4096},"text":{"type":"string","maxLength":1000000},"mtime":{"type":"number","minimum":0,"maximum":253402300800i64},"birthtime":{"type":"number","minimum":0,"maximum":253402300800i64}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "file_date".to_string(),
-                description: "Best date candidate by priority then earliest".to_string(),
+                description: "Best date candidate by priority then earliest epoch; path capped 4096 bytes no invisible/control; text capped 1000000 chars; mtime birthtime epoch seconds in [0, 253402300800]".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string","maxLength":4096},"text":{"type":"string","maxLength":1000000},"mtime":{"type":"number","minimum":0,"maximum":253402300800i64},"birthtime":{"type":"number","minimum":0,"maximum":253402300800i64}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "circadian".to_string(),
-                description: "Normalized circadian activity curve".to_string(),
+                description: "Normalized circadian activity curve; timestamps capped 100000 finite integers within 2^53; bins in [1, 100000] default 48; sigma in (0, 100] default 1.35".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["timestamps"],"properties":{"timestamps":{"type":"array","items":{"type":"number"},"maxItems":100000},"bins":{"type":"integer","minimum":1,"maximum":100000,"default":48},"sigma":{"type":"number","minimum":0,"default":1.35}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "circadian_match".to_string(),
-                description: "Circadian match metrics".to_string(),
+                description: "Circadian match metrics; a_times b_times non-empty capped 100000; bins in [2, 100000] default 48; dead_quantile in [0, 1] default 0.3".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a_times","b_times"],"properties":{"a_times":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":100000},"b_times":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":100000},"bins":{"type":"integer","minimum":2,"maximum":100000,"default":48},"dead_quantile":{"type":"number","minimum":0,"maximum":1,"default":0.3}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

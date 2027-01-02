@@ -13,6 +13,49 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave150: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave150: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -71,10 +114,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
@@ -338,10 +381,10 @@ const SIGNALS: [SignalClass; 5] = [
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input object required"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -351,13 +394,7 @@ fn clean_str(s: &str) -> bool {
 }
 
 fn invisible(c: char) -> bool {
-    // Wave115: bidi/invisible lookalikes passed the controls-only check.
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+    is_invisible(c)
 }
 fn clean_identity(s: &str) -> bool {
     clean_str(s) && s.chars().count() <= 4096 && !s.chars().any(invisible)
@@ -419,7 +456,13 @@ fn bps(n: usize) -> i64 {
     }
 }
 fn classify(text: &str) -> Value {
-    let t = text.to_lowercase();
+    // Wave150: extended invisibles split keywords (v<VS>pn) and
+    // evaded the filter whole; strip them before matching.
+    let t: String = text
+        .to_lowercase()
+        .chars()
+        .filter(|c| !is_invisible(*c))
+        .collect();
     let mut best_class = "none";
     let mut best_hits: Vec<String> = Vec::new();
     for (cls, defs) in SIGNALS {
@@ -462,18 +505,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "classify" => {
             check_fields(input, &["text"])?;
-            let text = input["text"]
-                .as_str()
-                .ok_or_else(|| err("text required (string)"))?;
-            check_text(text)?;
-            Ok(classify(text))
+            let text = text_of(input, "text")?;
+            check_text(&text)?;
+            Ok(classify(&text))
         }
         "batch" => {
             check_fields(input, &["texts"])?;
             // Borrowed shape caps before cloning/classifying any text.
-            let arr = input["texts"]
-                .as_array()
-                .ok_or_else(|| err("texts must be a string array"))?;
+            let texts_v = field(input, "texts")?;
+            let arr = texts_v.as_array().ok_or_else(|| {
+                err(format!(
+                    "texts must be a string array, got {}",
+                    shape(texts_v)
+                ))
+            })?;
             if arr.len() > 100_000 {
                 return Err(err("texts exceeds 100000"));
             }
@@ -485,68 +530,82 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("batch text exceeds 1000000 chars total"));
             }
             let mut results = Vec::with_capacity(arr.len());
-            for t in arr {
+            for (i, t) in arr.iter().enumerate() {
                 let t = t
                     .as_str()
-                    .ok_or_else(|| err("texts must be a string array"))?;
+                    .ok_or_else(|| err(format!("texts[{i}] must be a string, got {}", shape(t))))?;
                 results.push(classify(t));
             }
             Ok(serde_json::json!({"results": results}))
         }
         "enrich" => {
             check_fields(input, &["row", "text"])?;
-            let text = input["text"]
-                .as_str()
-                .ok_or_else(|| err("text required (string)"))?;
-            check_text(text)?;
-            let row = &input["row"];
+            let text = text_of(input, "text")?;
+            check_text(&text)?;
+            let row = field(input, "row")?;
             row_budget(row)?;
             // Wave14: a missing/non-object row used to enrich to all-null
             // fields with slot_count 0. Require the copied fields present
             // and correctly typed; persona/alias may be explicit null.
-            let obj = row.as_object().ok_or_else(|| err("row object required"))?;
+            let obj = row
+                .as_object()
+                .ok_or_else(|| err(format!("row must be an object, got {}", shape(row))))?;
             for k in ["vuuid", "name", "ternary_state", "authority"] {
-                if obj
-                    .get(k)
-                    .and_then(|v| v.as_str())
-                    .is_none_or(|s| !clean_identity(s))
-                {
-                    return Err(err(format!("row.{k} required (non-blank unpadded string)")));
+                match obj.get(k) {
+                    None => return Err(err(format!("row.{k}: missing required field"))),
+                    Some(v) if v.as_str().is_some_and(clean_identity) => {}
+                    Some(v) => {
+                        return Err(err(format!(
+                            "row.{k} must be a non-blank unpadded string, got {}",
+                            shape(v)
+                        )))
+                    }
                 }
             }
             for k in ["persona", "alias"] {
                 match obj.get(k) {
+                    None => return Err(err(format!("row.{k}: missing required field"))),
                     Some(Value::Null) => {}
                     Some(v) if v.as_str().is_some_and(clean_identity) => {}
-                    _ => {
+                    Some(v) => {
                         return Err(err(format!(
-                            "row.{k} required (non-blank unpadded string or null)"
+                            "row.{k} must be a non-blank unpadded string or null, got {}",
+                            shape(v)
                         )))
                     }
                 }
             }
             match obj.get("relevance_confidence_bps") {
+                None => return Err(err("row.relevance_confidence_bps: missing required field")),
                 Some(v) if v.as_i64().is_some_and(|n| (0..=10_000).contains(&n)) => {}
-                _ => {
-                    return Err(err(
-                        "row.relevance_confidence_bps required (integer 0..=10000)",
-                    ))
+                Some(v) => {
+                    return Err(err(format!(
+                        "row.relevance_confidence_bps must be an integer in [0, 10000], got {}",
+                        shape(v)
+                    )))
                 }
             }
             match obj.get("seed") {
+                None => return Err(err("row.seed: missing required field")),
                 Some(v) if v.as_i64().is_some() || v.as_str().is_some_and(clean_identity) => {}
-                _ => {
-                    return Err(err(
-                        "row.seed required (integer or non-blank unpadded string)",
-                    ))
+                Some(v) => {
+                    return Err(err(format!(
+                        "row.seed must be an integer or non-blank unpadded string, got {}",
+                        shape(v)
+                    )))
                 }
             }
-            match obj.get("slots").and_then(|v| v.as_array()) {
-                Some(a) if a.len() <= 100_000 => {}
-                Some(_) => return Err(err("row.slots exceeds 100000")),
-                None => return Err(err("row.slots required (array)")),
+            match obj.get("slots") {
+                None => return Err(err("row.slots: missing required field")),
+                Some(v) => match v.as_array() {
+                    Some(a) if a.len() <= 100_000 => {}
+                    Some(_) => return Err(err("row.slots exceeds 100000")),
+                    None => {
+                        return Err(err(format!("row.slots must be an array, got {}", shape(v))))
+                    }
+                },
             }
-            let snippet: String = grapheme_take(text, 200);
+            let snippet: String = grapheme_take(&text, 200);
             Ok(serde_json::json!({
                 "vuuid": row["vuuid"], "name": row["name"],
                 "persona": row["persona"], "alias": row["alias"],
@@ -554,12 +613,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "relevance_confidence_bps": row["relevance_confidence_bps"],
                 "seed": row["seed"], "authority": row["authority"],
                 "slot_count": row["slots"].as_array().map_or(0, |a| a.len()),
-                "comms_classification": classify(text),
+                "comms_classification": classify(&text),
                 "enriched_text_snippet": snippet,
                 "mutation_class": "read_only",
                 "schema": "lucidota.percyphon.comms_filter.v1"}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -575,23 +637,23 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "classify".to_string(),
-                description: "Classify comms pattern in text".to_string(),
+                description: "Classify comms pattern in text; text capped 1000000 chars; extended invisibles stripped before matching".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "batch".to_string(),
-                description: "Classify batch of texts".to_string(),
+                description: "Classify batch of texts; texts capped 100000 entries 1000000 chars total; extended invisibles stripped before matching".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["texts"],"properties":{"texts":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":1000000}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "enrich".to_string(),
-                description: "Enrich supplied villager row with classification".to_string(),
+                description: "Enrich supplied villager row with classification; row identity fields non-blank unpadded <=4096 no invisible/control; persona alias string or null; relevance_confidence_bps integer in [0, 10000]; slots capped 100000; snippet 200 grapheme clusters; text capped 1000000 chars".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["row","text"],"properties":{"row":{"type":"object","required":["vuuid","name","persona","alias","ternary_state","relevance_confidence_bps","seed","authority","slots"],"properties":{"vuuid":{"type":"string","maxLength":4096},"name":{"type":"string","maxLength":4096},"persona":{"maxLength":4096},"alias":{"maxLength":4096},"ternary_state":{"type":"string","maxLength":4096},"relevance_confidence_bps":{"type":"integer","minimum":0,"maximum":10000},"seed":{},"authority":{"type":"string","maxLength":4096},"slots":{"type":"array","maxItems":100000}}},"text":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

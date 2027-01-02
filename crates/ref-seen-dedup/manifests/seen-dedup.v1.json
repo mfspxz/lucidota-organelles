@@ -8,7 +8,7 @@
   "codon": "dx",
   "contracts": [
     {
-      "description": "blake2b-512[:32] id over canonical item JSON",
+      "description": "blake2b-512[:32] id over canonical item JSON; title url summary capped 1000000 chars; url no spaces or invisible/control characters",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -32,10 +32,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "item_id"
     },
     {
-      "description": "Canonical URL form",
+      "description": "Canonical URL form; url capped 1000000 chars; tracking params incl percent-encoded names dropped; percent-encoded dot segments resolve; empty host unparseable returned trimmed",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -49,10 +50,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "normalize_url"
     },
     {
-      "description": "sha256 id over canonical DedupKey JSON",
+      "description": "sha256 id over canonical DedupKey JSON; subject verb object non-blank unpadded <=4096 no invisible/control; valid_from default 0 valid_to default i64::MAX; valid_from <= valid_to",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -82,10 +84,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "triple_id"
     },
     {
-      "description": "Parse persisted seen-set text (krx tolerate / triple fail-closed)",
+      "description": "Parse persisted seen-set text (krx tolerate / triple fail-closed); text capped 10000000 chars 100000 lines; mode krx or triple default krx",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -107,10 +110,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "load"
     },
     {
-      "description": "Check ids against seen-set, in order",
+      "description": "Check ids against seen-set, in order; seen ids capped 100000 entries 1000000 identity chars total; ids non-blank unpadded <=4096 no invisible/control",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -136,6 +140,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "check"
     }
   ],

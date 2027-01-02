@@ -13,13 +13,56 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave150: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave150: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -59,23 +102,36 @@ fn finite(x: f64, what: &str) -> Result<f64, OrganelleError> {
 
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    f64_list_named(v, "value")
+}
+fn f64_list_named(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     if a.len() > 100_000 {
-        return Err(err("number array exceeds 100000 entries"));
+        return Err(err(format!("{name} exceeds 100000 entries")));
     }
     a.iter()
-        .map(|x| {
-            exact(x)
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+        .enumerate()
+        .map(|(i, x)| {
+            exact(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}] must be a finite number (integers within 2^53), got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact(&input[key])
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key} must be a finite number (integers within 2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -96,11 +152,17 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    matrix_named(v, "matrix")
+}
+fn matrix_named(v: &Value, name: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
     // Borrowed shape cap before converting any element: a mistyped
     // element masked the cap error and conversion allocated first.
-    let rows = v
-        .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    let rows = v.as_array().ok_or_else(|| {
+        err(format!(
+            "{name} must be an array of number arrays, got {}",
+            shape(v)
+        ))
+    })?;
     let mut total: usize = 0;
     for r in rows {
         if let Some(a) = r.as_array() {
@@ -108,9 +170,12 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
         }
     }
     if rows.len() > 100_000 || total > 100_000 {
-        return Err(err("matrix exceeds 100000 elements"));
+        return Err(err(format!("{name} matrix exceeds 100000 elements")));
     }
-    rows.iter().map(f64_list).collect()
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| f64_list_named(row, &format!("{name}[{i}]")))
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -126,10 +191,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn scaled_dot(a: &[f64], b: &[f64]) -> f64 {
@@ -201,8 +266,9 @@ fn broadcast(input: &Value, keys: &[&str]) -> Result<Vec<Vec<f64>>, OrganelleErr
     let mut cols: Vec<Vec<f64>> = Vec::new();
     let mut n = 1usize;
     for k in keys {
-        let v = if input[*k].is_array() {
-            f64_list(&input[*k])?
+        let kv = field(input, k)?;
+        let v = if kv.is_array() {
+            f64_list_named(kv, k)?
         } else {
             vec![num(input, k)?]
         };
@@ -319,12 +385,79 @@ fn free_energy_active(
     );
     finite(kl_active + recon(mu_q, obs, sigma_obs), "free_energy")
 }
+/// Wave150: A * weighted overflowed through weighted=inf although
+/// the product is finite (A=1e-308, sigma_obs=1e-200, diff=1 gives
+/// 1e92). Exponent-decomposed term sum, used only when the direct
+/// gradient is non-finite so pinned values are unchanged.
+fn scaled_grad_sum(a_col: &[f64], obs: &[f64], pred: &[f64], sigma: &[f64]) -> f64 {
+    fn decomp(x: f64) -> (f64, i32) {
+        if x == 0.0 {
+            return (0.0, 0);
+        }
+        let bits = x.to_bits();
+        let exp_field = ((bits >> 52) & 0x7ff) as i32;
+        if exp_field == 0 {
+            let (m, e) = decomp(x * 18446744073709551616.0); // 2^64
+            return (m, e - 64);
+        }
+        let mantissa = f64::from_bits((bits & !(0x7ff_u64 << 52)) | (1023_u64 << 52));
+        (mantissa, exp_field - 1023)
+    }
+    let mut terms: Vec<(f64, i32)> = Vec::new();
+    for i in 0..a_col.len() {
+        if a_col[i] == 0.0 || obs[i] == pred[i] {
+            continue;
+        }
+        let (ma, ea) = decomp(a_col[i]);
+        let (md, ed) = if (obs[i] < 0.0) == (pred[i] < 0.0) || obs[i] == 0.0 || pred[i] == 0.0 {
+            decomp(obs[i] - pred[i])
+        } else {
+            let (big, small) = if obs[i].abs() >= pred[i].abs() {
+                (obs[i].abs(), pred[i].abs())
+            } else {
+                (pred[i].abs(), obs[i].abs())
+            };
+            let (mb, eb) = decomp(big);
+            let mut m = mb * (1.0 + small / big);
+            let mut e = eb;
+            if m.abs() >= 2.0 {
+                m /= 2.0;
+                e += 1;
+            }
+            (m.copysign(obs[i]), e)
+        };
+        let s = sigma[i.min(sigma.len() - 1)];
+        let (ms, es) = decomp(s);
+        let mut m = ma * md / (ms * ms);
+        let mut e = ea + ed - 2 * es;
+        while m.abs() >= 2.0 {
+            m /= 2.0;
+            e += 1;
+        }
+        while m.abs() < 1.0 {
+            m *= 2.0;
+            e -= 1;
+        }
+        terms.push((m, e));
+    }
+    if terms.is_empty() {
+        return 0.0;
+    }
+    let max_e = terms.iter().map(|&(_, e)| e).max().unwrap();
+    let scaled: f64 = terms.iter().map(|&(m, e)| m * 2f64.powi(e - max_e)).sum();
+    if scaled == 0.0 {
+        0.0
+    } else {
+        scaled * 2f64.powi(max_e)
+    }
+}
 fn belief_update(input: &Value, mu_q: &[f64], obs: &[f64]) -> Result<Vec<f64>, OrganelleError> {
     // Optional first: mistyped eta was masked by malformed A/shape.
     let eta = num_or(input, "eta", 0.1)?;
-    let a = matrix(&input["A"])?;
-    let sigma_obs = if input["sigma_obs"].is_array() {
-        f64_list(&input["sigma_obs"])?
+    let a = matrix_named(field(input, "A")?, "A")?;
+    let sigma_v = field(input, "sigma_obs")?;
+    let sigma_obs = if sigma_v.is_array() {
+        f64_list_named(sigma_v, "sigma_obs")?
     } else {
         vec![num(input, "sigma_obs")?]
     };
@@ -356,7 +489,14 @@ fn belief_update(input: &Value, mu_q: &[f64], obs: &[f64]) -> Result<Vec<f64>, O
         .iter()
         .enumerate()
         .map(|(j, mu)| {
-            let grad = -ascending_sum(a.iter().zip(&weighted).map(|(row, w)| row[j] * w).collect());
+            let direct_grad =
+                -ascending_sum(a.iter().zip(&weighted).map(|(row, w)| row[j] * w).collect());
+            let grad = if direct_grad.is_finite() {
+                direct_grad
+            } else {
+                let a_col: Vec<f64> = a.iter().map(|row| row[j]).collect();
+                -scaled_grad_sum(&a_col, obs, &pred, &sigma_obs)
+            };
             mu - eta * grad
         })
         .collect();
@@ -384,13 +524,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "belief_update" => {
             check_fields(input, &["mu_q", "obs", "A", "sigma_obs", "eta"])?;
             let _ = num_or(input, "eta", 0.1)?;
-            let mu_q = if input["mu_q"].is_array() {
-                f64_list(&input["mu_q"])?
+            let mu_v = field(input, "mu_q")?;
+            let mu_q = if mu_v.is_array() {
+                f64_list_named(mu_v, "mu_q")?
             } else {
                 vec![num(input, "mu_q")?]
             };
-            let obs = if input["obs"].is_array() {
-                f64_list(&input["obs"])?
+            let obs_v = field(input, "obs")?;
+            let obs = if obs_v.is_array() {
+                f64_list_named(obs_v, "obs")?
             } else {
                 vec![num(input, "obs")?]
             };
@@ -448,9 +590,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "precision_weighted" => {
             check_fields(input, &["predictions", "obs_list", "precisions"])?;
-            let preds = matrix(&input["predictions"])?;
-            let obs = matrix(&input["obs_list"])?;
-            let precs = f64_list(&input["precisions"])?;
+            let preds = matrix_named(field(input, "predictions")?, "predictions")?;
+            let obs = matrix_named(field(input, "obs_list")?, "obs_list")?;
+            let precs = f64_list_named(field(input, "precisions")?, "precisions")?;
             if preds.len() != obs.len() || preds.len() != precs.len() {
                 return Err(err("predictions, obs_list, and precisions must \
                     have equal length."));
@@ -488,7 +630,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect::<Result<_, _>>()?;
             Ok(serde_json::json!({"errors": errors}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -504,37 +649,37 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "kl".to_string(),
-                description: "KL(q||p) Gaussian sum".to_string(),
+                description: "KL(q||p) Gaussian sum; mu_q sigma_q mu_p sigma_p number or array broadcast capped 100000; sigma_q sigma_p > 0; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","sigma_q","mu_p","sigma_p"],"properties":{"mu_q":{"description":"number or number array (broadcast to common length)"},"sigma_q":{"description":"number or number array (broadcast to common length)"},"mu_p":{"description":"number or number array (broadcast to common length)"},"sigma_p":{"description":"number or number array (broadcast to common length)"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "free_energy".to_string(),
-                description: "KL + reconstruction".to_string(),
+                description: "KL + reconstruction; mu_q sigma_q mu_p sigma_p obs sigma_obs number or array broadcast capped 100000; sigma_q sigma_p sigma_obs > 0; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","sigma_q","mu_p","sigma_p","obs","sigma_obs"],"properties":{"mu_q":{"description":"number or number array (broadcast to common length)"},"sigma_q":{"description":"number or number array (broadcast to common length)"},"mu_p":{"description":"number or number array (broadcast to common length)"},"sigma_p":{"description":"number or number array (broadcast to common length)"},"obs":{"description":"number or number array (broadcast to common length)"},"sigma_obs":{"description":"number or number array (broadcast to common length)"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "belief_update".to_string(),
-                description: "Gradient belief update".to_string(),
+                description: "Gradient belief update; mu_q obs number or array capped 100000; A matrix capped 100000 elements shape obs x mu_q; sigma_obs > 0 length 1 or obs; eta default 0.1".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","obs","A","sigma_obs"],"properties":{"mu_q":{"description":"number or number array (broadcast to common length)"},"obs":{"description":"number or number array (broadcast to common length)"},"A":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"sigma_obs":{"description":"number or number array (broadcast to common length)"},"eta":{"type":"number","default":0.1}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "active_inference".to_string(),
-                description: "Belief+action step, supplied world obs".to_string(),
+                description: "Belief+action step, supplied world obs; eta_belief default 0.1 eta_action default 0.05; obs_plus obs_minus length 1 or obs; sigma_q sigma_obs > 0".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","sigma_q","obs","A","sigma_obs","obs_plus","obs_minus"],"properties":{"mu_q":{"description":"number or number array (broadcast to common length)"},"sigma_q":{"description":"number or number array (broadcast to common length)"},"obs":{"description":"number or number array (broadcast to common length)"},"A":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"sigma_obs":{"description":"number or number array (broadcast to common length)"},"obs_plus":{"description":"number or number array (broadcast to common length)"},"obs_minus":{"description":"number or number array (broadcast to common length)"},"eta_belief":{"type":"number","default":0.1},"eta_action":{"type":"number","default":0.05}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "precision_weighted".to_string(),
-                description: "Precision-weighted errors".to_string(),
+                description: "Precision-weighted errors; predictions obs_list equal shape non-empty rows capped 100000 elements; precisions >= 0 equal length".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["predictions","obs_list","precisions"],"properties":{"predictions":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"obs_list":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"precisions":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number","minimum":0}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

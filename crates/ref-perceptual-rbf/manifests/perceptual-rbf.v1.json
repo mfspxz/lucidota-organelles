@@ -8,7 +8,7 @@
   "codon": "pb",
   "contracts": [
     {
-      "description": "Signal/noise scores",
+      "description": "Signal/noise scores; size in [0, 1000000000000000] or data capped 1000000 chars; status_code in [0, 999]; mime canonical identity <=4096 no invisible/control; keyword_hits structural_links in [0, 1000000]",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -44,10 +44,11 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "signal_scores"
     },
     {
-      "description": "Perceptual hash of values",
+      "description": "Perceptual hash of values; values capped 64 finite numbers integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -64,10 +65,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "phash"
     },
     {
-      "description": "Hamming distance",
+      "description": "Hamming distance; a b non-negative integers or canonical integer strings",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -80,10 +82,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "hamming"
     },
     {
-      "description": "Combined euclidean+hamming kernel",
+      "description": "Combined euclidean+hamming kernel; xs hs non-empty equal length capped 512; epsilon_e epsilon_h >= 0 default 1; bits in [1, 128] default 64; hs narrower than bits",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -118,10 +121,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "kernel"
     },
     {
-      "description": "Gauss-Jordan solve",
+      "description": "Gauss-Jordan solve; A square matching b capped 512; finite numbers integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -150,10 +154,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "solve_linear"
     },
     {
-      "description": "Fit hybrid surrogate + predict",
+      "description": "Fit hybrid surrogate + predict; points values non-empty equal length capped 512 dimension 1..=64; h 64-bit phash integer; epsilon_e epsilon_h ridge >= 0; ridge default 1e-9",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -208,10 +213,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "fit_predict"
     },
     {
-      "description": "hybrid_decide burst/standby/recover",
+      "description": "hybrid_decide burst/standby/recover; epsilon_e epsilon_h ridge >= 0 defaults 1 1 1e-9; size/data/status/mime as signal_scores",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -262,10 +268,11 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "decide"
     },
     {
-      "description": "Cluster byte items by phash",
+      "description": "Cluster byte items by phash; items capped 100000; string items capped 1000000 chars first 64 bytes hashed; max_distance in [0, 128] default 4",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -285,6 +292,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "cluster_hashes"
     }
   ],

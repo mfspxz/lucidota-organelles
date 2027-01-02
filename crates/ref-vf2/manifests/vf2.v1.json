@@ -8,7 +8,7 @@
   "codon": "vf",
   "contracts": [
     {
-      "description": "VF2 typed subgraph match count+samples; cap/sample_cap optional",
+      "description": "VF2 typed subgraph match count+samples; n in [0, 100000]; edges capped 1000000 no self-loops; pattern 1..=16 nodes; types non-empty unique u8 when present; min_degree in [0, 100000]; cap in [1, 1000000] default 100000; sample_cap in [0, 10000] default 10; ids/names non-blank unpadded <=4096 no invisible/control",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -139,6 +139,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "match"
     }
   ],
