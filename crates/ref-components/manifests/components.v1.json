@@ -82,10 +82,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "components"
     }
   ],
-  "description": "Reference connected components + profile organelle (inventory A07, A09)",
+  "description": "Reference connected components + profile organelle (inventory A07, A09); n integer in [0, 1000000]; edges [a,b] or [a,b,pred]; node_types require type_names for nonzero types; top_k integer in [0, 1000]",
   "name": "components",
   "receipt_policy": {
     "algorithm": "sha256",

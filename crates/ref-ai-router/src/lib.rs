@@ -12,6 +12,49 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave153: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave153: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -62,10 +105,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -97,36 +140,24 @@ const TIMEOUTS: [(&str, u64); 8] = [
     ("meta/muse-glimmer-30b", 30000),
 ];
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input object required"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {}", brief(k))));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
 }
 fn brief(s: &str) -> String {
-    s.chars().take(64).collect()
+    echo(s)
 }
 fn clean_str(s: &str) -> bool {
-    !s.trim().is_empty()
-        && s.trim() == s
-        && s.len() <= 4096
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                )
-        })
+    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(is_invisible)
 }
 fn scaled_mean(known: &[f64]) -> f64 {
     // Sum in units of the max so finite scores cannot overflow the mean.
@@ -139,27 +170,41 @@ fn scaled_mean(known: &[f64]) -> f64 {
 fn clean_field(input: &Value, key: &str) -> Result<Option<String>, OrganelleError> {
     match input.get(key) {
         None => Ok(None),
-        Some(v) => v
-            .as_str()
-            .filter(|s| clean_str(s))
-            .map(|s| Some(s.to_string()))
-            .ok_or_else(|| err(format!("{key} must be a non-blank unpadded string"))),
+        Some(v) => {
+            let t = v
+                .as_str()
+                .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))?;
+            if !clean_str(t) {
+                return Err(err(format!(
+                    "{key} must be a non-blank unpadded string, no invisible/control"
+                )));
+            }
+            Ok(Some(t.to_string()))
+        }
     }
+}
+fn req_clean(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    field(input, key)?;
+    clean_field(input, key)?.ok_or_else(|| err(format!("{key}: missing required field")))
 }
 fn clean_list(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
     let a = v
         .as_array()
-        .ok_or_else(|| err(format!("{key} array required")))?;
+        .ok_or_else(|| err(format!("{key} must be an array, got {}", shape(v))))?;
     if a.len() > 100_000 {
         return Err(err(format!("{key} exceeds 100000")));
     }
     let mut total = 0usize;
     let mut out = Vec::with_capacity(a.len());
-    for x in a {
+    for (i, x) in a.iter().enumerate() {
         let s = x
             .as_str()
-            .filter(|s| clean_str(s))
-            .ok_or_else(|| err(format!("{key} must contain non-blank unpadded strings")))?;
+            .ok_or_else(|| err(format!("{key}[{i}] must be a string, got {}", shape(x))))?;
+        if !clean_str(s) {
+            return Err(err(format!(
+                "{key} must contain non-blank unpadded strings, no invisible/control"
+            )));
+        }
         total += s.len();
         if total > 1_000_000 {
             return Err(err(format!("{key} exceeds 1000000 total chars")));
@@ -175,7 +220,12 @@ fn opt_int(input: &Value, key: &str, lo: i64, hi: i64) -> Result<Option<i64>, Or
             .as_i64()
             .filter(|n| (lo..=hi).contains(n))
             .map(Some)
-            .ok_or_else(|| err(format!("{key} must be an integer in [{lo}, {hi}]"))),
+            .ok_or_else(|| {
+                err(format!(
+                    "{key} must be an integer in [{lo}, {hi}], got {}",
+                    shape(v)
+                ))
+            }),
     }
 }
 fn msg_text(content: &Value) -> String {
@@ -330,7 +380,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "prompt_tokens": prompt_tokens, "vision": vision, "pool": POOL}))
         }
         "timeout" => {
-            let model = clean_field(input, "model")?.ok_or_else(|| err("model required"))?;
+            let model = req_clean(input, "model")?;
             let lane_timeout = opt_int(input, "lane_timeout_ms", 1, 3_600_000)?;
             let mut override_ms: Option<u64> = None;
             if let Some(mt) = input.get("model_timeouts") {
@@ -362,9 +412,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"model": model, "timeout_ms": ms}))
         }
         "efficiency" => {
-            let lanes = input["lanes"]
+            let lanes_v = field(input, "lanes")?;
+            let lanes = lanes_v
                 .as_array()
-                .ok_or_else(|| err("lanes array required"))?;
+                .ok_or_else(|| err(format!("lanes must be an array, got {}", shape(lanes_v))))?;
             if lanes.is_empty() {
                 return Err(err("lanes must be non-empty"));
             }
@@ -372,9 +423,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("lanes exceeds 100000"));
             }
             let mut names = std::collections::HashSet::new();
-            for l in lanes {
+            for (li, l) in lanes.iter().enumerate() {
+                if !l.is_object() {
+                    return Err(err(format!(
+                        "lanes[{li}] must be an object, got {}",
+                        shape(l)
+                    )));
+                }
                 check_fields(l, &["name", "tier", "priority", "stats"])?;
-                let name = clean_field(l, "name")?.ok_or_else(|| err("lane name required"))?;
+                let name = req_clean(l, "name")?;
                 if !names.insert(name) {
                     return Err(err("lane names must be unique"));
                 }
@@ -445,8 +502,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"ordered": ordered}))
         }
         "order_models" => {
-            let lane = clean_field(input, "lane")?.ok_or_else(|| err("lane required"))?;
-            let models = clean_list(&input["models"], "models")?;
+            let lane = req_clean(input, "lane")?;
+            let models = clean_list(field(input, "models")?, "models")?;
             let mut seen = std::collections::HashSet::new();
             if models.iter().any(|m| !seen.insert(m.clone())) {
                 return Err(err("models must be unique"));
@@ -526,14 +583,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"ordered": ordered}))
         }
         "free_catalog" => {
-            let payload = input
-                .get("payload")
-                .filter(|v| v.is_object())
-                .ok_or_else(|| err("payload object required"))?;
-            let data = payload
-                .get("data")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| err("payload.data array required"))?;
+            let payload_v = field(input, "payload")?;
+            let payload = payload_v.as_object().map(|_| payload_v).ok_or_else(|| {
+                err(format!(
+                    "payload must be an object, got {}",
+                    shape(payload_v)
+                ))
+            })?;
+            let data_v = field(payload, "data")?;
+            let data = data_v
+                .as_array()
+                .ok_or_else(|| err(format!("data must be an array, got {}", shape(data_v))))?;
             if data.len() > 100_000 {
                 return Err(err("payload.data exceeds 100000"));
             }
@@ -614,9 +674,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Value::Null } else { serde_json::json!(ids) }}))
         }
         "pace" => {
-            let name = clean_field(input, "name")?.ok_or_else(|| err("name required"))?;
+            let name = req_clean(input, "name")?;
+            field(input, "now_ms")?;
             let now = opt_int(input, "now_ms", 0, i64::MAX / 2)?
-                .ok_or_else(|| err("now_ms required"))? as f64;
+                .ok_or_else(|| err("now_ms: missing required field"))? as f64;
             let ceil = match name.as_str() {
                 "kilo" => 200.0,
                 "ovh" => 120.0,
@@ -717,11 +778,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"sig": sig}))
         }
         "pin" => {
-            let model = clean_field(input, "model")?.ok_or_else(|| err("model required"))?;
+            let model = req_clean(input, "model")?;
             if model.chars().any(|c| c.is_whitespace()) {
                 return Err(err("model must not contain whitespace"));
             }
-            let lanes = clean_list(&input["lanes"], "lanes")?;
+            let lanes = clean_list(field(input, "lanes")?, "lanes")?;
             let mut seen = std::collections::HashSet::new();
             if lanes.iter().any(|l| !seen.insert(l.clone())) {
                 return Err(err("lanes must be unique"));
@@ -758,22 +819,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"ok": problem.is_none(), "problem": problem}))
         }
         "tokens_of" => {
-            let data = input
-                .get("data")
-                .filter(|v| v.is_object())
-                .ok_or_else(|| err("data object required"))?;
-            let u = data
-                .get("usage")
-                .filter(|v| v.is_object())
-                .ok_or_else(|| err("data.usage object required"))?;
+            let data_v = field(input, "data")?;
+            let data = data_v
+                .as_object()
+                .map(|_| data_v)
+                .ok_or_else(|| err(format!("data must be an object, got {}", shape(data_v))))?;
+            let u_v = field(data, "usage")?;
+            let u = u_v
+                .as_object()
+                .map(|_| u_v)
+                .ok_or_else(|| err(format!("usage must be an object, got {}", shape(u_v))))?;
             let get = |k: &str| -> Result<Option<f64>, OrganelleError> {
                 match u.get(k) {
                     None | Some(Value::Null) => Ok(None),
+                    // Wave153: fractional counts silently floored.
                     Some(v) => v
                         .as_f64()
-                        .filter(|x| x.is_finite() && *x >= 0.0 && *x <= 1e12)
+                        .filter(|x| x.is_finite() && *x >= 0.0 && *x <= 1e12 && x.fract() == 0.0)
                         .map(Some)
-                        .ok_or_else(|| err(format!("usage.{k} out of range"))),
+                        .ok_or_else(|| {
+                            err(format!("{k} must be an integer >= 0, got {}", shape(v)))
+                        }),
                 }
             };
             let total = get("total_tokens")?;
@@ -789,8 +855,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"tokens": t.floor() as i64}))
         }
         "week_start" => {
+            field(input, "ts_ms")?;
             let ts = opt_int(input, "ts_ms", -62_167_219_200_000, 253_402_300_799_999)?
-                .ok_or_else(|| err("ts_ms required"))? as i128;
+                .ok_or_else(|| err("ts_ms: missing required field"))? as i128;
             let day = 86_400_000i128;
             let days = ts.div_euclid(day);
             let dow = (days + 4).rem_euclid(7);
@@ -799,7 +866,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         _ => Err(OrganelleError::not_found(format!(
             "unknown op {}",
-            brief(op)
+            echo(op)
         ))),
     }
 }
@@ -879,18 +946,18 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "ai-router".to_string(), codon: "ar".to_string(),
-        version: "1.0.0".to_string(), description: "Reference ai-router size selection/timeouts/efficiency ordering (free-stack ai-router.js port)".to_string(),
-        contracts: vec![Contract { op: "select_nvidia".to_string(), description: "Size-based NVIDIA model selection".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"messages":{"type":"array","items":{"type":"object"},"maxItems":100000},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000,"default":1024},"dense_override":{"type":"string","maxLength":4096}},"required":["messages"]}), mutation_class: None, required_capability: None },
-Contract { op: "timeout".to_string(), description: "Per-model attempt timeout".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"model":{"type":"string","maxLength":4096},"model_timeouts":{"type":"object","additionalProperties":{"type":"integer","minimum":1,"maximum":3600000}},"lane_timeout_ms":{"type":"integer","minimum":1,"maximum":3600000}},"required":["model"]}), mutation_class: None, required_capability: None },
-Contract { op: "efficiency".to_string(), description: "effScore + efficiency ordering of lanes/models".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"lanes":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"name":{"type":"string","maxLength":4096},"tier":{"type":"string","enum":["keyed","keyless","other"]},"priority":{"type":"number","minimum":0},"stats":{"type":"object","additionalProperties":false,"properties":{"latN":{"type":"number","minimum":0},"ok":{"type":"number","minimum":0},"fail":{"type":"number","minimum":0},"tokTotal":{"type":"number","minimum":0},"latTotalMs":{"type":"number","minimum":0}}}},"required":["name"]},"maxItems":100000}},"required":["lanes"]}), mutation_class: None, required_capability: None },
-Contract { op: "order_models".to_string(), description: "Cooldown/quota/efficiency model ordering".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"lane":{"type":"string","maxLength":4096},"models":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"cooldown":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"quota_down":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"stats":{"type":"object","additionalProperties":{"type":"object"}},"pick":{"type":"string","maxLength":4096}},"required":["lane","models"]}), mutation_class: None, required_capability: None },
-Contract { op: "free_catalog".to_string(), description: "OpenRouter free-model catalog filter".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"payload":{"type":"object","required":["data"],"properties":{"data":{"type":"array","items":{"type":"object"},"maxItems":100000}}}},"required":["payload"]}), mutation_class: None, required_capability: None },
-Contract { op: "pace".to_string(), description: "Token-bucket pacing take/left".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"name":{"type":"string","maxLength":4096},"now_ms":{"type":"integer","minimum":0},"state":{"type":"object","additionalProperties":false,"properties":{"tokens":{"type":"number","minimum":0},"updated":{"type":"integer","minimum":0}}}},"required":["name","now_ms"]}), mutation_class: None, required_capability: None },
-Contract { op: "classify_sig".to_string(), description: "Failure signature classification".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"msg":{"type":"string","maxLength":1000000}},"required":["msg"]}), mutation_class: None, required_capability: None },
-Contract { op: "pin".to_string(), description: "Explicit model pin parsing".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"model":{"type":"string","maxLength":4096},"lanes":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"required":["model","lanes"]}), mutation_class: None, required_capability: None },
-Contract { op: "validate_kv_lane".to_string(), description: "KV lane record validation".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"kv":{"type":"object"}},"required":["kv"]}), mutation_class: None, required_capability: None },
-Contract { op: "tokens_of".to_string(), description: "Usage token extraction".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"data":{"type":"object"}},"required":["data"]}), mutation_class: None, required_capability: None },
-Contract { op: "week_start".to_string(), description: "Monday 00:00 UTC week start".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"ts_ms":{"type":"integer","minimum":-62167219200000i64,"maximum":253402300799999i64}},"required":["ts_ms"]}), mutation_class: None, required_capability: None }],
+        version: "1.0.0".to_string(), description: "Reference ai-router size selection/timeouts/efficiency ordering (free-stack ai-router.js port); models unique non-blank unpadded <=4096 no invisible/control; max_tokens integer in [1, 1000000]; usage tokens integer >= 0; lane_timeout_ms integer in [1, 3600000]".to_string(),
+        contracts: vec![Contract { op: "select_nvidia".to_string(), description: "Size-based NVIDIA model selection".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"messages":{"type":"array","items":{"type":"object"},"maxItems":100000},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000,"default":1024},"dense_override":{"type":"string","maxLength":4096}},"required":["messages"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "timeout".to_string(), description: "Per-model attempt timeout".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"model":{"type":"string","maxLength":4096},"model_timeouts":{"type":"object","additionalProperties":{"type":"integer","minimum":1,"maximum":3600000}},"lane_timeout_ms":{"type":"integer","minimum":1,"maximum":3600000}},"required":["model"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "efficiency".to_string(), description: "effScore + efficiency ordering of lanes/models".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"lanes":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"name":{"type":"string","maxLength":4096},"tier":{"type":"string","enum":["keyed","keyless","other"]},"priority":{"type":"number","minimum":0},"stats":{"type":"object","additionalProperties":false,"properties":{"latN":{"type":"number","minimum":0},"ok":{"type":"number","minimum":0},"fail":{"type":"number","minimum":0},"tokTotal":{"type":"number","minimum":0},"latTotalMs":{"type":"number","minimum":0}}}},"required":["name"]},"maxItems":100000}},"required":["lanes"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "order_models".to_string(), description: "Cooldown/quota/efficiency model ordering".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"lane":{"type":"string","maxLength":4096},"models":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"cooldown":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"quota_down":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"stats":{"type":"object","additionalProperties":{"type":"object"}},"pick":{"type":"string","maxLength":4096}},"required":["lane","models"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "free_catalog".to_string(), description: "OpenRouter free-model catalog filter".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"payload":{"type":"object","required":["data"],"properties":{"data":{"type":"array","items":{"type":"object"},"maxItems":100000}}}},"required":["payload"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "pace".to_string(), description: "Token-bucket pacing take/left".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"name":{"type":"string","maxLength":4096},"now_ms":{"type":"integer","minimum":0},"state":{"type":"object","additionalProperties":false,"properties":{"tokens":{"type":"number","minimum":0},"updated":{"type":"integer","minimum":0}}}},"required":["name","now_ms"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "classify_sig".to_string(), description: "Failure signature classification".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"msg":{"type":"string","maxLength":1000000}},"required":["msg"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "pin".to_string(), description: "Explicit model pin parsing".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"model":{"type":"string","maxLength":4096},"lanes":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"required":["model","lanes"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "validate_kv_lane".to_string(), description: "KV lane record validation".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"kv":{"type":"object"}},"required":["kv"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "tokens_of".to_string(), description: "Usage token extraction".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"data":{"type":"object"}},"required":["data"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "week_start".to_string(), description: "Monday 00:00 UTC week start".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"ts_ms":{"type":"integer","minimum":-62167219200000i64,"maximum":253402300799999i64}},"required":["ts_ms"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

@@ -13,13 +13,59 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave153: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave153: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -61,7 +107,8 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact_f64(v).ok_or_else(|| err(format!("{key} must be a finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -90,22 +137,26 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    str_list_named(v, "value")
+}
+fn str_list_named(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
-        .ok_or_else(|| err("string array required"))?
+        .ok_or_else(|| err(format!("{key} must be an array, got {}", shape(v))))?
         .iter()
-        .map(|x| {
+        .enumerate()
+        .map(|(i, x)| {
             x.as_str()
                 .map(String::from)
-                .ok_or_else(|| err("string array required"))
+                .ok_or_else(|| err(format!("{key}[{i}] must be a string, got {}", shape(x))))
         })
         .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
@@ -252,29 +303,20 @@ fn opt_prob(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleErro
     prob(num_or(input, key, default)?, key)
 }
 fn req_nonblank<'a>(input: &'a Value, key: &str) -> Result<&'a str, OrganelleError> {
-    match input.get(key).and_then(|v| v.as_str()) {
+    let v = field(input, key)?;
+    match v.as_str() {
         Some(s)
             if !s.is_empty()
                 && s.trim() == s
                 && s.len() <= 4096
-                && !s.chars().any(|ch| {
-                    ch.is_control()
-                        || matches!(
-                            ch,
-                            '\u{00ad}'
-                                | '\u{061c}'
-                                | '\u{180e}'
-                                | '\u{200b}'
-                                | '\u{200e}'
-                                | '\u{200f}'
-                                | '\u{202a}'
-                                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                        )
-                }) =>
+                && !s.chars().any(is_invisible) =>
         {
             Ok(s)
         }
-        _ => Err(err(format!("{key} required (non-blank string)"))),
+        Some(_) => Err(err(format!(
+            "{key} must be a non-blank unpadded string, no invisible/control"
+        ))),
+        None => Err(err(format!("{key} must be a string, got {}", shape(v)))),
     }
 }
 fn damper_params(input: &Value) -> Result<(f64, f64), OrganelleError> {
@@ -309,7 +351,7 @@ fn shannon(counts: &[usize]) -> f64 {
         .iter()
         .map(|&c| {
             let p = c as f64 / total as f64;
-            p * (p + 1e-12).ln()
+            p * p.ln() // Wave153: (p+1e-12) fudge made single-family entropy negative
         })
         .sum::<f64>()
 }
@@ -379,9 +421,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "weights" => {
             check_fields(input, &["classifications"])?;
-            let raw_classes = input["classifications"]
-                .as_array()
-                .ok_or_else(|| err("string array required"))?;
+            let classes_v = field(input, "classifications")?;
+            let raw_classes = classes_v.as_array().ok_or_else(|| {
+                err(format!(
+                    "classifications must be an array, got {}",
+                    shape(classes_v)
+                ))
+            })?;
             if raw_classes.len() > 100_000
                 || raw_classes
                     .iter()
@@ -392,25 +438,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             {
                 return Err(err("classifications exceeds count/total-char budget"));
             }
-            let classes = str_list(&input["classifications"])?;
+            let classes = str_list_named(classes_v, "classifications")?;
             if classes.iter().any(|c| {
-                c.is_empty()
-                    || c.trim() != c
-                    || c.len() > 4096
-                    || c.chars().any(|ch| {
-                        ch.is_control()
-                            || matches!(
-                                ch,
-                                '\u{00ad}'
-                                    | '\u{061c}'
-                                    | '\u{180e}'
-                                    | '\u{200b}'
-                                    | '\u{200e}'
-                                    | '\u{200f}'
-                                    | '\u{202a}'
-                                    ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                            )
-                    })
+                c.is_empty() || c.trim() != c || c.len() > 4096 || c.chars().any(is_invisible)
             }) {
                 return Err(err("classifications must be non-blank unpadded strings"));
             }
@@ -474,10 +504,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "alpha",
                 ],
             )?;
-            let hyp = &input["hypothesis"];
-            let ev = &input["evidence"];
-            if !hyp.is_object() || !ev.is_object() {
-                return Err(err("hypothesis and evidence objects required"));
+            let hyp = field(input, "hypothesis")?;
+            let ev = field(input, "evidence")?;
+            if !hyp.is_object() {
+                return Err(err(format!(
+                    "hypothesis must be an object, got {}",
+                    shape(hyp)
+                )));
+            }
+            if !ev.is_object() {
+                return Err(err(format!(
+                    "evidence must be an object, got {}",
+                    shape(ev)
+                )));
             }
             check_fields(hyp, &["id", "prior", "posterior", "evidence_ids"])?;
             check_fields(ev, &["id", "classification", "text"])?;
@@ -487,7 +526,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let ids = match hyp.get("evidence_ids") {
                 None => Vec::new(),
                 Some(v) => {
-                    let ids = str_list(v)?;
+                    let ids = str_list_named(v, "evidence_ids")?;
                     if ids.len() > 100_000 {
                         return Err(err("evidence_ids exceeds 100000"));
                     }
@@ -496,20 +535,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         if id.is_empty()
                             || id.trim() != id
                             || id.len() > 4096
-                            || id.chars().any(|ch| {
-                                ch.is_control()
-                                    || matches!(
-                                        ch,
-                                        '\u{00ad}'
-                                            | '\u{061c}'
-                                            | '\u{180e}'
-                                            | '\u{200b}'
-                                            | '\u{200e}'
-                                            | '\u{200f}'
-                                            | '\u{202a}'
-                                            ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                                    )
-                            })
+                            || id.chars().any(is_invisible)
                             || !seen.insert(id.clone())
                         {
                             return Err(err("evidence_ids must be unique non-blank strings"));
@@ -523,14 +549,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("evidence id already recorded"));
             }
             let ev_class = req_nonblank(ev, "classification")?;
-            let ev_text = ev["text"]
+            let ev_text_v = field(ev, "text")?;
+            let ev_text = ev_text_v
                 .as_str()
-                .ok_or_else(|| err("evidence.text required (string)"))?;
+                .ok_or_else(|| err(format!("text must be a string, got {}", shape(ev_text_v))))?;
             check_text(ev_text)?;
-            let class_weights = &input["class_weights"];
-            let weights_obj = class_weights
-                .as_object()
-                .ok_or_else(|| err("class_weights required (object)"))?;
+            let class_weights = field(input, "class_weights")?;
+            let weights_obj = class_weights.as_object().ok_or_else(|| {
+                err(format!(
+                    "class_weights must be an object, got {}",
+                    shape(class_weights)
+                ))
+            })?;
             if weights_obj.len() > 100_000 {
                 return Err(err("class_weights exceeds 100000"));
             }
@@ -538,24 +568,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("evidence classification missing from class_weights"));
             }
             for (k, v) in weights_obj {
-                if k.is_empty()
-                    || k.trim() != k
-                    || k.len() > 4096
-                    || k.chars().any(|ch| {
-                        ch.is_control()
-                            || matches!(
-                                ch,
-                                '\u{00ad}'
-                                    | '\u{061c}'
-                                    | '\u{180e}'
-                                    | '\u{200b}'
-                                    | '\u{200e}'
-                                    | '\u{200f}'
-                                    | '\u{202a}'
-                                    ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                            )
-                    })
-                {
+                if k.is_empty() || k.trim() != k || k.len() > 4096 || k.chars().any(is_invisible) {
                     return Err(err("class_weights keys must be non-blank unpadded"));
                 }
                 let w = v
@@ -594,9 +607,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 ],
             )?;
             let hypothesis_id = req_nonblank(input, "hypothesis_id")?;
-            let mut evs = input["evidences"]
+            let evs_v = field(input, "evidences")?;
+            let mut evs = evs_v
                 .as_array()
-                .ok_or_else(|| err("evidences required"))?
+                .ok_or_else(|| err(format!("evidences must be an array, got {}", shape(evs_v))))?
                 .clone();
             if evs.is_empty() || evs.len() > 10_000 {
                 return Err(err("evidences must have 1..=10000 entries"));
@@ -616,9 +630,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // Validate every evidence before sorting: mistyped timestamps
             // previously sorted as t=0 and blank ids were recorded.
             let mut seen_ids = std::collections::HashSet::new();
-            for ev in &evs {
+            for (ei, ev) in evs.iter().enumerate() {
                 if !ev.is_object() {
-                    return Err(err("evidences entries must be objects"));
+                    return Err(err(format!(
+                        "evidences[{ei}] must be an object, got {}",
+                        shape(ev)
+                    )));
                 }
                 check_fields(ev, &["id", "classification", "text", "timestamp"])?;
                 let id = req_nonblank(ev, "id")?;
@@ -626,9 +643,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("evidence ids must be unique"));
                 }
                 req_nonblank(ev, "classification")?;
-                match ev["text"].as_str() {
+                let text_v = field(ev, "text")?;
+                match text_v.as_str() {
                     Some(t) => check_text(t)?,
-                    None => return Err(err("evidence.text required (string)")),
+                    None => {
+                        return Err(err(format!("text must be a string, got {}", shape(text_v))))
+                    }
                 }
                 nonneg(num(ev, "timestamp")?, "timestamp")?;
             }
@@ -716,7 +736,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"id": hypothesis_id,
                 "prior": nz(prior), "posterior": nz(posterior), "evidence_ids": ids}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -727,49 +750,49 @@ pub fn manifest() -> OrganelleManifest {
         codon: "ed".to_string(),
         version: "1.0.0".to_string(),
         description:
-            "Reference entropic Bayes damper organelle (ALGOS entropic_bayes_damper.py port)"
+            "Reference entropic Bayes damper organelle (ALGOS entropic_bayes_damper.py port); text <=1000000 chars; lam in [0,1]; alpha finite >= 0; evidence_ids unique non-blank"
                 .to_string(),
         contracts: vec![
             Contract {
                 op: "features".to_string(),
                 description: "Regex feature-family counts + entropies".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000}},"required":["text"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "weights".to_string(),
                 description: "Classification weights".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"classifications":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"required":["classifications"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "pruning".to_string(),
                 description: "Decreasing pruning probability".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"t":{"type":"number","minimum":0},"lam":{"type":"number","minimum":0,"maximum":1,"default":0.9},"alpha":{"type":"number","minimum":0,"default":0.05}},"required":["t"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "hybrid_likelihood".to_string(),
                 description: "Entropy-damped likelihood".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"raw_likelihood":{"type":"number","minimum":0},"t":{"type":"number","minimum":0},"classification_weight":{"type":"number","minimum":0,"maximum":1,"default":0},"entropy_factor":{"type":"number","minimum":0,"maximum":1,"default":0},"lam":{"type":"number","minimum":0,"maximum":1,"default":0.9},"alpha":{"type":"number","minimum":0,"default":0.05}},"required":["raw_likelihood","t"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "update".to_string(),
                 description: "Bayesian update with damped likelihood".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"hypothesis":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","maxLength":4096},"prior":{"type":"number","minimum":0,"maximum":1},"posterior":{"type":"number","minimum":0,"maximum":1,"default":0},"evidence_ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"required":["id","prior"]},"evidence":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","maxLength":4096},"classification":{"type":"string","maxLength":4096},"text":{"type":"string","maxLength":1000000}},"required":["id","classification","text"]},"raw_likelihood":{"type":"number","minimum":0},"t":{"type":"number","minimum":0},"class_weights":{"type":"object","additionalProperties":{"type":"number","minimum":0,"maximum":1}},"lam":{"type":"number","minimum":0,"maximum":1,"default":0.9},"alpha":{"type":"number","minimum":0,"default":0.05}},"required":["hypothesis","evidence","raw_likelihood","t","class_weights"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "sequence".to_string(),
                 description: "Process evidence sequence (int seed)".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"evidences":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","maxLength":4096},"classification":{"type":"string","maxLength":4096},"text":{"type":"string","maxLength":1000000},"timestamp":{"type":"number","minimum":0}},"required":["id","classification","text","timestamp"]},"maxItems":10000},"hypothesis_id":{"type":"string","maxLength":4096},"prior":{"type":"number","minimum":0,"maximum":1,"default":0.5},"lam":{"type":"number","minimum":0,"maximum":1,"default":0.9},"alpha":{"type":"number","minimum":0,"default":0.05},"raw_likelihoods":{"type":"array","items":{"type":"number","minimum":0},"maxItems":10000},"seed":{"type":"integer"}},"required":["evidences","hypothesis_id"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

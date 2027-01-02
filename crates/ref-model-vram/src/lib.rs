@@ -11,6 +11,49 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave153: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave153: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -82,12 +125,15 @@ fn sha256_hex(b: &[u8]) -> String {
 // bools, nulls, negatives, and absurd magnitudes are rejected.
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input object required"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -96,24 +142,13 @@ fn clean_str(s: &str) -> bool {
     !s.trim().is_empty() && s.trim() == s
 }
 fn identity_ok(s: &str) -> bool {
-    clean_str(s)
-        && s.chars().count() <= 4096
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                )
-        })
+    clean_str(s) && s.chars().count() <= 4096 && !s.chars().any(is_invisible)
 }
 const MAX_MB: i64 = 1_000_000_000_000;
 fn pint(v: &Value, d: i64) -> Result<i64, OrganelleError> {
+    pint_named(v, d, "MB value")
+}
+fn pint_named(v: &Value, d: i64, key: &str) -> Result<i64, OrganelleError> {
     let _ = d;
     let n = match v.as_i64() {
         Some(n) => n,
@@ -129,18 +164,23 @@ fn pint(v: &Value, d: i64) -> Result<i64, OrganelleError> {
             }
         }) {
             Some(n) => n,
-            None => return Err(err("integer MB value required")),
+            None => {
+                return Err(err(format!(
+                    "{key} must be an integer MB value, got {}",
+                    shape(v)
+                )))
+            }
         },
     };
     if !(0..=MAX_MB).contains(&n) {
-        return Err(err("MB value out of range"));
+        return Err(err(format!("{key} MB value out of range")));
     }
     Ok(n)
 }
 fn pint_field(p: &Value, key: &str, d: i64) -> Result<i64, OrganelleError> {
     match p.get(key) {
         None => Ok(d),
-        Some(v) => pint(v, d),
+        Some(v) => pint_named(v, d, key),
     }
 }
 fn bool_field(p: &Value, key: &str) -> Result<bool, OrganelleError> {
@@ -148,7 +188,7 @@ fn bool_field(p: &Value, key: &str) -> Result<bool, OrganelleError> {
         None => Ok(false),
         Some(v) => v
             .as_bool()
-            .ok_or_else(|| err(format!("{key} must be a boolean"))),
+            .ok_or_else(|| err(format!("{key} must be a boolean, got {}", shape(v)))),
     }
 }
 fn str_field(p: &Value, key: &str) -> Result<Option<String>, OrganelleError> {
@@ -158,7 +198,12 @@ fn str_field(p: &Value, key: &str) -> Result<Option<String>, OrganelleError> {
             .as_str()
             .filter(|t| identity_ok(t))
             .map(|t| Some(t.to_string()))
-            .ok_or_else(|| err(format!("{key} must be a non-blank unpadded string"))),
+            .ok_or_else(|| {
+                err(format!(
+                    "{key} must be a non-blank unpadded string, no invisible/control, got {}",
+                    shape(v)
+                ))
+            }),
     }
 }
 fn has_mtime(p: &Value, s: &Value) -> Result<bool, OrganelleError> {
@@ -213,10 +258,13 @@ fn validate_manifests(manifests: &[Value]) -> Result<(), OrganelleError> {
     let mut seen = std::collections::HashSet::new();
     let mut seen_sha = std::collections::HashSet::new();
     let (mut total_chars, mut total_paths) = (0usize, 0usize);
-    for m in manifests {
-        let obj = m
-            .as_object()
-            .ok_or_else(|| err("each manifest must be an object"))?;
+    for (mi, m) in manifests.iter().enumerate() {
+        let obj = m.as_object().ok_or_else(|| {
+            err(format!(
+                "manifests[{mi}] must be an object, got {}",
+                shape(m)
+            ))
+        })?;
         check_fields(
             m,
             &[
@@ -227,17 +275,21 @@ fn validate_manifests(manifests: &[Value]) -> Result<(), OrganelleError> {
                 "source_sha256",
             ],
         )?;
-        let id = obj
+        let id_v = obj
             .get("adapter_id")
-            .and_then(|v| v.as_str())
-            .filter(|t| identity_ok(t))
-            .ok_or_else(|| err("each manifest requires a non-blank unpadded adapter_id"))?;
+            .ok_or_else(|| err("adapter_id: missing required field"))?;
+        let id = id_v.as_str().filter(|t| identity_ok(t)).ok_or_else(|| {
+            err(format!(
+                "adapter_id must be a non-blank unpadded string, no invisible/control, got {}",
+                shape(id_v)
+            ))
+        })?;
         total_chars += id.chars().count();
         if !seen.insert(id.to_string()) {
             return Err(err("duplicate manifest adapter_id"));
         }
         if let Some(v) = obj.get("expected_vram_mb") {
-            pint(v, 128)?;
+            pint_named(v, 128, "expected_vram_mb")?;
         }
         if let Some(v) = obj.get("hot_swap_ready") {
             v.as_bool()
@@ -428,30 +480,34 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         op,
         "plan" | "dual_engine" | "select_adapters" | "token_ceiling"
     ) {
-        return Err(OrganelleError::not_found("unknown op"));
+        return Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        )));
     }
     check_fields(input, &["payload", "state", "manifests"])?;
-    let p = input
-        .get("payload")
-        .filter(|v| v.is_object())
-        .ok_or_else(|| err("payload object required"))?;
+    let p_v = field(input, "payload")?;
+    let p = p_v
+        .as_object()
+        .map(|_| p_v)
+        .ok_or_else(|| err(format!("payload must be an object, got {}", shape(p_v))))?;
     let empty = Value::Object(Default::default());
     let s = match input.get("state") {
         None => &empty,
         Some(v) if v.is_object() => v,
-        Some(_) => return Err(err("state must be an object")),
+        Some(v) => return Err(err(format!("state must be an object, got {}", shape(v)))),
     };
     let empty_manifests: Vec<Value> = Vec::new();
     let manifests: &[Value] = match input.get("manifests") {
         None => {
             if op == "select_adapters" {
-                return Err(err("manifests array required"));
+                return Err(err("manifests: missing required field"));
             }
             &empty_manifests
         }
         Some(v) => v
             .as_array()
-            .ok_or_else(|| err("manifests must be an array"))?,
+            .ok_or_else(|| err(format!("manifests must be an array, got {}", shape(v))))?,
     };
     let (payload_fields, state_fields): (&[&str], &[&str]) = match op {
         "token_ceiling" => (&["tags", "tag", "labels"], &["tags", "tag", "labels"]),
@@ -509,11 +565,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             {"adapters": select(p, s, manifests)?})),
         "dual_engine" => {
             let gpu_total = pint_field(p, "gpu_total_mb", 0)?;
-            let budget = pint_field(p, "budget_vram_mb", 4096)?.min(if gpu_total > 0 {
-                gpu_total
+            // Wave153: explicit budget >4096 was silently capped to
+            // 4096 when gpu_total_mb was absent (plan honors it).
+            let budget_raw = pint_field(p, "budget_vram_mb", 4096)?;
+            let budget = if gpu_total > 0 {
+                budget_raw.min(gpu_total)
             } else {
-                4096
-            });
+                budget_raw
+            };
             let resident = 1250 + 1200;
             let headroom = (budget - resident - 512).max(0);
             Ok(serde_json::json!({
@@ -642,7 +701,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "headroom_after_attached_mb": max_res - used,
                 "slots": slots, "lora_context_token_ceiling": ceiling(p, s)?}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -653,35 +715,35 @@ pub fn manifest() -> OrganelleManifest {
         codon: "vm".to_string(),
         version: "1.0.0".to_string(),
         description:
-            "Reference model VRAM LoRA preemption planner kernels (model_vram_scheduler.py port)"
+            "Reference model VRAM LoRA preemption planner kernels (model_vram_scheduler.py port); payload object required; budget_vram_mb integer MB in [0, 1000000000000]; adapter_id non-blank unpadded <=4096 no invisible/control; dual_engine budget capped only by gpu_total_mb"
                 .to_string(),
         contracts: vec![
             Contract {
                 op: "plan".to_string(),
                 description: "VRAM slot plan allow/defer/reject (GPU caller-supplied)".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["adapter_id"],"properties":{"adapter_id":{"type":"string","minLength":1,"maxLength":4096},"expected_vram_mb":{},"hot_swap_ready":{"type":"boolean"},"adapter_gguf_paths":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096}},"source_sha256":{"type":"string","minLength":1,"maxLength":4096}}},"maxItems":100000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "dual_engine".to_string(),
                 description: "Dual-engine residency envelope".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["adapter_id"],"properties":{"adapter_id":{"type":"string","minLength":1,"maxLength":4096},"expected_vram_mb":{},"hot_swap_ready":{"type":"boolean"},"adapter_gguf_paths":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096}},"source_sha256":{"type":"string","minLength":1,"maxLength":4096}}},"maxItems":100000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "select_adapters".to_string(),
                 description: "Select adapters from caller-supplied manifests".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload", "manifests"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["adapter_id"],"properties":{"adapter_id":{"type":"string","minLength":1,"maxLength":4096},"expected_vram_mb":{},"hot_swap_ready":{"type":"boolean"},"adapter_gguf_paths":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096}},"source_sha256":{"type":"string","minLength":1,"maxLength":4096}}},"maxItems":100000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "token_ceiling".to_string(),
                 description: "LoRA context token ceiling".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["adapter_id"],"properties":{"adapter_id":{"type":"string","minLength":1,"maxLength":4096},"expected_vram_mb":{},"hot_swap_ready":{"type":"boolean"},"adapter_gguf_paths":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096}},"source_sha256":{"type":"string","minLength":1,"maxLength":4096}}},"maxItems":100000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

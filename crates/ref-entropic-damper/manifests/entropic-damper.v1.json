@@ -22,6 +22,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "features"
     },
     {
@@ -43,6 +44,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "weights"
     },
     {
@@ -71,6 +73,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "pruning"
     },
     {
@@ -116,6 +119,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "hybrid_likelihood"
     },
     {
@@ -216,6 +220,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "update"
     },
     {
@@ -294,10 +299,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "sequence"
     }
   ],
-  "description": "Reference entropic Bayes damper organelle (ALGOS entropic_bayes_damper.py port)",
+  "description": "Reference entropic Bayes damper organelle (ALGOS entropic_bayes_damper.py port); text <=1000000 chars; lam in [0,1]; alpha finite >= 0; evidence_ids unique non-blank",
   "name": "entropic-damper",
   "receipt_policy": {
     "algorithm": "sha256",

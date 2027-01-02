@@ -122,25 +122,53 @@ pub struct DiscoveryReport {
 // ---------------------------------------------------------------------------
 
 fn brief(s: &str) -> String {
-    s.chars().take(64).collect()
+    echo(s)
 }
 fn clean_identity(s: &str) -> bool {
-    !s.trim().is_empty()
-        && s.trim() == s
-        && s.len() <= 4096
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                )
-        })
+    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(is_invisible)
+}
+
+/// Wave153: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave153: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input.get(key).ok_or_else(|| {
+        OrganelleError::new("invalid_input", format!("{key}: missing required field"))
+    })
 }
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -624,6 +652,41 @@ pub fn verify_advertisement(v: &Value) -> Result<SignedAdvertisement, String> {
     }
     organelle_manifest::validate_manifest_json(&manifest_v)
         .map_err(|e| format!("embedded manifest invalid: {} error(s)", e.len()))?;
+    // Wave153: accelerator_probes was entirely unvalidated; a signed
+    // advertisement could carry junk in the probe log.
+    let probes = obj
+        .get("accelerator_probes")
+        .and_then(|p| p.as_array())
+        .ok_or("accelerator_probes must be an array")?;
+    if probes.len() > 10_000 {
+        return Err("accelerator_probes too long".into());
+    }
+    let mut probe_keys = std::collections::HashSet::new();
+    for p in probes {
+        let po = p
+            .as_object()
+            .ok_or("accelerator_probes entries must be objects")?;
+        const PROBE: [&str; 3] = ["probe", "target", "found"];
+        if po.len() != PROBE.len() || po.keys().any(|k| !PROBE.contains(&k.as_str())) {
+            return Err("accelerator_probes entries must be exactly probe/target/found".into());
+        }
+        let probe = po
+            .get("probe")
+            .and_then(|v| v.as_str())
+            .filter(|v| clean_identity(v))
+            .ok_or("accelerator_probes probe must be a clean string")?;
+        let target = po
+            .get("target")
+            .and_then(|v| v.as_str())
+            .filter(|v| clean_identity(v))
+            .ok_or("accelerator_probes target must be a clean string")?;
+        if po.get("found").and_then(|v| v.as_bool()).is_none() {
+            return Err("accelerator_probes found must be a boolean".into());
+        }
+        if !probe_keys.insert((probe.to_string(), target.to_string())) {
+            return Err("accelerator_probes entries must be unique".into());
+        }
+    }
     let mut ids = std::collections::HashSet::new();
     for d in &devices {
         if !clean_identity(&d.id) || !clean_identity(&d.name) || !ids.insert(d.id.as_str()) {
@@ -673,13 +736,13 @@ fn manifest() -> OrganelleManifest {
         name: "device-discovery".to_string(),
         codon: "dd".to_string(),
         version: "1.0.0".to_string(),
-        description: "compute-device discovery: enumerate local CPU/accelerator devices and emit a signed, exportable capability advertisement file (OPERATION MITOCHONDRIA PREP 5.1)".to_string(),
+        description: "compute-device discovery: enumerate local CPU/accelerator devices and emit a signed, exportable capability advertisement file (OPERATION MITOCHONDRIA PREP 5.1); kind cpu|gpu; path non-blank unpadded <=4096 no invisible/control; accelerator_probes exact probe/target/found entries".to_string(),
         contracts: vec![
             Contract {
                 op: "discover".to_string(),
                 description: "enumerate local compute devices (CPU always; accelerators only when enumerable) with measured capabilities and the accelerator probe log".to_string(),
                 input_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -689,7 +752,7 @@ fn manifest() -> OrganelleManifest {
                     "type": "object", "additionalProperties": false, "required": ["kind"],
                     "properties": {"kind": {"type": "string", "enum": ["cpu", "gpu"]}}
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -764,18 +827,21 @@ impl Organelle for DeviceDiscovery {
             _ => {
                 return Err(OrganelleError::not_found(format!(
                     "unknown op {}",
-                    brief(op)
+                    echo(op)
                 )))
             }
         };
-        let obj = input
-            .as_object()
-            .ok_or_else(|| OrganelleError::new("invalid_input", "input must be an object"))?;
+        let obj = input.as_object().ok_or_else(|| {
+            OrganelleError::new(
+                "invalid_input",
+                format!("input must be an object, got {}", shape(&input)),
+            )
+        })?;
         for k in obj.keys() {
             if !allowed.contains(&k.as_str()) {
                 return Err(OrganelleError::new(
                     "invalid_input",
-                    format!("unknown field {}", brief(k)),
+                    format!("unknown field {}", echo(k)),
                 ));
             }
         }
@@ -786,11 +852,20 @@ impl Organelle for DeviceDiscovery {
                     .map_err(|e| OrganelleError::failed(format!("serialize discovery report: {e}")))
             }
             "request_device" => {
-                let kind_s = input["kind"].as_str().unwrap_or("");
+                let kind_v = field(&input, "kind")?;
+                let kind_s = kind_v.as_str().ok_or_else(|| {
+                    OrganelleError::new(
+                        "invalid_input",
+                        format!("kind must be a string, got {}", shape(kind_v)),
+                    )
+                })?;
                 let kind = DeviceKind::parse(kind_s).ok_or_else(|| {
                     OrganelleError::new(
                         "invalid_input",
-                        format!("kind must be \"cpu\" or \"gpu\", got {:?}", brief(kind_s)),
+                        format!(
+                            "kind must be \"cpu\" or \"gpu\" (no invisible/control), got {}",
+                            echo(kind_s)
+                        ),
                     )
                 })?;
                 let report = discover();
@@ -801,15 +876,19 @@ impl Organelle for DeviceDiscovery {
             "advertise" => {
                 // Path validated before the signer check so mistypes are
                 // not masked by the no-signer denial.
-                let path = input["path"]
-                    .as_str()
-                    .filter(|s| clean_identity(s))
-                    .ok_or_else(|| {
-                        OrganelleError::new(
-                            "invalid_input",
-                            "advertise requires a clean non-empty \"path\" <= 4096 chars",
-                        )
-                    })?;
+                let path_v = field(&input, "path")?;
+                let path = path_v.as_str().ok_or_else(|| {
+                    OrganelleError::new(
+                        "invalid_input",
+                        format!("path must be a string, got {}", shape(path_v)),
+                    )
+                })?;
+                if !clean_identity(path) {
+                    return Err(OrganelleError::new(
+                        "invalid_input",
+                        "path must be non-blank unpadded <=4096, no invisible/control",
+                    ));
+                }
                 let (keystore, role) = self.signer.as_ref().ok_or_else(|| {
                     OrganelleError::denied(
                         "no signing keystore configured (construct via organelle_with_signer)",

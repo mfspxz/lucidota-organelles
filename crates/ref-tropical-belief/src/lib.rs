@@ -13,13 +13,59 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave153: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave153: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -36,21 +82,11 @@ fn clean_name(name: &str) -> Result<(), OrganelleError> {
         || name.trim() != name
         || name.contains('|')
         || name.len() > 4096
-        || name.chars().any(|ch| {
-            ch.is_control()
-                || matches!(
-                    ch,
-                    '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                )
-        })
+        || name.chars().any(is_invisible)
     {
-        return Err(err("node names must be non-blank, unpadded, without '|'"));
+        return Err(err(
+            "node names must be non-blank, unpadded, without '|', no invisible/control",
+        ));
     }
     Ok(())
 }
@@ -83,15 +119,27 @@ fn exact_f64(v: &Value) -> Option<f64> {
     v.as_f64().filter(|f| f.is_finite())
 }
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    f64_list_named(v, "value")
+}
+fn f64_list_named(v: &Value, key: &str) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
-        .ok_or_else(|| err("number array required"))?
+        .ok_or_else(|| err(format!("{key} must be an array, got {}", shape(v))))?
         .iter()
-        .map(|x| exact_f64(x).ok_or_else(|| err("finite numbers required")))
+        .enumerate()
+        .map(|(i, x)| {
+            exact_f64(x).ok_or_else(|| {
+                err(format!(
+                    "{key}[{i}] must be a finite number, got {}",
+                    shape(x)
+                ))
+            })
+        })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact_f64(v).ok_or_else(|| err(format!("{key} must be a finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -120,22 +168,26 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    str_list_named(v, "value")
+}
+fn str_list_named(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
-        .ok_or_else(|| err("string array required"))?
+        .ok_or_else(|| err(format!("{key} must be an array, got {}", shape(v))))?
         .iter()
-        .map(|x| {
+        .enumerate()
+        .map(|(i, x)| {
             x.as_str()
                 .map(String::from)
-                .ok_or_else(|| err("string array required"))
+                .ok_or_else(|| err(format!("{key}[{i}] must be a string, got {}", shape(x))))
         })
         .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
@@ -170,29 +222,41 @@ fn norm(a: &[f64]) -> f64 {
 
 use std::collections::BTreeMap;
 // -inf encoded as JSON null on input and output.
-fn f64_list_inf(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+fn f64_list_inf_named(v: &Value, key: &str) -> Result<Vec<f64>, OrganelleError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| err("number/null array required"))?;
+        .ok_or_else(|| err(format!("{key} must be an array, got {}", shape(v))))?;
     if arr.len() > 100_000 {
         return Err(err("array exceeds 100000 entries"));
     }
     arr.iter()
-        .map(|x| {
+        .enumerate()
+        .map(|(i, x)| {
             if x.is_null() {
                 Ok(f64::NEG_INFINITY)
             } else {
-                exact_f64(x).ok_or_else(|| err("number/null required"))
+                exact_f64(x).ok_or_else(|| {
+                    err(format!(
+                        "{key}[{i}] must be a finite number or null, got {}",
+                        shape(x)
+                    ))
+                })
             }
         })
         .collect()
 }
-fn matrix_inf(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let arr = v.as_array().ok_or_else(|| err("matrix required"))?;
+fn matrix_inf_named(v: &Value, key: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err(format!("{key} must be an array, got {}", shape(v))))?;
     if arr.len() > 512 {
         return Err(err("matrix exceeds 512 rows"));
     }
-    let m: Vec<Vec<f64>> = arr.iter().map(f64_list_inf).collect::<Result<_, _>>()?;
+    let m: Vec<Vec<f64>> = arr
+        .iter()
+        .enumerate()
+        .map(|(i, r)| f64_list_inf_named(r, &format!("{key}[{i}]")))
+        .collect::<Result<_, _>>()?;
     if m.iter().any(|r| r.len() > 512) {
         return Err(err("matrix exceeds 512 columns"));
     }
@@ -225,9 +289,10 @@ fn t_matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
 type NodePositions = BTreeMap<String, (f64, f64)>;
 
 fn nodes_of(input: &Value) -> Result<(Vec<String>, NodePositions), OrganelleError> {
-    let obj = input["nodes"]
+    let nodes_v = field(input, "nodes")?;
+    let obj = nodes_v
         .as_object()
-        .ok_or_else(|| err("nodes required (object)"))?;
+        .ok_or_else(|| err(format!("nodes must be an object, got {}", shape(nodes_v))))?;
     if obj.is_empty() || obj.len() > 512 {
         return Err(err("nodes must have 1..=512 entries"));
     }
@@ -241,7 +306,7 @@ fn nodes_of(input: &Value) -> Result<(Vec<String>, NodePositions), OrganelleErro
         nodes.insert(k.clone(), (p[0], p[1]));
     }
     let order = if input.get("node_order").is_some() {
-        let order = str_list(&input["node_order"])?;
+        let order = str_list_named(&input["node_order"], "node_order")?;
         let mut seen = std::collections::HashSet::new();
         for name in &order {
             clean_name(name)?;
@@ -259,16 +324,17 @@ fn nodes_of(input: &Value) -> Result<(Vec<String>, NodePositions), OrganelleErro
     Ok((order, nodes))
 }
 fn edges_of(input: &Value, nodes: &NodePositions) -> Result<Vec<(String, String)>, OrganelleError> {
-    let arr = input["edges"]
+    let edges_v = field(input, "edges")?;
+    let arr = edges_v
         .as_array()
-        .ok_or_else(|| err("edges required"))?;
+        .ok_or_else(|| err(format!("edges must be an array, got {}", shape(edges_v))))?;
     if arr.len() > 100_000 {
         return Err(err("edges exceeds 100000"));
     }
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for e in arr {
-        let p = str_list(e)?;
+    for (ei, e) in arr.iter().enumerate() {
+        let p = str_list_named(e, &format!("edges[{ei}]"))?;
         if p.len() != 2 {
             return Err(err("edges are [a, b]"));
         }
@@ -361,10 +427,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "t_ops" => {
             check_fields(input, &["A", "B", "coeffs", "x"])?;
-            let a = matrix_inf(&input["A"])?;
-            let b = matrix_inf(&input["B"])?;
-            let coeffs = f64_list_inf(&input["coeffs"])?;
-            let xs = f64_list_inf(&input["x"])?;
+            let a = matrix_inf_named(field(input, "A")?, "A")?;
+            let b = matrix_inf_named(field(input, "B")?, "B")?;
+            let coeffs = f64_list_inf_named(field(input, "coeffs")?, "coeffs")?;
+            let xs = f64_list_inf_named(field(input, "x")?, "x")?;
             if a.is_empty()
                 || a.iter().any(|r| r.is_empty() || r.len() != a[0].len())
                 || b.len() != a.len()
@@ -393,7 +459,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     coeffs
                         .iter()
                         .enumerate()
-                        .map(|(i, c)| c + i as f64 * x)
+                        // Wave153: 0 * -inf = NaN dropped the constant term.
+                        .map(|(i, c)| if i == 0 { *c } else { c + i as f64 * x })
                         .fold(f64::NEG_INFINITY, f64::max)
                 })
                 .collect();
@@ -462,8 +529,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 input,
                 &["prior", "likelihood", "false_positive", "log_vals"],
             )?;
-            let prior = f64_list(&input["prior"])?;
-            let likelihood = f64_list(&input["likelihood"])?;
+            let prior = f64_list_named(field(input, "prior")?, "prior")?;
+            let likelihood = f64_list_named(field(input, "likelihood")?, "likelihood")?;
             let fp = num(input, "false_positive")?;
             if prior.is_empty() || prior.len() != likelihood.len() || prior.len() > 100_000 {
                 return Err(err(
@@ -490,7 +557,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     c * c.ln()
                 })
                 .sum::<f64>();
-            let log_vals = f64_list_inf(&input["log_vals"])?;
+            let log_vals = f64_list_inf_named(field(input, "log_vals")?, "log_vals")?;
             if log_vals.is_empty() || log_vals.iter().all(|v| !v.is_finite()) {
                 return Err(err("log_vals must contain a finite value"));
             }
@@ -519,10 +586,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "tropical_bayes_log" => {
             check_fields(input, &["prior_log", "likelihood_log", "false_pos_log"])?;
             if input.get("false_pos_log").is_none() {
-                return Err(err("false_pos_log required (number or null)"));
+                return Err(err("false_pos_log: missing required field"));
             }
-            let prior = f64_list_inf(&input["prior_log"])?;
-            let likelihood = f64_list_inf(&input["likelihood_log"])?;
+            let prior = f64_list_inf_named(field(input, "prior_log")?, "prior_log")?;
+            let likelihood = f64_list_inf_named(field(input, "likelihood_log")?, "likelihood_log")?;
             if prior.is_empty() || prior.len() != likelihood.len() {
                 return Err(err(
                     "prior_log/likelihood_log must be non-empty, equal length",
@@ -573,9 +640,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let edges = edges_of(input, &nodes)?;
             let root = root_of(input, &nodes)?;
             if op == "propagation" {
-                let obj = input["init_log_belief"]
-                    .as_object()
-                    .ok_or_else(|| err("init_log_belief required (object)"))?;
+                let init_v = field(input, "init_log_belief")?;
+                let obj = init_v.as_object().ok_or_else(|| {
+                    err(format!(
+                        "init_log_belief must be an object, got {}",
+                        shape(init_v)
+                    ))
+                })?;
                 let mut init = BTreeMap::new();
                 for (k, v) in obj {
                     clean_name(k)?;
@@ -608,8 +679,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .collect();
                 return Ok(serde_json::json!({"belief_log": out}));
             }
-            let prior = f64_list(&input["prior"])?;
-            let likelihood = f64_list(&input["likelihood"])?;
+            let prior = f64_list_named(field(input, "prior")?, "prior")?;
+            let likelihood = f64_list_named(field(input, "likelihood")?, "likelihood")?;
             let fp = num(input, "false_positive")?;
             if prior.is_empty() || prior.len() != likelihood.len() || prior.len() > 100_000 {
                 return Err(err(
@@ -674,7 +745,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "node_scores": node_scores, "entropy": nz(entropy),
                 "expected_cost": nz(expected_cost)}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -684,49 +758,49 @@ pub fn manifest() -> OrganelleManifest {
         name: "tropical-belief".to_string(),
         codon: "mb".to_string(),
         version: "1.0.0".to_string(),
-        description: "Reference tropical MAP belief organelle (ALGOS tropical_map_belief.py port)"
+        description: "Reference tropical MAP belief organelle (ALGOS tropical_map_belief.py port); node names non-blank unpadded <=4096 no invisible/control; prior/likelihood in [0,1]; coeffs/x null=-inf; false_positive in [0,1]"
             .to_string(),
         contracts: vec![
             Contract {
                 op: "t_ops".to_string(),
                 description: "t_add/t_mul/t_matmul/t_polyval (null=-inf)".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"A":{"type":"array","items":{"type":"array","items":{},"maxItems":512},"maxItems":512},"B":{"type":"array","items":{"type":"array","items":{},"maxItems":512},"maxItems":512},"coeffs":{"type":"array","items":{},"maxItems":100000},"x":{"type":"array","items":{},"maxItems":100000}},"required":["A","B","coeffs","x"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "tree_metrics".to_string(),
                 description: "Adjacency, edge lengths, distances".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"nodes":{"type":"object","additionalProperties":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}},"edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","maxLength":4096}},"maxItems":100000},"root":{"type":"string","maxLength":4096},"node_order":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":512}},"required":["nodes","edges","root"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "bayes".to_string(),
                 description: "Marginal/update/entropy/log_to_prob".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"prior":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"maxItems":100000},"likelihood":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"maxItems":100000},"false_positive":{"type":"number","minimum":0,"maximum":1},"log_vals":{"type":"array","items":{},"maxItems":100000}},"required":["prior","likelihood","false_positive","log_vals"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "tropical_bayes_log".to_string(),
                 description: "Tropical Bayes update in log space".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"prior_log":{"type":"array","items":{},"maxItems":100000},"likelihood_log":{"type":"array","items":{},"maxItems":100000},"false_pos_log":{}},"required":["prior_log","likelihood_log","false_pos_log"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "propagation".to_string(),
                 description: "Tropical tree propagation".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"nodes":{"type":"object","additionalProperties":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}},"edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","maxLength":4096}},"maxItems":100000},"root":{"type":"string","maxLength":4096},"node_order":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":512},"init_log_belief":{"type":"object","additionalProperties":{}}},"required":["nodes","edges","root","init_log_belief"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "hybrid_score".to_string(),
                 description: "Hybrid decision score".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"nodes":{"type":"object","additionalProperties":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}},"edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","maxLength":4096}},"maxItems":100000},"root":{"type":"string","maxLength":4096},"node_order":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":512},"prior":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"maxItems":100000},"likelihood":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"maxItems":100000},"false_positive":{"type":"number","minimum":0,"maximum":1}},"required":["nodes","edges","root","prior","likelihood","false_positive"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

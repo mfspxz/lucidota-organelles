@@ -49,6 +49,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "t_ops"
     },
     {
@@ -100,6 +101,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "tree_metrics"
     },
     {
@@ -144,6 +146,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "bayes"
     },
     {
@@ -170,6 +173,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "tropical_bayes_log"
     },
     {
@@ -226,6 +230,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "propagation"
     },
     {
@@ -303,10 +308,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "hybrid_score"
     }
   ],
-  "description": "Reference tropical MAP belief organelle (ALGOS tropical_map_belief.py port)",
+  "description": "Reference tropical MAP belief organelle (ALGOS tropical_map_belief.py port); node names non-blank unpadded <=4096 no invisible/control; prior/likelihood in [0,1]; coeffs/x null=-inf; false_positive in [0,1]",
   "name": "tropical-belief",
   "receipt_policy": {
     "algorithm": "sha256",

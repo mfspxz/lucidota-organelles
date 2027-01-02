@@ -59,6 +59,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "plan"
     },
     {
@@ -113,6 +114,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "dual_engine"
     },
     {
@@ -168,6 +170,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "select_adapters"
     },
     {
@@ -222,10 +225,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "token_ceiling"
     }
   ],
-  "description": "Reference model VRAM LoRA preemption planner kernels (model_vram_scheduler.py port)",
+  "description": "Reference model VRAM LoRA preemption planner kernels (model_vram_scheduler.py port); payload object required; budget_vram_mb integer MB in [0, 1000000000000]; adapter_id non-blank unpadded <=4096 no invisible/control; dual_engine budget capped only by gpu_total_mb",
   "name": "model-vram",
   "receipt_policy": {
     "algorithm": "sha256",

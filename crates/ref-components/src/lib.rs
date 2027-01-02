@@ -10,26 +10,51 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
-fn brief(s: &str) -> String {
-    s.chars().take(64).collect()
+
+/// Wave153: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave153: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 fn clean_identity(s: &str) -> bool {
-    !s.trim().is_empty()
-        && s.trim() == s
-        && s.len() <= 4096
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                )
-        })
+    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(is_invisible)
 }
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
@@ -76,33 +101,56 @@ impl Graph {
     }
 }
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {}", brief(k))));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
 }
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
-    let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
+    let n_v = field(input, "n")?;
+    let n = n_v.as_u64().ok_or_else(|| {
+        err(format!(
+            "n must be an integer in [0, 1000000], got {}",
+            shape(n_v)
+        ))
+    })? as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
     }
-    let edge_arr = input["edges"]
+    let edges_v = field(input, "edges")?;
+    let edge_arr = edges_v
         .as_array()
-        .ok_or_else(|| err("edges required"))?;
+        .ok_or_else(|| err(format!("edges must be an array, got {}", shape(edges_v))))?;
     if edge_arr.len() > 1_000_000 {
         return Err(err("edges too long"));
     }
     let mut edges: Vec<(u32, u32, u8)> = Vec::new();
-    for e in edge_arr {
+    for (ei, e) in edge_arr.iter().enumerate() {
         let a = e
             .as_array()
             .filter(|a| a.len() == 2 || a.len() == 3)
-            .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
+            .ok_or_else(|| {
+                err(format!(
+                    "edges[{ei}] must be [a,b] or [a,b,pred], got {}",
+                    shape(e)
+                ))
+            })?;
+        for (j, v) in a.iter().enumerate() {
+            if v.as_u64().is_none() {
+                return Err(err(format!(
+                    "edges[{ei}][{j}] must be an integer, got {}",
+                    shape(v)
+                )));
+            }
+        }
         let (x, y) = (a[0].as_u64(), a[1].as_u64());
         let p = if a.len() == 3 {
             a[2].as_u64()
@@ -128,8 +176,10 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         Some(v) => {
             let a = v
                 .as_array()
-                .filter(|a| a.len() == n)
-                .ok_or_else(|| err("node_types must be an array of length n"))?;
+                .ok_or_else(|| err(format!("node_types must be an array, got {}", shape(v))))?;
+            if a.len() != n {
+                return Err(err("node_types must be an array of length n"));
+            }
             a.iter()
                 .map(|v| {
                     v.as_u64()
@@ -145,13 +195,15 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         Some(v) => {
             let a = v
                 .as_array()
-                .filter(|a| a.len() == n)
-                .ok_or_else(|| err("node_ids must be an array of length n"))?;
+                .ok_or_else(|| err(format!("node_ids must be an array, got {}", shape(v))))?;
+            if a.len() != n {
+                return Err(err("node_ids must be an array of length n"));
+            }
             let mut seen = std::collections::HashSet::new();
             let mut ids = Vec::with_capacity(n);
             for v in a {
                 let id = v.as_str().filter(|s| clean_identity(s)).ok_or_else(|| {
-                    err("node_ids entries must be non-blank unpadded strings <=4096 bytes")
+                    err("node_ids entries must be non-blank unpadded strings <=4096 bytes, no invisible/control")
                 })?;
                 if !seen.insert(id.to_string()) {
                     return Err(err("node_ids must be unique"));
@@ -174,7 +226,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         Some(v) => {
             let a = v
                 .as_array()
-                .ok_or_else(|| err("type_names must be an array of strings"))?;
+                .ok_or_else(|| err(format!("type_names must be an array, got {}", shape(v))))?;
             if a.is_empty() || a.len() > 256 {
                 return Err(err("type_names must have 1..=256 entries"));
             }
@@ -184,7 +236,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
                     v.as_str()
                         .filter(|s| clean_identity(s))
                         .map(String::from)
-                        .ok_or_else(|| err("type_names entries must be non-blank unpadded strings"))
+                        .ok_or_else(|| err("type_names entries must be non-blank unpadded strings, no invisible/control"))
                 })
                 .collect::<Result<Vec<String>, OrganelleError>>()?;
             let mut seen = std::collections::HashSet::new();
@@ -196,6 +248,11 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     };
     if input.get("type_names").is_some() && types.iter().any(|&t| t as usize >= type_names.len()) {
         return Err(err("node_types entry beyond type_names"));
+    }
+    // Wave153: nonzero node_types without type_names silently merged
+    // every type into "?" in profiles.
+    if input.get("type_names").is_none() && types.iter().any(|&t| t != 0) {
+        return Err(err("node_types nonzero entries require type_names"));
     }
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
     for &(s, o, p) in &edges {
@@ -679,10 +736,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // not masked by a malformed graph.
             let top_k = match input.get("top_k") {
                 None => 5,
-                Some(v) => v
-                    .as_u64()
-                    .ok_or_else(|| err("top_k must be a non-negative integer"))?
-                    as usize,
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    err(format!(
+                        "top_k must be an integer in [0, 1000], got {}",
+                        shape(v)
+                    ))
+                })? as usize,
             };
             if top_k > 1000 {
                 return Err(err("top_k out of range"));
@@ -690,7 +749,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if let Some(v) = input.get("bridges") {
                 let a = v
                     .as_array()
-                    .ok_or_else(|| err("bridges must be an array of [a,b] pairs"))?;
+                    .ok_or_else(|| err(format!("bridges must be an array, got {}", shape(v))))?;
                 if a.len() > 100_000 {
                     return Err(err("bridges too long"));
                 }
@@ -710,9 +769,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let bridges: HashSet<(u32, u32)> = match input.get("bridges") {
                 None => HashSet::new(),
                 Some(v) => {
-                    let a = v
-                        .as_array()
-                        .ok_or_else(|| err("bridges must be an array of [a,b] pairs"))?;
+                    let a = v.as_array().ok_or_else(|| {
+                        err(format!("bridges must be an array, got {}", shape(v)))
+                    })?;
                     if a.len() > 100_000 {
                         return Err(err("bridges too long"));
                     }
@@ -761,7 +820,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         _ => Err(OrganelleError::not_found(format!(
             "unknown op {}",
-            brief(op)
+            echo(op)
         ))),
     }
 }
@@ -770,8 +829,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "components".to_string(), codon: "cc".to_string(),
-        version: "1.0.0".to_string(), description: "Reference connected components + profile organelle (inventory A07, A09)".to_string(),
-        contracts: vec![Contract { op: "components".to_string(), description: "Iterative-DFS components + size distribution + top-k profiles (diameter LB); bridges/top_k optional".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}},"maxItems":1000000},"node_types":{"type":"array","items":{"type":"integer","minimum":0,"maximum":255},"maxItems":1000000},"node_ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":1000000},"type_names":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":256,"minItems":1},"bridges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}},"maxItems":100000},"top_k":{"type":"integer","minimum":0,"maximum":1000,"default":5}},"required":["n","edges"]}), mutation_class: None, required_capability: None }],
+        version: "1.0.0".to_string(), description: "Reference connected components + profile organelle (inventory A07, A09); n integer in [0, 1000000]; edges [a,b] or [a,b,pred]; node_types require type_names for nonzero types; top_k integer in [0, 1000]".to_string(),
+        contracts: vec![Contract { op: "components".to_string(), description: "Iterative-DFS components + size distribution + top-k profiles (diameter LB); bridges/top_k optional".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}},"maxItems":1000000},"node_types":{"type":"array","items":{"type":"integer","minimum":0,"maximum":255},"maxItems":1000000},"node_ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":1000000},"type_names":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":256,"minItems":1},"bridges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}},"maxItems":100000},"top_k":{"type":"integer","minimum":0,"maximum":1000,"default":5}},"required":["n","edges"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },
