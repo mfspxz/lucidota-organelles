@@ -86,7 +86,7 @@ fn bounded(s: &str) -> String {
                     | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
                     | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
                     | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
             {
                 '?'
             } else {
@@ -160,6 +160,12 @@ fn parse_fields(buf: &[u8]) -> Result<FieldMap, DecodeError> {
     while pos < buf.len() {
         let tag = read_varint(buf, &mut pos)?;
         let field = tag >> 3;
+        // Wave162: field numbers above the protobuf maximum
+        // (2^29-1) are invalid wire identities. (Field 0 stays
+        // accepted: JS-parity zero padding, pinned.)
+        if field > 536_870_911 {
+            return Err(err(format!("invalid field number {field}")));
+        }
         let wire = (tag & 7) as u8;
         let entry = match wire {
             0 => Entry::Varint(read_varint(buf, &mut pos)?),
@@ -469,6 +475,17 @@ pub fn decode_vehicles(buf: &[u8]) -> Result<VehiclesFeed, DecodeError> {
         let veh = parse_vehicle_descriptor(veh_m.as_ref());
         let pos_m = sub(&vp, 2)?;
         let pos = parse_position(pos_m.as_ref());
+        // Wave162: out-of-range / non-finite coordinates emitted
+        // as live vehicle positions.
+        if pos
+            .lat
+            .is_some_and(|v| !v.is_finite() || !(-90.0..=90.0).contains(&v))
+            || pos
+                .lon
+                .is_some_and(|v| !v.is_finite() || !(-180.0..=180.0).contains(&v))
+        {
+            return Err(err("vehicle position lat/lon out of range"));
+        }
         vehicles.push(Vehicle {
             entity_id: get_str(&ent, 1),
             vehicle_id: or_null(veh.vehicle_id),
@@ -593,13 +610,20 @@ pub fn decode_alerts(buf: &[u8]) -> Result<AlertsFeed, DecodeError> {
                 }
             }
         }
-        let periods = subs(&al, 1)?
+        let periods: Vec<Period> = subs(&al, 1)?
             .iter()
             .map(|p| Period {
                 start: get_num(p, 1),
                 end: get_num(p, 2),
             })
             .collect();
+        // Wave162: inverted alert periods emitted as live records.
+        if periods
+            .iter()
+            .any(|p| matches!((p.start, p.end), (Some(s), Some(e)) if s > e))
+        {
+            return Err(err("alert period start after end"));
+        }
         let header_m = sub(&al, 10)?;
         let desc_m = sub(&al, 11)?;
         alerts.push(Alert {
@@ -943,25 +967,25 @@ fn manifest() -> OrganelleManifest {
         name: "gtfs-rt-decode".to_string(),
         codon: "gd".to_string(),
         version: "1.0.0".to_string(),
-        description: "GTFS-Realtime protobuf decoder (vehicles / trips / alerts); byte-parity port of the translink-repeater gtfsrt.js".to_string(),
+        description: "GTFS-Realtime protobuf decoder (vehicles / trips / alerts); byte-parity port of the translink-repeater gtfsrt.js; strict invisible/missing-null-mistyped handling".to_string(),
         contracts: vec![
             Contract {
                 op: "decode_vehicles".to_string(),
-                description: "decode a GTFS-RT payload into {feed_ts, vehicles} (VehiclePosition entities)".to_string(),
+                description: "decode a GTFS-RT payload into {feed_ts, vehicles} (VehiclePosition entities); strict invisible/missing-null-mistyped handling".to_string(),
                 input_schema: bytes_input.clone(),
                 mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "decode_trips".to_string(),
-                description: "decode a GTFS-RT payload into {feed_ts, trips} (TripUpdate entities)".to_string(),
+                description: "decode a GTFS-RT payload into {feed_ts, trips} (TripUpdate entities); strict invisible/missing-null-mistyped handling".to_string(),
                 input_schema: bytes_input.clone(),
                 mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "decode_alerts".to_string(),
-                description: "decode a GTFS-RT payload into {feed_ts, alerts} (Alert entities)".to_string(),
+                description: "decode a GTFS-RT payload into {feed_ts, alerts} (Alert entities); strict invisible/missing-null-mistyped handling".to_string(),
                 input_schema: bytes_input,
                 mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
@@ -1016,14 +1040,28 @@ impl Organelle for GtfsRtDecode {
                 bounded(op)
             )));
         }
-        let obj = input
-            .as_object()
-            .ok_or_else(|| OrganelleError::new("rejected", "input must be object"))?;
-        for k in obj.keys() {
+        /// Wave162: JSON shape name for missing/null/mistyped distinction.
+        fn shape(v: &Value) -> &'static str {
+            match v {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            }
+        }
+        let obj = input.as_object().ok_or_else(|| {
+            OrganelleError::new(
+                "rejected",
+                format!("input must be object, got {}", shape(&input)),
+            )
+        })?;
+        for (k, v) in obj {
             if k != "bytes_hex" {
                 return Err(OrganelleError::new(
                     "rejected",
-                    format!("unknown field {:?}", bounded(k)),
+                    format!("unknown field \"{}\" (value: {})", bounded(k), shape(v)),
                 ));
             }
         }
@@ -1038,7 +1076,10 @@ impl Organelle for GtfsRtDecode {
             Some(v) => v.as_str().ok_or_else(|| {
                 OrganelleError::new(
                     "rejected",
-                    "mistyped field \"bytes_hex\": must be a hex string",
+                    format!(
+                        "mistyped field \"bytes_hex\": must be a hex string, got {}",
+                        shape(v)
+                    ),
                 )
             })?,
         };

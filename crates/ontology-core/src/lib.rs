@@ -149,6 +149,7 @@ pub enum ContractError {
     HashMismatch,
     QuorumRequired,
     DowngradeForbidden,
+    PromotionLeapForbidden,
 }
 impl fmt::Display for ContractError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -171,6 +172,9 @@ impl fmt::Display for ContractError {
             Self::DowngradeForbidden => {
                 write!(f, "merge would downgrade ExhibitAnchor/Established record")
             }
+            Self::PromotionLeapForbidden => {
+                write!(f, "epistemic promotion cannot leap ranks in one merge")
+            }
         }
     }
 }
@@ -180,6 +184,12 @@ pub fn validate_binding(
     b: ReceiptBinding,
     is_synthetic_profile: bool,
 ) -> Result<(), ContractError> {
+    // Wave162: an all-zero payload hash is the absent identity,
+    // not a receipt. (prev == payload stays accepted: pinned
+    // merge fixtures carry it as an un-updated payload hash.)
+    if b.payload_hash.0 == [0; 32] {
+        return Err(ContractError::HashMismatch);
+    }
     // Wave91: synthetic profiles were barred only from Authorized,
     // so they could hold the stronger Established/Proven states.
     if is_synthetic_profile
@@ -206,6 +216,16 @@ pub fn validate_binding(
 /// evaluate_fork bug fixed in control-plane. Reason is authoritative:
 /// a frame carrying a hard reason is quarantined regardless of hash equality.
 pub fn check_fork(frame: ForkQuarantineFrame) -> Result<(), ContractError> {
+    // Wave162: prev pointing at the head itself on both sides is a
+    // self-loop, not a clean frame.
+    if frame.local_head == frame.remote_head
+        && frame.expected_prev == frame.local_head
+        && frame.observed_prev == frame.remote_head
+    {
+        return Err(ContractError::QuarantineActive(
+            QuarantineReason::PrevHashMismatch,
+        ));
+    }
     match frame.reason {
         QuarantineReason::LeaseConflict | QuarantineReason::UnverifiedSeal => {
             return Err(ContractError::QuarantineActive(frame.reason));
@@ -282,6 +302,12 @@ pub fn validate_reconciliation(
     if frame.release_requires_quorum && !rec.quorum_met {
         return Err(ContractError::QuorumRequired);
     }
+    // Wave162: an all-zero head is the absent identity; a lease
+    // frame with zero heads reconciled as if real. (SplitBothKept
+    // with identical nonzero heads stays accepted, pinned.)
+    if frame.local_head.0 == [0; 32] || frame.remote_head.0 == [0; 32] {
+        return Err(ContractError::HashMismatch);
+    }
     Ok(())
 }
 
@@ -353,6 +379,17 @@ pub fn validate_merge(
     }
     if incoming.prev_hash != existing.payload_hash && !scratch {
         return Err(ContractError::HashMismatch);
+    }
+    // Wave162: payload cycling back to the existing prev hash, and
+    // promotion leaping intermediate verification ranks, both
+    // passed as ordinary advancing merges.
+    if !scratch && incoming.payload_hash == existing.prev_hash {
+        return Err(ContractError::HashMismatch);
+    }
+    if incoming.epistemic_state != EpistemicState::Disproven
+        && rank(incoming.epistemic_state) > rank(existing.epistemic_state) + 1
+    {
+        return Err(ContractError::PromotionLeapForbidden);
     }
     Ok(())
 }

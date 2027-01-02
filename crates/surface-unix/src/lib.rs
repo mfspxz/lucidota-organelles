@@ -138,9 +138,9 @@ fn is_invisible(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
             | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
             | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// Wave126: wire-level field validation. Padded/invisible/empty
@@ -160,7 +160,83 @@ fn validate_request(req: &WireRequest) -> Result<(), String> {
     if req.grant.len() > MAX_GRANT_BYTES {
         return Err(format!("grant exceeds {MAX_GRANT_BYTES} bytes cap"));
     }
+    // Wave162: padded/invisible grants reached host verification
+    // as lookalike credentials. Empty still passes: the host
+    // denies it with a receipt (pinned).
+    if !req.grant.is_empty()
+        && (req.grant.trim() != req.grant
+            || req
+                .grant
+                .chars()
+                .any(|c| c.is_whitespace() || is_invisible(c)))
+    {
+        return Err("grant must be canonical, unpadded, no whitespace/invisible chars".to_string());
+    }
     Ok(())
+}
+
+/// Wave162: JSON shape name for missing/null/mistyped distinction.
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Wave162: wire shape validation naming missing/null/mistyped
+/// fields and unknown-field value shapes, instead of one opaque
+/// serde "malformed request" for every class.
+fn parse_wire_request(trimmed: &str) -> Result<WireRequest, String> {
+    let v: Value = serde_json::from_str(trimmed).map_err(|e| format!("malformed request: {e}"))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("input must be object, got {}", shape(&v)))?;
+    const ALLOWED: &[&str] = &["id", "caller", "grant", "codon", "op", "input"];
+    for (k, val) in obj {
+        if !ALLOWED.contains(&k.as_str()) {
+            return Err(format!(
+                "unknown field \"{}\" (value: {})",
+                bounded_wire(k),
+                shape(val)
+            ));
+        }
+    }
+    for k in ALLOWED {
+        if !obj.contains_key(*k) {
+            return Err(format!("{k} missing"));
+        }
+    }
+    if obj["id"].as_u64().is_none() {
+        return Err(format!(
+            "id must be an unsigned integer, got {}",
+            shape(&obj["id"])
+        ));
+    }
+    for k in ["caller", "grant", "codon", "op"] {
+        if !obj[k].is_string() {
+            return Err(format!("{k} must be a string, got {}", shape(&obj[k])));
+        }
+    }
+    let req: WireRequest =
+        serde_json::from_value(v).map_err(|e| format!("malformed request: {e}"))?;
+    validate_request(&req)?;
+    Ok(req)
+}
+
+fn bounded_wire(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push('\u{2026}');
+    }
+    out
 }
 
 fn write_response(writer: &mut UnixStream, resp: &WireResponse) -> bool {
@@ -203,9 +279,7 @@ fn handle_conn(host: Arc<Host>, stream: UnixStream) {
         if trimmed.is_empty() {
             continue;
         }
-        let parsed = serde_json::from_str::<WireRequest>(trimmed)
-            .map_err(|e| format!("malformed request: {e}"))
-            .and_then(|req| validate_request(&req).map(|()| req));
+        let parsed = parse_wire_request(trimmed);
         let resp = match parsed {
             Err(reason) => {
                 // Preserve the id when the line carried one.
@@ -294,9 +368,7 @@ fn handle_conn_typed(dispatcher: Arc<TypedDispatcher>, stream: UnixStream) {
         if trimmed.is_empty() {
             continue;
         }
-        let parsed = serde_json::from_str::<WireRequest>(trimmed)
-            .map_err(|e| format!("malformed request: {e}"))
-            .and_then(|req| validate_request(&req).map(|()| req));
+        let parsed = parse_wire_request(trimmed);
         let resp = match parsed {
             Err(reason) => {
                 // Preserve the id when the line carried one.
@@ -535,7 +607,25 @@ impl UnixClient {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         // Receipt required on success; typed pre-host refusals
         // legitimately carry an empty receipt id.
-        let consistent = resp.id == req.id
+        // Wave162: invisible-carrying verdict/receipt identities
+        // from a fake server were accepted as protocol results.
+        let canonical_id = |s: &str, cap: usize| {
+            !s.is_empty()
+                && s.chars().count() <= cap
+                && s.trim() == s
+                && !s.chars().any(|c| c.is_whitespace() || is_invisible(c))
+        };
+        let fields_canonical = (resp.receipt.is_empty() || canonical_id(&resp.receipt, 256))
+            && resp.error.as_ref().is_none_or(|e| {
+                canonical_id(&e.verdict, 64)
+                    && e.reason.chars().count() <= 8192
+                    && !e
+                        .reason
+                        .chars()
+                        .any(|c| is_invisible(c) && c != '\n' && c != '\t')
+            });
+        let consistent = fields_canonical
+            && resp.id == req.id
             && ((resp.ok && resp.error.is_none() && !resp.receipt.is_empty())
                 || (!resp.ok && resp.error.is_some() && resp.output.is_none()));
         if !consistent {

@@ -67,17 +67,17 @@ mod organelle_impl {
             name: "ontology-terms".to_string(),
             codon: "ot".to_string(),
             version: "1.0.0".to_string(),
-            description: "GO-50 ontology term store + canonical TernaryValence".to_string(),
+            description: "GO-50 ontology term store + canonical TernaryValence; strict invisible/missing-null-mistyped handling".to_string(),
             contracts: vec![
-                contract("resolve", "resolve one GO-50 term by name", &["term"]),
+                contract("resolve", "resolve one GO-50 term by name; strict invisible/missing-null-mistyped handling", &["term"]),
                 contract(
                     "is_a",
-                    "transitive is-a check in the term hierarchy",
+                    "transitive is-a check in the term hierarchy; strict invisible/missing-null-mistyped handling",
                     &["child", "parent"],
                 ),
                 contract(
                     "count",
-                    "number of terms in the bootstrapped GO-50 store",
+                    "number of terms in the bootstrapped GO-50 store; strict invisible/missing-null-mistyped handling",
                     &[],
                 ),
             ],
@@ -139,6 +139,17 @@ mod organelle_impl {
                 }
                 out
             }
+            /// Wave162: JSON shape name for missing/null/mistyped distinction.
+            fn shape(v: &Value) -> &'static str {
+                match v {
+                    Value::Null => "null",
+                    Value::Bool(_) => "boolean",
+                    Value::Number(_) => "number",
+                    Value::String(_) => "string",
+                    Value::Array(_) => "array",
+                    Value::Object(_) => "object",
+                }
+            }
             let allowed: &[&str] = match op {
                 "resolve" => &["term"],
                 "is_a" => &["child", "parent"],
@@ -150,14 +161,17 @@ mod organelle_impl {
                     )))
                 }
             };
-            let obj = input
-                .as_object()
-                .ok_or_else(|| OrganelleError::new("rejected", "input must be object"))?;
-            for k in obj.keys() {
+            let obj = input.as_object().ok_or_else(|| {
+                OrganelleError::new(
+                    "rejected",
+                    format!("input must be object, got {}", shape(&input)),
+                )
+            })?;
+            for (k, v) in obj {
                 if !allowed.contains(&k.as_str()) {
                     return Err(OrganelleError::new(
                         "rejected",
-                        format!("unknown field \"{}\"", bounded(k)),
+                        format!("unknown field \"{}\" (value: {})", bounded(k), shape(v)),
                     ));
                 }
             }
@@ -169,7 +183,10 @@ mod organelle_impl {
                         return Err(OrganelleError::new("rejected", format!("{k} missing")));
                     }
                     Some(v) => v.as_str().ok_or_else(|| {
-                        OrganelleError::new("rejected", format!("{k} must be a string"))
+                        OrganelleError::new(
+                            "rejected",
+                            format!("{k} must be a string, got {}", shape(v)),
+                        )
                     })?,
                 };
                 if v.is_empty() {

@@ -68,7 +68,8 @@ pub(crate) fn is_format_char(c: char) -> bool {
         | '\u{200b}' | '\u{200c}' | '\u{200e}' | '\u{200f}'
         | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}'
         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-        | '\u{feff}' | '\u{ffa0}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        | '\u{feff}' | '\u{ffa0}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}')
 }
 /// Identity set: prose set plus ZWJ and variation selectors.
 pub(crate) fn is_identity_format_char(c: char) -> bool {
@@ -205,6 +206,17 @@ pub fn compile_manual(
 
     let mut sections = Vec::with_capacity(raw_sections.len());
     for (id, heading, level, body_raw) in raw_sections {
+        // Wave162: body text renders verbatim into llms.txt/HTML;
+        // bidi/tag/filler invisibles in a body were never checked
+        // (emoji ZWJ / variation selector stay prose content).
+        if body_raw
+            .chars()
+            .any(|c| is_format_char(c) || (c.is_control() && c != '\n' && c != '\t'))
+        {
+            return Err(DocError::InvalidInput(format!(
+                "section {id} body contains format/control chars"
+            )));
+        }
         let body = body_raw.trim().to_string();
         let parent = id.rsplit_once('.').map(|(p, _)| p.to_string());
         if let Some(ref p) = parent {

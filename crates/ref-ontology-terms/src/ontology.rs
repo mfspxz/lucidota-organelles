@@ -58,22 +58,6 @@ impl TernaryValence {
 
 // ── Core Types ───────────────────────────────────────────────────────────
 
-fn de_valence<'de, D>(d: D) -> Result<i8, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    // Wave92: derived Deserialize accepted valence 99, outside -1/0/+1.
-    let v = i8::deserialize(d)?;
-    if (-1..=1).contains(&v) {
-        Ok(v)
-    } else {
-        Err(serde::de::Error::custom(
-            "default_valence must be -1, 0 or 1",
-        ))
-    }
-}
-use serde::Deserialize as _;
-
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct OntologyTerm {
     pub term: String,
@@ -94,7 +78,8 @@ pub(crate) fn prose_format_char(c: char) -> bool {
         | '\u{200b}' | '\u{200c}' | '\u{200e}' | '\u{200f}'
         | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}'
         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-        | '\u{feff}' | '\u{ffa0}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        | '\u{feff}' | '\u{ffa0}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}')
 }
 pub(crate) fn identity_format_char(c: char) -> bool {
     prose_format_char(c) || c == '\u{200d}' || matches!(c, '\u{fe00}'..='\u{fe0f}')
@@ -120,42 +105,77 @@ impl<'de> serde::Deserialize<'de> for OntologyTerm {
         // Wave126: direct Deserialize enforced only valence +
         // unknown fields; padded/blank/oversize identities,
         // padded definitions and duplicate parents loaded.
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Raw {
-            term: String,
-            definition: String,
-            parents: Vec<String>,
-            term_type: TermType,
-            #[serde(deserialize_with = "de_valence")]
-            default_valence: i8,
-        }
-        let raw = Raw::deserialize(d)?;
-        let bad = |m: &str| serde::de::Error::custom(m.to_string());
-        if !canonical_identity(&raw.term, 256) {
-            return Err(bad("term must be canonical, <=256 chars"));
-        }
-        if !canonical_definition(&raw.definition) {
-            return Err(bad(
-                "definition must be non-blank, unpadded, <=4096 chars, no control/format",
-            ));
-        }
-        if raw.parents.len() > 64 {
-            return Err(bad("parents capped at 64"));
-        }
-        let mut seen = std::collections::HashSet::new();
-        for parent in &raw.parents {
-            if !canonical_identity(parent, 256) || !seen.insert(parent) {
-                return Err(bad("parents must be canonical and unique"));
+        // Wave162: duplicate JSON keys silently last-won, and
+        // parents unique-checked exactly (["Root","ROOT"] loaded).
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = OntologyTerm;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("ontology term object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<OntologyTerm, A::Error> {
+                let bad = |m: &str| serde::de::Error::custom(m.to_string());
+                let (mut term, mut definition, mut parents, mut term_type, mut valence) =
+                    (None, None, None, None, None);
+                while let Some(key) = map.next_key::<String>()? {
+                    macro_rules! field {
+                        ($slot:ident, $name:expr) => {{
+                            if $slot.is_some() {
+                                return Err(bad(concat!("duplicate field ", $name)));
+                            }
+                            $slot = Some(map.next_value()?);
+                        }};
+                    }
+                    match key.as_str() {
+                        "term" => field!(term, "term"),
+                        "definition" => field!(definition, "definition"),
+                        "parents" => field!(parents, "parents"),
+                        "term_type" => field!(term_type, "term_type"),
+                        "default_valence" => {
+                            if valence.is_some() {
+                                return Err(bad("duplicate field default_valence"));
+                            }
+                            let v = map.next_value::<i8>()?;
+                            if !(-1..=1).contains(&v) {
+                                return Err(bad("default_valence must be -1, 0 or 1"));
+                            }
+                            valence = Some(v);
+                        }
+                        _ => return Err(bad("unknown field in ontology term")),
+                    }
+                }
+                let raw = OntologyTerm {
+                    term: term.ok_or_else(|| bad("term missing"))?,
+                    definition: definition.ok_or_else(|| bad("definition missing"))?,
+                    parents: parents.ok_or_else(|| bad("parents missing"))?,
+                    term_type: term_type.ok_or_else(|| bad("term_type missing"))?,
+                    default_valence: valence.ok_or_else(|| bad("default_valence missing"))?,
+                };
+                if !canonical_identity(&raw.term, 256) {
+                    return Err(bad("term must be canonical, <=256 chars"));
+                }
+                if !canonical_definition(&raw.definition) {
+                    return Err(bad(
+                        "definition must be non-blank, unpadded, <=4096 chars, no control/format",
+                    ));
+                }
+                if raw.parents.len() > 64 {
+                    return Err(bad("parents capped at 64"));
+                }
+                let mut seen = std::collections::HashSet::new();
+                for parent in &raw.parents {
+                    if !canonical_identity(parent, 256) || !seen.insert(parent.to_ascii_lowercase())
+                    {
+                        return Err(bad("parents must be canonical and unique"));
+                    }
+                }
+                Ok(raw)
             }
         }
-        Ok(OntologyTerm {
-            term: raw.term,
-            definition: raw.definition,
-            parents: raw.parents,
-            term_type: raw.term_type,
-            default_valence: raw.default_valence,
-        })
+        d.deserialize_map(Visitor)
     }
 }
 

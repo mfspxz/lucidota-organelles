@@ -26,6 +26,17 @@ use wreck_protocol::{ChangeClaim, DecisionRecord, ScopeItem, Sha, Verdict};
 // shared helpers
 // ---------------------------------------------------------------------------
 
+/// Wave162: JSON shape name for missing/null/mistyped distinction.
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
 fn str_in(v: &Value, key: &str) -> Result<String, OrganelleError> {
     str_in_capped(v, key, 1, 256)
 }
@@ -42,7 +53,10 @@ fn str_in_capped(v: &Value, key: &str, min: usize, max: usize) -> Result<String,
             )))
         }
         Some(x) => x.as_str().ok_or_else(|| {
-            OrganelleError::failed(format!("mistyped string field {key:?}: must be string"))
+            OrganelleError::failed(format!(
+                "mistyped string field {key:?}: must be string, got {}",
+                shape(x)
+            ))
         })?,
     };
     let n = s.chars().count();
@@ -62,7 +76,7 @@ fn is_format_char(c: char) -> bool {
         | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
         | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
         | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 /// Wave92: op/field/name echoes were unbounded with control/bidi.
 fn bounded(s: &str) -> String {
@@ -109,11 +123,15 @@ fn valid_rel_path(path: &str) -> bool {
         && !path.starts_with('/')
         && !path.ends_with('/')
         && !path.contains('\\')
+        // Wave162: Windows-hostile segment chars (ADS colon, pipe,
+        // wildcard, quote) and trailing-dot aliases broke checkout.
+        && !path.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
         && path.split('/').all(|seg| {
             !seg.is_empty()
                 && seg != "."
                 && seg != ".."
                 && !seg.eq_ignore_ascii_case(".git")
+                && !seg.ends_with('.')
                 && seg.trim() == seg
         })
 }
@@ -132,10 +150,14 @@ fn canonical_name(v: &Value, key: &str) -> Result<String, OrganelleError> {
 fn check_fields(v: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = v
         .as_object()
-        .ok_or_else(|| failed("input must be object".to_string()))?;
-    for k in obj.keys() {
+        .ok_or_else(|| failed(format!("input must be object, got {}", shape(v))))?;
+    for (k, val) in obj {
         if !allowed.contains(&k.as_str()) {
-            return Err(failed(format!("unknown field {:?}", bounded(k))));
+            return Err(failed(format!(
+                "unknown field \"{}\" (value: {})",
+                bounded(k),
+                shape(val)
+            )));
         }
     }
     Ok(())
@@ -300,9 +322,12 @@ fn parse_files(v: &Value) -> Result<Vec<(String, String)>, OrganelleError> {
     // unbounded counts/sizes were accepted.
     let arr = match v.get("files") {
         None => return Err(failed("missing files array".to_string())),
-        Some(x) => x
-            .as_array()
-            .ok_or_else(|| failed("mistyped files field: must be array".to_string()))?,
+        Some(x) => x.as_array().ok_or_else(|| {
+            failed(format!(
+                "mistyped files field: must be array, got {}",
+                shape(x)
+            ))
+        })?,
     };
     if arr.is_empty() || arr.len() > MAX_FILES {
         return Err(failed(format!("files must be 1..={MAX_FILES} entries")));
@@ -418,11 +443,11 @@ fn wp_manifest() -> OrganelleManifest {
         "wreck-ports",
         "wp",
         "0.1.0",
-        "substrate execution ports: local git workspaces and capability-token custody",
+        "substrate execution ports: local git workspaces and capability-token custody; strict invisible/missing-null-mistyped handling",
         vec![
             contract_gated(
                 "workspace_init",
-                "init a local git workspace from files -> base SHA",
+                "init a local git workspace from files -> base SHA; strict invisible/missing-null-mistyped handling",
                 obj_schema(
                     serde_json::json!({"ws": name_schema(), "files": file_list_schema()}),
                     &["ws", "files"],
@@ -432,7 +457,7 @@ fn wp_manifest() -> OrganelleManifest {
             ),
             contract_gated(
                 "workspace_fork",
-                "fork the baseline in a workspace",
+                "fork the baseline in a workspace; strict invisible/missing-null-mistyped handling",
                 obj_schema(
                     serde_json::json!({"ws": name_schema(), "name": name_schema()}),
                     &["ws", "name"],
@@ -442,7 +467,7 @@ fn wp_manifest() -> OrganelleManifest {
             ),
             contract_gated(
                 "workspace_commit",
-                "commit files on a fork -> head SHA",
+                "commit files on a fork -> head SHA; strict invisible/missing-null-mistyped handling",
                 obj_schema(
                     serde_json::json!({"ws": name_schema(), "fork": name_schema(), "message": {"type": "string", "minLength": 1, "maxLength": 4096}, "files": file_list_schema()}),
                     &["ws", "fork", "files", "message"],
@@ -452,7 +477,7 @@ fn wp_manifest() -> OrganelleManifest {
             ),
             contract(
                 "workspace_diff",
-                "build the ChangeView (base, head) for a fork",
+                "build the ChangeView (base, head) for a fork; strict invisible/missing-null-mistyped handling",
                 obj_schema(
                     serde_json::json!({"ws": name_schema(), "fork": name_schema(), "change_id": name_schema(), "scope": {"type": "array", "maxItems": 1000, "items": scope_item_schema()}}),
                     &["ws", "fork", "change_id"],
@@ -460,7 +485,7 @@ fn wp_manifest() -> OrganelleManifest {
             ),
             contract_gated(
                 "workspace_merge",
-                "execute the merge port for a claim -> new SHA; requires sealed wg verdict_token (accept, bound to claim, single-use)",
+                "execute the merge port for a claim -> new SHA; requires sealed wg verdict_token (accept, bound to claim, single-use); strict invisible/missing-null-mistyped handling",
                 obj_schema(
                     serde_json::json!({"ws": name_schema(), "claim": claim_schema(), "verdict_token": verdict_token_schema()}),
                     &["ws", "claim", "verdict_token"],
@@ -470,14 +495,14 @@ fn wp_manifest() -> OrganelleManifest {
             ),
             contract_gated(
                 "token_for",
-                "mint (or return cached) short-lived token for a repo",
+                "mint (or return cached) short-lived token for a repo; strict invisible/missing-null-mistyped handling",
                 obj_schema(serde_json::json!({"repo": name_schema()}), &["repo"]),
                 MutationClass::Write,
                 "wp.tokens",
             ),
             contract_gated(
                 "token_adjudicate",
-                "adjudicate a presented token after a provider rejection",
+                "adjudicate a presented token after a provider rejection; strict invisible/missing-null-mistyped handling",
                 obj_schema(
                     serde_json::json!({"repo": name_schema(), "presented": {"type": "string", "maxLength": 4096}}),
                     &["repo", "presented"],
@@ -487,7 +512,7 @@ fn wp_manifest() -> OrganelleManifest {
             ),
             contract_gated(
                 "token_revoke",
-                "revoke a repo's token",
+                "revoke a repo's token; strict invisible/missing-null-mistyped handling",
                 obj_schema(serde_json::json!({"repo": name_schema()}), &["repo"]),
                 MutationClass::Write,
                 "wp.tokens",
@@ -733,7 +758,7 @@ impl Organelle for PortsOrganelle {
                 let ws = canonical_name(&input, "ws")?;
                 let name = str_in(&input, "name")?;
                 if !valid_fork_name(&name) {
-                    return Err(failed(format!("invalid fork name {name:?}")));
+                    return Err(failed(format!("invalid fork name {:?}", bounded(&name))));
                 }
                 self.ws_mut(&ws, |w| {
                     if w.forks.contains_key(&name) {
@@ -751,7 +776,20 @@ impl Organelle for PortsOrganelle {
                 check_fields(&input, &["ws", "fork", "message", "files"])?;
                 let ws = canonical_name(&input, "ws")?;
                 let fork = str_in(&input, "fork")?;
+                // Wave162: malformed fork names reported as unknown
+                // forks; invisible commit messages entered git.
+                if !valid_fork_name(&fork) {
+                    return Err(failed(format!("invalid fork name {:?}", bounded(&fork))));
+                }
                 let message = str_in_capped(&input, "message", 1, 4096)?;
+                if message.chars().any(|c| {
+                    (c.is_control() && c != '\n' && c != '\t')
+                        || (is_format_char(c) && !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe0f}'))
+                }) {
+                    return Err(failed(
+                        "message must be canonical prose, no control/invisible chars".to_string(),
+                    ));
+                }
                 let files = parse_files(&input)?;
                 self.ws_mut(&ws, |w| {
                     let path = w
@@ -773,6 +811,9 @@ impl Organelle for PortsOrganelle {
                 check_fields(&input, &["ws", "fork", "change_id", "scope"])?;
                 let ws = canonical_name(&input, "ws")?;
                 let fork = str_in(&input, "fork")?;
+                if !valid_fork_name(&fork) {
+                    return Err(failed(format!("invalid fork name {:?}", bounded(&fork))));
+                }
                 let change_id = canonical_name(&input, "change_id")?;
                 // Absent scope defaults empty; present-but-mistyped was
                 // silently swallowed to empty (wave28).
@@ -823,11 +864,16 @@ impl Organelle for PortsOrganelle {
             "workspace_merge" => {
                 check_fields(&input, &["ws", "claim", "verdict_token"])?;
                 let ws = canonical_name(&input, "ws")?;
-                let claim: ChangeClaim = from_json(
-                    input
-                        .get("claim")
-                        .ok_or_else(|| failed("missing claim".to_string()))?,
-                )?;
+                let claim_v = input
+                    .get("claim")
+                    .ok_or_else(|| failed("missing claim".to_string()))?;
+                if !claim_v.is_object() {
+                    return Err(failed(format!(
+                        "mistyped claim field: must be object, got {}",
+                        shape(claim_v)
+                    )));
+                }
+                let claim: ChangeClaim = from_json(claim_v)?;
                 // Wave92: deserialized claim bypassed propose()
                 // validation (padded ids, traversal scope, unbounded
                 // claims/evidence/dependencies).
@@ -843,7 +889,15 @@ impl Organelle for PortsOrganelle {
                     && claim.claims.len() <= 1000
                     && claim.evidence.len() <= 1000
                     && claim.dependencies.len() <= 1000
-                    && claim.dependencies.iter().all(|d| canonical_text(d, 256));
+                    && claim.dependencies.iter().all(|d| canonical_text(d, 256))
+                    // Wave162: duplicate dependencies passed boundary
+                    // validation and reached the verdict-token gate.
+                    && claim
+                        .dependencies
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len()
+                        == claim.dependencies.len();
                 if !claim_ok {
                     return Err(failed(
                         "claim invalid: fields fail boundary validation".to_string(),
@@ -885,9 +939,21 @@ impl Organelle for PortsOrganelle {
                 // Wave127: adjudicating bogus repos filled the custody
                 // cap; only token_for mints custody.
                 let _ = &repo;
-                let a = self
-                    .custodian
-                    .adjudicate(&repo, &str_in_capped(&input, "presented", 0, 4096)?);
+                let presented = str_in_capped(&input, "presented", 0, 4096)?;
+                // Wave162: padded/invisible presented tokens
+                // adjudicated instead of malformed-rejected.
+                if !presented.is_empty()
+                    && (presented.trim() != presented
+                        || presented
+                            .chars()
+                            .any(|c| c.is_whitespace() || c.is_control() || is_format_char(c)))
+                {
+                    return Err(failed(
+                        "presented must be canonical, unpadded, no whitespace/invisible chars"
+                            .to_string(),
+                    ));
+                }
+                let a = self.custodian.adjudicate(&repo, &presented);
                 let s = match a {
                     Adjudication::Superseded => "superseded",
                     Adjudication::Current => "current",

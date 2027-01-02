@@ -13,6 +13,17 @@ use std::sync::Arc;
 
 use crate::docforge::{compile_manual, CompiledManual};
 
+/// Wave162: JSON shape name for missing/null/mistyped distinction.
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
@@ -40,7 +51,7 @@ fn req_str<'a>(input: &'a Value, k: &str) -> Result<&'a str, OrganelleError> {
         None => Err(err(format!("{k} missing"))),
         Some(v) => v
             .as_str()
-            .ok_or_else(|| err(format!("{k} must be a string"))),
+            .ok_or_else(|| err(format!("{k} must be a string, got {}", shape(v)))),
     }
 }
 fn compile(input: &Value) -> Result<CompiledManual, OrganelleError> {
@@ -55,7 +66,7 @@ fn compile(input: &Value) -> Result<CompiledManual, OrganelleError> {
             None => Ok(default),
             Some(v) => v
                 .as_str()
-                .ok_or_else(|| err(format!("{k} must be a string"))),
+                .ok_or_else(|| err(format!("{k} must be a string, got {}", shape(v)))),
         }
     };
     compile_manual(
@@ -85,10 +96,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     // Wave92: non-object input was masked as a missing-field error.
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be object"))?;
-    for k in obj.keys() {
+        .ok_or_else(|| err(format!("input must be object, got {}", shape(input))))?;
+    for (k, v) in obj {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field \"{}\"", bounded(k))));
+            return Err(err(format!(
+                "unknown field \"{}\" (value: {})",
+                bounded(k),
+                shape(v)
+            )));
         }
     }
     match op {
@@ -109,6 +124,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let id = req_str(input, "id")?;
             // Wave126: malformed id is a rejection, not not_found.
             if id.is_empty()
+                || id.split('.').count() > 6
                 || id.len() > 64
                 || id.trim() != id
                 || !id.split('.').all(|c| {
@@ -155,7 +171,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let m = compile(input)?;
             let format = match input.get("format") {
                 None => "llms_txt",
-                Some(v) => v.as_str().ok_or_else(|| err("format must be a string"))?,
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| err(format!("format must be a string, got {}", shape(v))))?,
             };
             let body = match format {
                 "llms_txt" => m.render_llms_txt(),
@@ -167,9 +185,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "set_diff" => {
             let strs = |k: &str| -> Result<Vec<String>, OrganelleError> {
-                let a = input[k]
-                    .as_array()
-                    .ok_or_else(|| err(format!("{k} required")))?;
+                let a = match input.get(k) {
+                    None => return Err(err(format!("{k} missing"))),
+                    Some(v) => v
+                        .as_array()
+                        .ok_or_else(|| err(format!("{k} must be an array, got {}", shape(v))))?,
+                };
                 if a.len() > 4096 {
                     return Err(err(format!("{k} capped at 4096")));
                 }
@@ -197,7 +218,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                                 Ok(s.to_string())
                             }
                             None => Err(err(format!(
-                                "{k} elements must be canonical strings <=4096 bytes"
+                                "{k} elements must be canonical strings <=4096 bytes, got {}",
+                                shape(v)
                             ))),
                         }
                     })
@@ -262,13 +284,13 @@ pub fn manifest() -> OrganelleManifest {
         name: "luci2ota-layer4".to_string(),
         codon: "l4".to_string(),
         version: "0.1.0".to_string(),
-        description: "luci2ota layer4 DocForge dual-recall manual compilation/lookup/search/render + set diff (registry row 194)".to_string(),
+        description: "luci2ota layer4 DocForge dual-recall manual compilation/lookup/search/render + set diff (registry row 194); strict invisible/missing-null-mistyped handling".to_string(),
         contracts: vec![
-            contract("compile_manual", "compile numbered markdown to dual-recall manual summary"),
-            contract("lookup", "lookup one section by numbered id"),
-            contract("search", "search sections by query"),
-            contract("render", "render llms_txt / machine_graph_json / human_html"),
-            contract("set_diff", "deterministic added/removed set diff"),
+            contract("compile_manual", "compile numbered markdown to dual-recall manual summary; strict invisible/missing-null-mistyped handling"),
+            contract("lookup", "lookup one section by numbered id; strict invisible/missing-null-mistyped handling"),
+            contract("search", "search sections by query; strict invisible/missing-null-mistyped handling"),
+            contract("render", "render llms_txt / machine_graph_json / human_html; strict invisible/missing-null-mistyped handling"),
+            contract("set_diff", "deterministic added/removed set diff; strict invisible/missing-null-mistyped handling"),
         ],
         authority: Authority {
             mutation_class: MutationClass::ReadOnly,
