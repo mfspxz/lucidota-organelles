@@ -97,6 +97,33 @@ pub struct VerificationResult {
     pub detail: String,
 }
 
+fn bounded_detail(s: String) -> String {
+    let mut out: String = s
+        .chars()
+        .take(384)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c,
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                    | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                    | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                    | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 384 {
+        out.push('…');
+    }
+    out
+}
+
 #[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
 pub struct RuleEngine {
     // Wave128: BTreeMap — evaluation order was HashMap order,
@@ -120,6 +147,11 @@ impl RuleEngine {
     ) {
         // Wave128: re-registering silently replaced the rule;
         // first registration wins.
+        // Wave164: blank/padded/invisible rule names are lookalike
+        // identities and never register.
+        if !canonical_agent(name) {
+            return;
+        }
         self.rules
             .entry(name.to_string())
             .or_insert_with(|| Box::new(rule));
@@ -129,7 +161,20 @@ impl RuleEngine {
         claim: &[u8],
         evidence: &[OracleReceipt],
     ) -> (Valence, Vec<VerificationResult>) {
-        let mut results: Vec<_> = self.rules.values().map(|r| r(claim, evidence)).collect();
+        // Wave164: a rule reporting under another name, or with
+        // unbounded control-bearing detail, flowed verbatim into
+        // signed receipt findings. Force the registered name and
+        // bound/mask the detail.
+        let mut results: Vec<_> = self
+            .rules
+            .iter()
+            .map(|(name, r)| {
+                let mut result = r(claim, evidence);
+                result.rule_name = name.clone();
+                result.detail = bounded_detail(result.detail);
+                result
+            })
+            .collect();
         // Wave128: NaN/out-of-range confidence flowed into
         // findings verbatim; normalize to finite 0..=1.
         for r in &mut results {
@@ -200,7 +245,7 @@ fn canonical_agent(agent: &str) -> bool {
                     | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
                     | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
                     | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
-                    | '\u{e0020}'..='\u{e007f}')
+                    | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
         })
 }
 
@@ -269,6 +314,10 @@ impl VerificationGate for Oracle {
         if claim.len() > 1_000_000 {
             return Err(OracleError::InvalidInput("claim cap 1000000 bytes".into()));
         }
+        // Wave164: unbounded evidence copied into every receipt.
+        if evidence.len() > 10_000 {
+            return Err(OracleError::InvalidInput("evidence cap 10000".into()));
+        }
         let (verdict, results) = self.engine.evaluate(claim, evidence);
         let findings: Vec<_> = results
             .iter()
@@ -311,6 +360,13 @@ impl VerificationGate for Oracle {
         // (not counted) — before the fix, any hand-built struct counted.
         if quorum == 0 {
             return Err(OracleError::InsufficientEvidence);
+        }
+        // Wave164: direct-API bounds align with the organelle surface.
+        if quorum > 10_000 {
+            return Err(OracleError::InvalidInput("quorum cap 10000".into()));
+        }
+        if receipts.len() > 10_000 {
+            return Err(OracleError::InvalidInput("receipts cap 10000".into()));
         }
         let pk = self.public_key();
         // Distinct witnesses: replaying one signed receipt, or many

@@ -29,7 +29,7 @@ fn bounded_echo(s: &str) -> String {
                     | '\u{2060}'..='\u{206f}'
                     | '\u{2800}' | '\u{3164}'
                     | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
             {
                 '?'
             } else {
@@ -63,6 +63,11 @@ impl Registry {
         if text.contains('\r') {
             return Err("registry CR byte".into());
         }
+        // Wave164: registry entries are LF-terminated lines; a
+        // missing final newline is a non-canonical spelling.
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err("registry missing final newline".into());
+        }
         // Wave60: canonical form only — padded fields, leading-zero
         // or signed ids and uppercase world hashes were accepted
         // malleations of the registry format; entry count bounded.
@@ -80,7 +85,29 @@ impl Registry {
             if line.len() > 4096 {
                 return Err(format!("registry line {} too long", n + 1));
             }
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('#') {
+                // Wave164: canonical comments are "# " plus plain
+                // text (no controls/invisibles, no padding).
+                let body = line.strip_prefix('#').unwrap_or(line);
+                if !body.starts_with(' ')
+                    || body.trim() != body.trim_start()
+                    || body.chars().any(|c| {
+                        c.is_control()
+                            || matches!(c,
+                                '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                                | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+                                | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}'
+                                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                                | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                                | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                                | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+                    })
+                {
+                    return Err(format!("registry line {} comment not canonical", n + 1));
+                }
                 continue;
             }
             if m.len() >= 100_000 {
@@ -318,7 +345,16 @@ impl ChokePoint {
         // Fork gate: claimed prev must equal actual head.
         if req.claimed_prev != self.head() {
             let cache_key = (req.profile, req.epoch, req.claimed_prev, self.head());
-            if let Some(msg) = self.quarantine_cache.get(&cache_key) {
+            // Wave164: a cache hit must still be backed by stored
+            // quarantine evidence (external clear desynced it).
+            if self.quarantine_seen.len() != self.quarantine.len() {
+                self.quarantine_seen = self.quarantine.iter().cloned().collect();
+                self.quarantine_cache
+                    .retain(|_, msg| self.quarantine_seen.contains(msg));
+            }
+            if let Some(msg) = self.quarantine_cache.get(&cache_key)
+                && self.quarantine_seen.contains(msg)
+            {
                 return Outcome::Quarantined(msg.clone());
             }
             let frame = ForkQuarantineFrame {
@@ -401,6 +437,11 @@ pub fn witness_verify(chain_text: &str, registry_text: &str) -> Result<u64, Stri
     // Wave128: CRLF chain bytes are non-canonical.
     if chain_text.contains('\r') {
         return Err("chain CR byte".into());
+    }
+    // Wave164: a single trailing newline is the pinned file
+    // framing (equivalence golden); leading/double framing is not.
+    if chain_text.starts_with('\n') || chain_text.ends_with("\n\n") {
+        return Err("chain framing newline".into());
     }
     if chain_text.lines().count() > 1_000_000 {
         return Err("chain line cap 1000000".into());
@@ -666,12 +707,26 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     // Wave128: rename silently replaced a symlinked destination
     // (copying the target's permissions); refuse it like the
     // truth store refuses symlinked store files.
-    if let Ok(md) = std::fs::symlink_metadata(path)
-        && md.file_type().is_symlink()
-    {
+    if let Ok(md) = std::fs::symlink_metadata(path) {
+        if md.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "atomic_write destination is a symlink",
+            ));
+        }
+        // Wave164: rename silently replaced FIFOs/directories and
+        // other non-regular destinations.
+        if !md.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "atomic_write destination is not a regular file",
+            ));
+        }
+    }
+    if path.file_name().is_none() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "atomic_write destination is a symlink",
+            "atomic_write destination has no file name",
         ));
     }
     if !dir.exists() {

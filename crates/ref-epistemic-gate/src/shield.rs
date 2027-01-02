@@ -593,19 +593,41 @@ pub fn lint_building_manifest(m: &BuildingManifest) -> Vec<String> {
                 v.push(format!("{id}: repo UNKNOWN in REGISTRY manifest"));
             }
         } else if !(b.repo.split('/').count() == 2
-            && b.repo
-                .split('/')
-                .all(|part| !part.is_empty() && !part.contains(char::is_whitespace)))
+            && b.repo.split('/').all(|part| {
+                // Wave164: traversal/control/invisible repo parts.
+                !part.is_empty()
+                    && part != "."
+                    && part != ".."
+                    && part.trim() == part
+                    && !part.chars().any(|c| {
+                        c.is_control()
+                            || c.is_whitespace()
+                            || matches!(c,
+                                '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                                | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+                                | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}'
+                                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                                | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                                | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                                | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+                    })
+            }))
         {
             v.push(format!("{id}: repo must be owner/name"));
         }
         if registry && b.signer_epoch.is_none() {
             v.push(format!("{id}: signer_epoch required in REGISTRY manifest"));
         }
+        if b.signer_epoch == Some(0) {
+            v.push(format!("{id}: signer_epoch must be >= 1"));
+        }
         if !is_jurisdiction_tag(&b.data_region) {
             v.push(format!("{id}: data_region must be a jurisdiction tag"));
         }
-        if b.owner.trim().is_empty() || (registry && b.owner == "UNKNOWN") {
+        if b.owner.trim().is_empty()
+            || b.owner.trim() != b.owner
+            || (registry && b.owner == "UNKNOWN")
+        {
             v.push(format!("{id}: owner missing or UNKNOWN"));
         }
         if b.receipt_schema != SHIELD_SCHEMA {
@@ -622,7 +644,9 @@ pub fn lint_building_manifest(m: &BuildingManifest) -> Vec<String> {
         if b.pii_in_receipts {
             v.push(format!("{id}: pii_in_receipts must be false"));
         }
-        if b.privacy_boundary_doc.trim().is_empty() {
+        if b.privacy_boundary_doc.trim().is_empty()
+            || b.privacy_boundary_doc.trim() != b.privacy_boundary_doc
+        {
             v.push(format!("{id}: privacy_boundary_doc required"));
         }
     }

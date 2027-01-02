@@ -130,7 +130,7 @@
 use crate::canon::{to_canonical_bytes, CanonError};
 use crate::clock::{DeviceId, EvidenceId};
 use crate::hash::ContentDigest;
-use crate::identity::{IdentityError, KeyRegistry, PrincipalKind};
+use crate::identity::{is_canonical_id, IdentityError, KeyRegistry, PrincipalKind};
 use crate::lifecycle::LifecycleState;
 use crate::ternary::TernaryVerdict;
 use ed25519_dalek::{Signer, SigningKey};
@@ -1151,6 +1151,12 @@ impl Gate {
         checker: Checker,
     ) -> Result<(), GateError> {
         let check_name = check_name.into();
+        // Wave164: padded/invisible procedure names are lookalikes.
+        if !is_canonical_id(&check_name) {
+            return Err(GateError::PolicyMalformed(
+                "checker name not canonical".to_string(),
+            ));
+        }
         if self.checkers.contains_key(&check_name) {
             return Err(GateError::CheckerAlreadyRegistered { check: check_name });
         }
@@ -1207,17 +1213,25 @@ impl Gate {
     /// Only an Operator-attested governor key admits policy.
     pub fn admit_policy(&self, sealed: &SealedPolicy) -> Result<AdmittedPolicy, GateError> {
         // Schema validation before any evaluation.
-        if sealed.policy.policy_id.trim().is_empty() {
-            return Err(GateError::PolicyMalformed("policy_id is empty".to_string()));
+        if !is_canonical_id(&sealed.policy.policy_id) {
+            return Err(GateError::PolicyMalformed(
+                "policy_id not canonical".to_string(),
+            ));
+        }
+        // Wave164: a bps cap above 10000 is not a share of anything.
+        if sealed.policy.max_ai_bps > 10_000 {
+            return Err(GateError::PolicyMalformed(
+                "max_ai_bps must be <= 10000".to_string(),
+            ));
         }
         if sealed.policy.version == 0 {
             return Err(GateError::PolicyMalformed(
                 "policy version must be >= 1".to_string(),
             ));
         }
-        if sealed.governor_id.trim().is_empty() {
+        if !is_canonical_id(&sealed.governor_id) {
             return Err(GateError::PolicyMalformed(
-                "governor_id is empty".to_string(),
+                "governor_id not canonical".to_string(),
             ));
         }
         let signature = sealed

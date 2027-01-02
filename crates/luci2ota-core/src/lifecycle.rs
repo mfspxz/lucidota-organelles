@@ -28,6 +28,7 @@
 //! the single receipt type is now [`crate::gate::SealedReceipt`].
 
 use crate::gate::DoneProof;
+use crate::identity::is_canonical_id;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -146,7 +147,8 @@ impl LifecycleState {
                 _,
             ) => Err(LifecycleError::TerminalState(s)),
             (Self::Unassigned, LifecycleEvent::StartWorkflowDesign { draft_workflow_id }) => {
-                if draft_workflow_id.trim().is_empty() {
+                // Wave164: padded/invisible ids are lookalike identities.
+                if !is_canonical_id(&draft_workflow_id) {
                     return Err(LifecycleError::EmptyWorkflowId);
                 }
                 Ok(Self::WorkflowBuilding { draft_workflow_id })
@@ -158,10 +160,10 @@ impl LifecycleState {
                     execution_id,
                 },
             ) => {
-                if workflow_id.trim().is_empty() {
+                if !is_canonical_id(&workflow_id) {
                     return Err(LifecycleError::EmptyWorkflowId);
                 }
-                if execution_id.trim().is_empty() {
+                if !is_canonical_id(&execution_id) {
                     return Err(LifecycleError::EmptyExecutionId);
                 }
                 Ok(Self::InFlight {
@@ -197,7 +199,7 @@ impl LifecycleState {
                 })
             }
             (_, LifecycleEvent::Supersede { by_workflow_id }) => {
-                if by_workflow_id.trim().is_empty() {
+                if !is_canonical_id(&by_workflow_id) {
                     return Err(LifecycleError::EmptyWorkflowId);
                 }
                 Ok(Self::Superseded { by_workflow_id })

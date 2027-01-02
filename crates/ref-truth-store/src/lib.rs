@@ -149,7 +149,7 @@ fn is_invisible(c: char) -> bool {
         | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
         | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 pub fn validate_record(entity: &str, payload: &serde_json::Value) -> Result<(), String> {
@@ -311,6 +311,11 @@ pub struct FileTruthStore {
     /// the next append must terminate it first or the two
     /// records merge into one corrupt line.
     needs_newline: bool,
+    /// Wave164: (len, inode) of the store file as last seen by
+    /// this handle; external deletion/replacement/truncation
+    /// before an append must fail instead of silently losing
+    /// every prior record on reopen.
+    expected_file: Option<(u64, u64)>,
 }
 
 impl FileTruthStore {
@@ -362,6 +367,7 @@ impl FileTruthStore {
             Ok(buf)
         })();
         let mut needs_newline = false;
+        let mut expected_file = None;
         match read_result {
             Ok(text) => {
                 // Wave128: CRLF bytes were silently normalized
@@ -374,6 +380,16 @@ impl FileTruthStore {
                     ));
                 }
                 needs_newline = !text.is_empty() && !text.ends_with('\n');
+                if let Ok(md) = std::fs::metadata(&path) {
+                    #[cfg(unix)]
+                    let inode = {
+                        use std::os::unix::fs::MetadataExt;
+                        md.ino()
+                    };
+                    #[cfg(not(unix))]
+                    let inode = 0u64;
+                    expected_file = Some((md.len(), inode));
+                }
                 // Wave128: tighten a pre-existing loose store on
                 // open, not only on the next upsert.
                 #[cfg(unix)]
@@ -424,6 +440,19 @@ impl FileTruthStore {
                             ),
                         ));
                     }
+                    // Wave164: only the exact store-written spelling
+                    // replays (padded/reordered/duplicate-key lines
+                    // forked the canonical on-disk form).
+                    if serde_json::to_string(&rec).map_err(std::io::Error::other)? != line {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "truth-store {} line {}: non-canonical record line",
+                                path.display(),
+                                n + 1
+                            ),
+                        ));
+                    }
                     let is_new = inner.read(&rec.id).is_none();
                     if is_new && inner.len() >= MAX_RECORDS {
                         return Err(std::io::Error::new(
@@ -441,6 +470,7 @@ impl FileTruthStore {
             path,
             inner,
             needs_newline,
+            expected_file,
         })
     }
 
@@ -458,6 +488,31 @@ impl FileTruthStore {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "truth-store path is not a regular file",
+                ));
+            }
+        }
+        // Wave164: refuse to append onto a file that was deleted,
+        // replaced or truncated behind this handle.
+        {
+            #[cfg(unix)]
+            let current = std::fs::metadata(&self.path).ok().map(|md| {
+                use std::os::unix::fs::MetadataExt;
+                (md.len(), md.ino())
+            });
+            #[cfg(not(unix))]
+            let current = std::fs::metadata(&self.path)
+                .ok()
+                .map(|md| (md.len(), 0u64));
+            let mismatch = match (self.expected_file, current) {
+                (Some(expected), Some(actual)) => expected != actual,
+                (Some(_), None) => true,
+                (None, Some((len, _))) => len > 0,
+                (None, None) => false,
+            };
+            if mismatch {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "truth-store file changed externally since open",
                 ));
             }
         }
@@ -504,6 +559,16 @@ impl FileTruthStore {
         writeln!(f, "{line}")?;
         f.sync_all()?;
         self.needs_newline = false;
+        if let Ok(md) = f.metadata() {
+            #[cfg(unix)]
+            let inode = {
+                use std::os::unix::fs::MetadataExt;
+                md.ino()
+            };
+            #[cfg(not(unix))]
+            let inode = 0u64;
+            self.expected_file = Some((md.len(), inode));
+        }
         self.inner.upsert(entity, payload);
         Ok(id)
     }
@@ -533,6 +598,17 @@ use std::sync::{Arc, Mutex};
 
 /// Wave93: unknown op/field echoes were unbounded with
 /// control/bidi characters verbatim.
+fn shape(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
 fn bounded_echo(s: &str) -> String {
     let mut out: String = s
         .chars()
@@ -557,7 +633,7 @@ fn manifest() -> OrganelleManifest {
         name: "truth-store".to_string(),
         codon: "ts".to_string(),
         version: "0.1.0".to_string(),
-        description: "candidate content-hash-ID truth store (upsert/read, dedup by construction)"
+        description: "candidate content-hash-ID truth store (upsert/read, dedup by construction); strict field handling: missing/null/mistyped distinct, unknown fields rejected"
             .to_string(),
         contracts: vec![
             Contract {
@@ -644,13 +720,14 @@ impl Organelle for TruthStoreOrganelle {
                 )))
             }
         };
-        let obj = input
-            .as_object()
-            .ok_or_else(|| OrganelleError::failed("input must be object"))?;
-        if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        let obj = input.as_object().ok_or_else(|| {
+            OrganelleError::failed(format!("input must be object, got {}", shape(&input)))
+        })?;
+        if let Some((k, v)) = obj.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
             return Err(OrganelleError::failed(format!(
-                "unknown field {}",
-                bounded_echo(k)
+                "unknown field {} ({})",
+                bounded_echo(k),
+                shape(v)
             )));
         }
         match op {
@@ -659,7 +736,10 @@ impl Organelle for TruthStoreOrganelle {
                 let entity = match input.get("entity") {
                     None => return Err(OrganelleError::failed("missing field entity")),
                     Some(v) => v.as_str().ok_or_else(|| {
-                        OrganelleError::failed("mistyped field entity: want string")
+                        OrganelleError::failed(format!(
+                            "mistyped field entity: want string, got {}",
+                            shape(v)
+                        ))
                     })?,
                 };
                 if input.get("payload").is_none() {
@@ -679,9 +759,12 @@ impl Organelle for TruthStoreOrganelle {
             "read" => {
                 let id = match input.get("id") {
                     None => return Err(OrganelleError::failed("missing field id")),
-                    Some(v) => v
-                        .as_str()
-                        .ok_or_else(|| OrganelleError::failed("mistyped field id: want string"))?,
+                    Some(v) => v.as_str().ok_or_else(|| {
+                        OrganelleError::failed(format!(
+                            "mistyped field id: want string, got {}",
+                            shape(v)
+                        ))
+                    })?,
                 };
                 if id.len() != 64
                     || !id

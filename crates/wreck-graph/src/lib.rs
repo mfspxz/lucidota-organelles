@@ -23,7 +23,7 @@ fn is_invisible(c: char) -> bool {
         | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
         | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
         | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// Wave93: identity comparison key — padded or invisible-padded
@@ -58,7 +58,18 @@ fn bounded_detail(s: String) -> String {
 /// `src\x` are the same file as `src/x`; measuring the raw
 /// string let every spelling bypass file patterns.
 fn normalize_path(path: &str) -> String {
-    let replaced = path.replace('\\', "/");
+    // Wave164: absolute and drive-prefixed spellings of the same
+    // repo file measured as different files. Strip the root/drive
+    // prefix so every spelling normalizes to the repo-relative path.
+    let replaced: String = path
+        .replace('\\', "/")
+        .chars()
+        .filter(|c| !is_invisible(*c))
+        .collect();
+    let replaced = match replaced.as_bytes() {
+        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => replaced[2..].to_string(),
+        _ => replaced,
+    };
     let absolute = replaced.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for part in replaced.split('/') {
@@ -74,12 +85,8 @@ fn normalize_path(path: &str) -> String {
             _ => parts.push(part),
         }
     }
-    let joined = parts.join("/");
-    if absolute {
-        format!("/{joined}")
-    } else {
-        joined
-    }
+    let _ = absolute;
+    parts.join("/")
 }
 
 /// One file's changed line ranges, in the *new* (head) revision numbering
@@ -290,13 +297,13 @@ pub fn classify(
     // Wave93: duplicate rules duplicated the conflict; padded /
     // invisible-padded contract declarations evaded the check.
     let a_contracts: HashSet<String> = a.contracts.iter().map(|c| canonical_key(c)).collect();
-    let mut seen_rules: HashSet<(&str, &str, &str, &[String])> = HashSet::new();
+    // Wave164: rules differing only in reason/pattern spelling
+    // duplicated the same policy conflict.
+    let mut seen_rules: HashSet<(String, String)> = HashSet::new();
     for rule in &policy.rules {
         if !seen_rules.insert((
-            &rule.id,
-            &rule.forbidden_contract,
-            &rule.reason,
-            &rule.file_patterns,
+            canonical_key(&rule.id),
+            canonical_key(&rule.forbidden_contract),
         )) {
             continue;
         }
@@ -429,35 +436,47 @@ pub fn build_candidate(
     let mut rejected: Vec<(String, Vec<ConflictRef>)> = vec![];
     let mut merged_now: HashSet<String> = merged.clone();
 
+    // Wave164: dependency on a later-sorting candidate in the same
+    // set was rejected in a single greedy pass. Evaluate to a
+    // fixpoint: hard conflicts (identity/policy/pairwise) reject
+    // immediately, dependency-only conflicts defer while their
+    // dependency is still pending; no progress = cycle/missing.
+    struct Pending {
+        view: ChangeView,
+        id_conflicts: Vec<ConflictRef>,
+        policy_conflicts: Vec<ConflictRef>,
+    }
     let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut pending: Vec<Pending> = Vec::new();
     for v in views {
-        let mut conflicts = vec![];
-        // Wave60: duplicate/blank change identities were accepted
-        // (same id twice in `accepted`, merged_now ambiguous).
-        // Wave127: invisible/control change_ids were accepted.
+        let mut id_conflicts = vec![];
         if v.change_id.trim().is_empty()
             || v.change_id.trim() != v.change_id
             || v.change_id
                 .chars()
                 .any(|c| c.is_control() || is_invisible(c))
         {
-            conflicts.push(ConflictRef {
+            id_conflicts.push(ConflictRef {
                 with_change: "POLICY".to_string(),
                 kind: ConflictKind::Policy,
                 detail: bounded_detail(format!("blank or padded change_id {:?}", v.change_id)),
             });
         } else if !seen_ids.insert(canonical_key(&v.change_id)) {
-            conflicts.push(ConflictRef {
+            id_conflicts.push(ConflictRef {
                 with_change: "POLICY".to_string(),
                 kind: ConflictKind::Policy,
                 detail: bounded_detail(format!("duplicate change_id {}", v.change_id)),
             });
         }
-        // policy self-check (classify reports it per pair; do it once here)
-        // Wave60: measure file patterns (incl. skipped files) here
-        // too — declared-only checking let the builder accept what
-        // classify flags as a measured policy violation.
+        let mut policy_conflicts = vec![];
+        let mut seen_rules: HashSet<(String, String)> = HashSet::new();
         for rule in &policy.rules {
+            if !seen_rules.insert((
+                canonical_key(&rule.id),
+                canonical_key(&rule.forbidden_contract),
+            )) {
+                continue;
+            }
             let measured = v
                 .files
                 .iter()
@@ -471,7 +490,7 @@ pub fn build_candidate(
                     .any(|c| canonical_key(c) == canonical_key(&rule.forbidden_contract)))
                 || measured
             {
-                conflicts.push(ConflictRef {
+                policy_conflicts.push(ConflictRef {
                     with_change: "POLICY".to_string(),
                     kind: ConflictKind::Policy,
                     detail: bounded_detail(format!(
@@ -481,52 +500,124 @@ pub fn build_candidate(
                 });
             }
         }
-        // dependency check against already-merged + accepted-this-round
-        let merged_keys: HashSet<String> = merged_now.iter().map(|m| canonical_key(m)).collect();
-        for dep in &v.dependencies {
-            if canonical_key(dep).is_empty() {
-                continue;
-            }
-            if !merged_keys.contains(&canonical_key(dep)) {
-                conflicts.push(ConflictRef {
-                    with_change: dep.clone(),
-                    kind: ConflictKind::Dependency,
-                    detail: bounded_detail(format!("{} depends on unmerged {}", v.change_id, dep)),
-                });
-            }
+        pending.push(Pending {
+            view: v,
+            id_conflicts,
+            policy_conflicts,
+        });
+    }
+
+    loop {
+        if pending.is_empty() {
+            break;
         }
-        // pairwise against accepted
-        for a in &accepted {
-            for c in classify(&v, a, &merged_now, &Policy::default()) {
-                // skip policy dupes (already checked above)
-                if c.kind != ConflictKind::Policy {
-                    conflicts.push(c);
+        let pending_ids: HashSet<String> = pending
+            .iter()
+            .map(|p| canonical_key(&p.view.change_id))
+            .collect();
+        let mut progress = false;
+        let mut next: Vec<Pending> = Vec::new();
+        for item in pending {
+            let v = &item.view;
+            let mut conflicts = item.id_conflicts.clone();
+            conflicts.extend(item.policy_conflicts.iter().cloned());
+            let merged_keys: HashSet<String> =
+                merged_now.iter().map(|m| canonical_key(m)).collect();
+            let mut dep_conflicts = vec![];
+            let mut deferrable = true;
+            for dep in &v.dependencies {
+                let dep_key = canonical_key(dep);
+                if dep_key.is_empty() {
+                    continue;
+                }
+                if !merged_keys.contains(&dep_key) {
+                    if !pending_ids.contains(&dep_key) || dep_key == canonical_key(&v.change_id) {
+                        deferrable = false;
+                    }
+                    dep_conflicts.push(ConflictRef {
+                        with_change: dep.clone(),
+                        kind: ConflictKind::Dependency,
+                        detail: bounded_detail(format!(
+                            "{} depends on unmerged {}",
+                            v.change_id, dep
+                        )),
+                    });
                 }
             }
+            for a in &accepted {
+                for c in classify(v, a, &merged_now, &Policy::default()) {
+                    if c.kind != ConflictKind::Policy {
+                        conflicts.push(c);
+                    }
+                }
+            }
+            if conflicts.is_empty() && dep_conflicts.is_empty() {
+                merged_now.insert(v.change_id.clone());
+                accepted.push(item.view);
+                progress = true;
+            } else if conflicts.is_empty() && deferrable {
+                next.push(item);
+            } else {
+                conflicts.extend(dep_conflicts);
+                conflicts.sort_by(|a, b| {
+                    (&a.kind_str(), &a.with_change, &a.detail).cmp(&(
+                        &b.kind_str(),
+                        &b.with_change,
+                        &b.detail,
+                    ))
+                });
+                conflicts.dedup_by(|a, b| {
+                    a.kind_str() == b.kind_str()
+                        && a.with_change == b.with_change
+                        && a.detail == b.detail
+                });
+                rejected.push((item.view.change_id.clone(), conflicts));
+                progress = true;
+            }
         }
-        // dedup identical (kind, with_change, detail)
-        conflicts.sort_by(|a, b| {
-            (&a.kind_str(), &a.with_change, &a.detail).cmp(&(
-                &b.kind_str(),
-                &b.with_change,
-                &b.detail,
-            ))
-        });
-        conflicts.dedup_by(|a, b| {
-            a.kind_str() == b.kind_str() && a.with_change == b.with_change && a.detail == b.detail
-        });
-
-        if conflicts.is_empty() {
-            merged_now.insert(v.change_id.clone());
-            accepted.push(v);
-        } else {
-            rejected.push((v.change_id.clone(), conflicts));
+        pending = next;
+        if !progress {
+            // Remaining pending form dependency cycles (or depend
+            // on rejected changes): reject with dependency reasons.
+            for item in pending.drain(..) {
+                let v = &item.view;
+                let merged_keys: HashSet<String> =
+                    merged_now.iter().map(|m| canonical_key(m)).collect();
+                let mut conflicts = vec![];
+                for dep in &v.dependencies {
+                    let dep_key = canonical_key(dep);
+                    if !dep_key.is_empty() && !merged_keys.contains(&dep_key) {
+                        conflicts.push(ConflictRef {
+                            with_change: dep.clone(),
+                            kind: ConflictKind::Dependency,
+                            detail: bounded_detail(format!(
+                                "{} depends on unmerged {}",
+                                v.change_id, dep
+                            )),
+                        });
+                    }
+                }
+                conflicts.sort_by(|a, b| {
+                    (&a.kind_str(), &a.with_change, &a.detail).cmp(&(
+                        &b.kind_str(),
+                        &b.with_change,
+                        &b.detail,
+                    ))
+                });
+                conflicts.dedup_by(|a, b| {
+                    a.kind_str() == b.kind_str()
+                        && a.with_change == b.with_change
+                        && a.detail == b.detail
+                });
+                rejected.push((item.view.change_id.clone(), conflicts));
+            }
+            break;
         }
     }
-    (
-        accepted.into_iter().map(|v| v.change_id).collect(),
-        rejected,
-    )
+    let mut accepted_ids: Vec<String> = accepted.into_iter().map(|v| v.change_id).collect();
+    accepted_ids.sort();
+    rejected.sort_by(|a, b| a.0.cmp(&b.0));
+    (accepted_ids, rejected)
 }
 
 trait KindStr {
@@ -557,10 +648,14 @@ impl ChangeIndex {
         let mut idx = ChangeIndex::default();
         for v in views {
             for f in &v.files {
-                idx.by_file
-                    .entry(normalize_path(&f.path))
-                    .or_default()
-                    .push(v.change_id.clone());
+                // Wave164: blank paths indexed under "".
+                let key = normalize_path(&f.path);
+                if !key.is_empty() {
+                    idx.by_file
+                        .entry(key)
+                        .or_default()
+                        .push(v.change_id.clone());
+                }
             }
             // Wave127: index keys were raw spellings, splitting one
             // identity across padded/invisible variants.

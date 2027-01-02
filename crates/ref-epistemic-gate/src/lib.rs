@@ -66,7 +66,7 @@ mod organelle_impl {
             name: "epistemic-gate".to_string(),
             codon: "eg".to_string(),
             version: "1.0.0".to_string(),
-            description: "receipt-based Candidate→Proven verification gate (pt-oracle harvest)"
+            description: "receipt-based Candidate→Proven verification gate (pt-oracle harvest); strict field handling: missing/null/mistyped distinct, unknown fields rejected"
                 .to_string(),
             contracts: vec![
                 Contract {
@@ -209,7 +209,7 @@ mod organelle_impl {
                         | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
                         | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
                         | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
-                        | '\u{e0020}'..='\u{e007f}')
+                        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
                 {
                     '?'
                 } else {
@@ -223,11 +223,25 @@ mod organelle_impl {
         out
     }
 
+    fn shape(v: &Value) -> &'static str {
+        match v {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        }
+    }
+
     fn req_str<'a>(input: &'a Value, field: &str) -> Result<&'a str, OrganelleError> {
         match input.get(field) {
             None => Err(OrganelleError::failed(format!("missing field {field}"))),
             Some(v) => v.as_str().ok_or_else(|| {
-                OrganelleError::failed(format!("mistyped field {field}: want string"))
+                OrganelleError::failed(format!(
+                    "mistyped field {field}: want string, got {}",
+                    shape(v)
+                ))
             }),
         }
     }
@@ -245,12 +259,14 @@ mod organelle_impl {
                     {
                         Some(f) => Ok(f as u64),
                         None => Err(OrganelleError::failed(format!(
-                            "mistyped field {field}: want exact non-negative integer"
+                            "mistyped field {field}: want exact non-negative integer, got {}",
+                            shape(v)
                         ))),
                     }
                 } else {
                     Err(OrganelleError::failed(format!(
-                        "mistyped field {field}: want non-negative integer"
+                        "mistyped field {field}: want non-negative integer, got {}",
+                        shape(v)
                     )))
                 }
             }
@@ -299,13 +315,14 @@ mod organelle_impl {
                     )))
                 }
             };
-            let obj = input
-                .as_object()
-                .ok_or_else(|| OrganelleError::failed("input must be object"))?;
-            if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+            let obj = input.as_object().ok_or_else(|| {
+                OrganelleError::failed(format!("input must be object, got {}", shape(&input)))
+            })?;
+            if let Some((k, v)) = obj.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
                 return Err(OrganelleError::failed(format!(
-                    "unknown field {}",
-                    bounded_echo(k)
+                    "unknown field {} ({})",
+                    bounded_echo(k),
+                    shape(v)
                 )));
             }
             match op {
@@ -358,7 +375,10 @@ mod organelle_impl {
                     let revoked = match input.get("revoked") {
                         None => false,
                         Some(v) => v.as_bool().ok_or_else(|| {
-                            OrganelleError::failed("mistyped field revoked: want boolean")
+                            OrganelleError::failed(format!(
+                                "mistyped field revoked: want boolean, got {}",
+                                shape(v)
+                            ))
                         })?,
                     };
                     let trust = super::TrustedSigner {

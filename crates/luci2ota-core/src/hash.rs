@@ -65,6 +65,15 @@ impl ContentDigest {
 
     /// Parse from a 64-character hex string.
     pub fn from_hex(s: &str) -> Result<Self, DigestError> {
+        // Wave164: uppercase hex is a malleated spelling of the digest.
+        if !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(DigestError::InvalidHex(
+                "digest must be lowercase hex".to_string(),
+            ));
+        }
         let bytes = hex::decode(s).map_err(|e| DigestError::InvalidHex(e.to_string()))?;
         let arr: [u8; 32] = bytes
             .try_into()

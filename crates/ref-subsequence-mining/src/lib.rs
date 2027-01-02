@@ -14,6 +14,17 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+// Wave164: missing/null/mistyped distinct, naming the actual shape.
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
 
 /// Wave93: unknown op/field echoes were unbounded and carried
 /// control/bidi characters verbatim into error messages.
@@ -46,7 +57,7 @@ fn is_invisible(c: char) -> bool {
         | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
         | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
         | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 use std::collections::{BTreeMap, BTreeSet};
 pub fn mine(
@@ -202,18 +213,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // Wave59: unknown/typo'd fields were silently ignored.
             let obj = input
                 .as_object()
-                .ok_or_else(|| err("mine: input must be object"))?;
-            for k in obj.keys() {
+                .ok_or_else(|| err(format!("mine: input must be object, got {}", shape(input))))?;
+            for (k, v) in obj.iter() {
                 if !["sequences", "min_support", "max_len"].contains(&k.as_str()) {
-                    return Err(err(format!("mine: unknown field {}", bounded_echo(k))));
+                    return Err(err(format!(
+                        "mine: unknown field {} ({})",
+                        bounded_echo(k),
+                        shape(v)
+                    )));
                 }
             }
             let raw = match input.get("sequences") {
                 None => return Err(err("missing field \"sequences\"")),
                 Some(v) => v.as_array().ok_or_else(|| {
-                    err("mistyped field \"sequences\": must be array of token arrays")
+                    err(format!(
+                        "mistyped field \"sequences\": want array of token arrays, got {}",
+                        shape(v)
+                    ))
                 })?,
             };
+            if raw.is_empty() {
+                return Err(err("mine: empty sequences array"));
+            }
             // Wave93: caps were checked in mine() only after every
             // token had been cloned; check shape/counts first.
             if raw.len() > 10_000 {
@@ -221,9 +242,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let mut total_tokens: usize = 0;
             for s in raw {
-                let a = s
-                    .as_array()
-                    .ok_or_else(|| err("each sequence must be an array"))?;
+                let a = s.as_array().ok_or_else(|| {
+                    err(format!("mistyped sequence: want array, got {}", shape(s)))
+                })?;
+                if a.is_empty() {
+                    return Err(err("mine: empty sequence"));
+                }
                 total_tokens += a.len();
                 if total_tokens > 1_000_000 {
                     return Err(err("mine: input too large"));
@@ -236,13 +260,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let mut seqs = Vec::new();
             for s in raw {
-                let a = s
-                    .as_array()
-                    .ok_or_else(|| err("each sequence must be an array"))?;
+                let a = s.as_array().ok_or_else(|| {
+                    err(format!("mistyped sequence: want array, got {}", shape(s)))
+                })?;
+                if a.is_empty() {
+                    return Err(err("mine: empty sequence"));
+                }
                 seqs.push(
                     a.iter()
                         .map(|t| match t.as_str() {
-                            None => Err(err("mistyped token: must be string")),
+                            None => Err(err(format!(
+                                "mistyped token: want string, got {}",
+                                shape(t)
+                            ))),
                             Some("") => Err(err("empty token: tokens must be non-empty")),
                             Some(x) => Ok(x.to_string()),
                         })
@@ -251,28 +281,37 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             // Wave29: present-but-mistyped max_len silently defaulted to 4;
             // absent keeps the default. Huge u64 values must not truncate.
-            let bounded = |v: &Value, what: &str| -> Result<usize, OrganelleError> {
+            let bounded = |v: &Value, what: &str, max: u64| -> Result<usize, OrganelleError> {
                 // Wave59: integral floats (2.0) are valid JSON Schema
                 // integers the host gate accepts; accept them here.
                 if let Some(n) = v.as_u64() {
+                    if n > max {
+                        return Err(err(format!(
+                            "mistyped {what}: must be an exact integer <= {max}"
+                        )));
+                    }
                     return usize::try_from(n).map_err(|_| err(format!("{what} too large")));
                 }
                 match v.as_f64() {
-                    Some(f) if f.is_finite() && f.fract() == 0.0 && f >= 0.0 => {
-                        if f > usize::MAX as f64 {
-                            Err(err(format!("{what} too large")))
-                        } else {
-                            Ok(f as usize)
-                        }
+                    // Wave164: only exact integers (<= 2^53, no -0.0);
+                    // larger integral floats rounded/saturated in cast.
+                    Some(f)
+                        if f.is_finite()
+                            && f.fract() == 0.0
+                            && (0.0..=max as f64).contains(&f)
+                            && !(f == 0.0 && f.is_sign_negative()) =>
+                    {
+                        Ok(f as usize)
                     }
                     _ => Err(err(format!(
-                        "mistyped {what}: must be a non-negative integer"
+                        "mistyped {what}: must be an exact non-negative integer, got {}",
+                        shape(v)
                     ))),
                 }
             };
             let max_len = match input.get("max_len") {
                 None => 4,
-                Some(v) => bounded(v, "max_len")?,
+                Some(v) => bounded(v, "max_len", 16)?,
             };
             mine(
                 &seqs,
@@ -281,6 +320,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .get("min_support")
                         .ok_or_else(|| err("missing field \"min_support\""))?,
                     "min_support",
+                    10_000,
                 )?,
                 max_len,
             )
@@ -295,8 +335,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "subsequence-mining".to_string(), codon: "sm".to_string(),
-        version: "1.0.0".to_string(), description: "Frequent contiguous subsequence mining for workflow discovery (open-sable.workflow-discovery)".to_string(),
-        contracts: vec![Contract { op: "mine".to_string(), description: "frequent contiguous patterns with support/occurrences/maximal".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sequences","min_support"],"properties":{"sequences":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":256}}},"min_support":{"type":"integer","minimum":1,"maximum":10000},"max_len":{"type":"integer","minimum":2,"maximum":16,"default":4}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
+        version: "1.0.0".to_string(), description: "Frequent contiguous subsequence mining for workflow discovery (open-sable.workflow-discovery); strict field handling: missing/null/mistyped distinct, unknown fields rejected".to_string(),
+        contracts: vec![Contract { op: "mine".to_string(), description: "frequent contiguous patterns with support/occurrences/maximal; strict input validation".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sequences","min_support"],"properties":{"sequences":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":256}}},"min_support":{"type":"integer","minimum":1,"maximum":10000},"max_len":{"type":"integer","minimum":2,"maximum":16,"default":4}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.into(), chain: true },

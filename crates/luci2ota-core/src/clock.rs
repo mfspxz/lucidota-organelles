@@ -74,10 +74,19 @@ impl HlcTimestamp {
                 logical: 0,
             }
         } else {
-            Self {
-                wall_ms: prev.wall_ms,
-                logical: prev.logical.saturating_add(1),
-            }
+            Self::advance(prev.wall_ms, prev.logical)
+        }
+    }
+
+    /// Wave164: saturating the logical counter pinned the clock at
+    /// `(wall, u32::MAX)` forever; overflow advances the wall instead.
+    fn advance(wall_ms: u64, logical: u32) -> Self {
+        match logical.checked_add(1) {
+            Some(logical) => Self { wall_ms, logical },
+            None => Self {
+                wall_ms: wall_ms.saturating_add(1),
+                logical: 0,
+            },
         }
     }
 
@@ -85,20 +94,11 @@ impl HlcTimestamp {
     pub fn observe(local: Self, remote: Self, now_wall_ms: u64) -> Self {
         let max_wall = local.wall_ms.max(remote.wall_ms).max(now_wall_ms);
         if max_wall == local.wall_ms && max_wall == remote.wall_ms {
-            Self {
-                wall_ms: max_wall,
-                logical: local.logical.max(remote.logical).saturating_add(1),
-            }
+            Self::advance(max_wall, local.logical.max(remote.logical))
         } else if max_wall == local.wall_ms {
-            Self {
-                wall_ms: max_wall,
-                logical: local.logical.saturating_add(1),
-            }
+            Self::advance(max_wall, local.logical)
         } else if max_wall == remote.wall_ms {
-            Self {
-                wall_ms: max_wall,
-                logical: remote.logical.saturating_add(1),
-            }
+            Self::advance(max_wall, remote.logical)
         } else {
             Self {
                 wall_ms: max_wall,

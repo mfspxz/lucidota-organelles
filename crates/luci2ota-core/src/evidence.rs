@@ -7,7 +7,9 @@
 use crate::canon::{to_canonical_bytes, CanonError};
 use crate::clock::{EvidenceId, HlcTimestamp};
 use crate::hash::ContentDigest;
-use crate::identity::{IdentityError, KeyRegistry, OriginMeta, PrincipalKind};
+use crate::identity::{
+    is_canonical_id, is_invisible, IdentityError, KeyRegistry, OriginMeta, PrincipalKind,
+};
 use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -169,6 +171,71 @@ pub enum EvidenceError {
         claimed: PrincipalKind,
         attested: PrincipalKind,
     },
+    #[error("invalid evidence header: {0}")]
+    InvalidHeader(&'static str),
+}
+
+/// Wave164: header shape was bound by seal/verify whatever arrived
+/// (seq 0, genesis with a predecessor, later box with none,
+/// duplicate parents, unknown schema, path/control filenames,
+/// blank origin identities).
+fn validate_header(header: &EvidenceHeader) -> Result<(), EvidenceError> {
+    if header.schema_version != 1 {
+        return Err(EvidenceError::InvalidHeader("schema_version must be 1"));
+    }
+    if header.id.local_seq == 0 {
+        return Err(EvidenceError::InvalidHeader("local_seq must be >= 1"));
+    }
+    if !is_canonical_id(&header.id.device_id.0) {
+        return Err(EvidenceError::InvalidHeader("device_id not canonical"));
+    }
+    match (header.id.local_seq, &header.prev_box_digest) {
+        (1, Some(_)) => {
+            return Err(EvidenceError::InvalidHeader(
+                "genesis box must not claim a predecessor",
+            ))
+        }
+        (seq, None) if seq > 1 => {
+            return Err(EvidenceError::InvalidHeader(
+                "non-genesis box must bind prev_box_digest",
+            ))
+        }
+        _ => {}
+    }
+    if header.parent_ids.len() > 1024 {
+        return Err(EvidenceError::InvalidHeader("parent_ids cap 1024"));
+    }
+    let mut parents = std::collections::BTreeSet::new();
+    for parent in &header.parent_ids {
+        if parent.local_seq == 0 || !is_canonical_id(&parent.device_id.0) {
+            return Err(EvidenceError::InvalidHeader("parent id not canonical"));
+        }
+        if !parents.insert((&parent.device_id.0, parent.local_seq)) {
+            return Err(EvidenceError::InvalidHeader("duplicate parent id"));
+        }
+    }
+    if !is_canonical_id(&header.origin.speaker_id.0)
+        || !is_canonical_id(&header.origin.source_ip)
+        || !is_canonical_id(&header.origin.channel)
+    {
+        return Err(EvidenceError::InvalidHeader(
+            "origin identity not canonical",
+        ));
+    }
+    if let Some(name) = &header.filename {
+        if name.is_empty()
+            || name.chars().count() > 256
+            || name.trim() != name.as_str()
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+            || name.chars().any(|c| c.is_control() || is_invisible(c))
+        {
+            return Err(EvidenceError::InvalidHeader("filename not canonical"));
+        }
+    }
+    Ok(())
 }
 
 impl EvidenceBox {
@@ -178,6 +245,7 @@ impl EvidenceBox {
         header: EvidenceHeader,
         signing_key: Option<&SigningKey>,
     ) -> Result<Self, EvidenceError> {
+        validate_header(&header)?;
         let canon = to_canonical_bytes(&header)?;
         let box_digest = ContentDigest::hash_domain(EVIDENCE_SIG_DOMAIN, &canon);
         let signature_hex = signing_key.map(|sk| {
@@ -198,6 +266,7 @@ impl EvidenceBox {
         registry: &KeyRegistry,
         raw_payload: Option<&[u8]>,
     ) -> Result<PrincipalKind, EvidenceError> {
+        validate_header(&self.header)?;
         let canon = to_canonical_bytes(&self.header)?;
         let expected_digest = ContentDigest::hash_domain(EVIDENCE_SIG_DOMAIN, &canon);
         if expected_digest != self.box_digest {

@@ -29,7 +29,48 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match ref_subsequence_mining::handle_op(v["op"].as_str().unwrap_or(""), &v["input"]) {
+    // Wave164: strict envelope — missing/null/mistyped op/input
+    // distinct, unknown top-level fields rejected (no defaults).
+    fn shape(v: &serde_json::Value) -> &'static str {
+        match v {
+            serde_json::Value::Null => "null",
+            serde_json::Value::Bool(_) => "boolean",
+            serde_json::Value::Number(_) => "number",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Array(_) => "array",
+            serde_json::Value::Object(_) => "object",
+        }
+    }
+    let envelope = (|| -> Result<(&str, &serde_json::Value), String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| format!("mistyped envelope: want object, got {}", shape(&v)))?;
+        for (k, val) in obj.iter() {
+            if !["op", "input"].contains(&k.as_str()) {
+                return Err(format!("unknown field {k} ({})", shape(val)));
+            }
+        }
+        let op = match obj.get("op") {
+            None => return Err("missing field op".to_string()),
+            Some(x) => x
+                .as_str()
+                .ok_or_else(|| format!("mistyped field op: want string, got {}", shape(x)))?,
+        };
+        let input = match obj.get("input") {
+            None => return Err("missing field input".to_string()),
+            Some(x) if x.is_null() => return Err("mistyped field input: got null".to_string()),
+            Some(x) => x,
+        };
+        Ok((op, input))
+    })();
+    let (op, input) = match envelope {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    match ref_subsequence_mining::handle_op(op, input) {
         Ok(out) => {
             println!("{}", out);
             ExitCode::SUCCESS

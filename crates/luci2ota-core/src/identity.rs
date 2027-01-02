@@ -26,6 +26,28 @@ pub enum PrincipalKind {
     UntrustedOrigin,
 }
 
+/// Format/bidi/separator characters that mint lookalike identities
+/// without being `char::is_control` (Wave164: completed with the
+/// variation selectors supplement U+E0100..=U+E01EF).
+pub(crate) fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// Canonical identity: non-blank, unpadded, bounded, no
+/// control/invisible characters. Padded/invisible spellings are
+/// distinct map keys, so they must never enter a registry.
+pub(crate) fn is_canonical_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 256
+        && s.trim() == s
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
+}
+
 /// Speaker identifier (UUID string or opaque principal handle).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SpeakerId(pub String);
@@ -61,6 +83,10 @@ pub enum IdentityError {
     InvalidSignature(DeviceId),
     #[error("device `{0}` is already registered; re-registration is a governed operation, never a silent overwrite")]
     AlreadyRegistered(DeviceId),
+    #[error(
+        "device id is not canonical (blank, padded, oversize, or control/invisible characters)"
+    )]
+    InvalidDeviceId,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +121,10 @@ impl KeyRegistry {
         verifying_key: VerifyingKey,
         principal: PrincipalKind,
     ) -> Result<(), IdentityError> {
+        // Wave164: blank/padded/invisible device ids could be pinned.
+        if !is_canonical_id(&device_id.0) {
+            return Err(IdentityError::InvalidDeviceId);
+        }
         if self.devices.contains_key(&device_id) {
             return Err(IdentityError::AlreadyRegistered(device_id));
         }
@@ -138,6 +168,16 @@ impl KeyRegistry {
 
         let sig_hex =
             signature_hex.ok_or_else(|| IdentityError::MissingSignature(device_id.clone()))?;
+        // Wave164: uppercase signature hex is a malleated spelling.
+        if sig_hex.len() != 128
+            || !sig_hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(IdentityError::MalformedSignature(
+                "signature must be 128 lowercase hex chars".to_string(),
+            ));
+        }
         let sig_bytes =
             hex::decode(sig_hex).map_err(|e| IdentityError::MalformedSignature(e.to_string()))?;
         let sig = Signature::from_slice(&sig_bytes)

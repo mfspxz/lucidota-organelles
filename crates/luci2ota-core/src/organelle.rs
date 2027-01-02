@@ -22,28 +22,104 @@ use crate::working_set::{HydrationSignals, WorkingSetCache};
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+// Wave164: strict field handling — missing/null/mistyped distinct
+// and naming the actual JSON shape; unknown fields rejected;
+// echoes bounded with invisibles masked.
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn bounded_echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || crate::identity::is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('…');
+    }
+    out
+}
+fn check_fields(op: &str, input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{op}: input must be object, got {}", shape(input))))?;
+    if let Some((k, v)) = obj.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
+        return Err(err(format!(
+            "{op}: unknown field {} ({})",
+            bounded_echo(k),
+            shape(v)
+        )));
+    }
+    Ok(())
+}
+fn opt_u64(
+    input: &Value,
+    field: &str,
+    default: u64,
+    lo: u64,
+    hi: u64,
+) -> Result<u64, OrganelleError> {
+    match input.get(field) {
+        None => Ok(default),
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                err(format!(
+                    "mistyped field {field}: want integer, got {}",
+                    shape(v)
+                ))
+            })?;
+            if !(lo..=hi).contains(&n) {
+                return Err(err(format!("field {field} must be {lo}..={hi}")));
+            }
+            Ok(n)
+        }
+    }
+}
+fn opt_str<'a>(input: &'a Value, field: &str) -> Result<Option<&'a str>, OrganelleError> {
+    match input.get(field) {
+        None => Ok(None),
+        Some(v) => v.as_str().map(Some).ok_or_else(|| {
+            err(format!(
+                "mistyped field {field}: want string, got {}",
+                shape(v)
+            ))
+        }),
+    }
+}
 fn de<T: serde::de::DeserializeOwned>(v: &Value, k: &str) -> Result<T, OrganelleError> {
-    serde_json::from_value(
-        v.get(k)
-            .cloned()
-            .ok_or_else(|| err(format!("{k} required")))?,
-    )
-    .map_err(|e| err(format!("{k}: {e}")))
+    let value = v.get(k).ok_or_else(|| err(format!("missing field {k}")))?;
+    if value.is_null() {
+        return Err(err(format!("mistyped field {k}: got null")));
+    }
+    serde_json::from_value(value.clone())
+        .map_err(|e| err(format!("mistyped field {k} ({}): {e}", shape(value))))
 }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         // Row 170: bounded ReadyQueue push/evict + dial drain.
         "ready_queue" => {
-            let max_items = input["max_items"].as_u64().unwrap_or(16).clamp(1, 1024) as usize;
+            check_fields(op, input, &["max_items", "frames", "dial"])?;
+            let max_items = opt_u64(input, "max_items", 16, 1, 1024)? as usize;
             let frames: Vec<MultiplexFrame> = de(input, "frames")?;
             if frames.len() > 1024 {
                 return Err(err("frames capped at 1024"));
             }
             let dial: ChattinessDial = match input.get("dial") {
-                Some(d) => {
-                    serde_json::from_value(d.clone()).map_err(|e| err(format!("dial: {e}")))?
-                }
+                Some(_) => de(input, "dial")?,
                 None => ChattinessDial::Focused,
             };
             let mut q = ReadyQueue::new(max_items);
@@ -63,14 +139,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         // Row 191: HLC tick/observe (caller supplies wall time; no clock read).
         "hlc" => {
+            check_fields(op, input, &["prev", "now_wall_ms", "remote"])?;
             let prev: HlcTimestamp = de(input, "prev")?;
-            let now = input["now_wall_ms"]
-                .as_u64()
-                .ok_or_else(|| err("now_wall_ms required"))?;
+            let now = match input.get("now_wall_ms") {
+                None => return Err(err("missing field now_wall_ms")),
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    err(format!(
+                        "mistyped field now_wall_ms: want integer, got {}",
+                        shape(v)
+                    ))
+                })?,
+            };
             let out = match input.get("remote") {
-                Some(r) => {
-                    let remote: HlcTimestamp = serde_json::from_value(r.clone())
-                        .map_err(|e| err(format!("remote: {e}")))?;
+                Some(_) => {
+                    let remote: HlcTimestamp = de(input, "remote")?;
                     HlcTimestamp::observe(prev, remote, now)
                 }
                 None => HlcTimestamp::tick(prev, now),
@@ -79,6 +161,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         // Row 191: lifecycle bookkeeping transition (cannot mint Done).
         "lifecycle" => {
+            check_fields(op, input, &["state", "event"])?;
             let state: LifecycleState = de(input, "state")?;
             let event: LifecycleEvent = de(input, "event")?;
             let next = state.transition(event).map_err(|e| err(e.to_string()))?;
@@ -91,11 +174,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         // Row 191: content digest (plain or domain-separated).
         "digest" => {
-            let text = input["text"].as_str().ok_or_else(|| err("text required"))?;
+            check_fields(op, input, &["text", "domain"])?;
+            let text = match input.get("text") {
+                None => return Err(err("missing field text")),
+                Some(v) => v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "mistyped field text: want string, got {}",
+                        shape(v)
+                    ))
+                })?,
+            };
             if text.len() > 1_048_576 {
                 return Err(err("text capped at 1MiB"));
             }
-            let d = match input["domain"].as_str() {
+            let d = match opt_str(input, "domain")? {
                 Some(dom) => ContentDigest::hash_domain(dom.as_bytes(), text.as_bytes()),
                 None => ContentDigest::hash_bytes(text.as_bytes()),
             };
@@ -103,7 +195,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         // Row 191: canonical bytes of a JSON value + its digest.
         "canon" => {
-            let v = input.get("value").ok_or_else(|| err("value required"))?;
+            check_fields(op, input, &["value"])?;
+            let v = input
+                .get("value")
+                .ok_or_else(|| err("missing field value"))?;
             let bytes = crate::canon::to_canonical_bytes(v).map_err(|e| err(e.to_string()))?;
             Ok(json!({
                 "canonical": String::from_utf8_lossy(&bytes),
@@ -113,8 +208,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         // Row 191: evidence media-kind sniff over caller-supplied text.
         "evidence_sniff" => {
-            let text = input["text"].as_str().ok_or_else(|| err("text required"))?;
-            let kind = MediaKind::sniff(text.as_bytes(), input["mime_hint"].as_str());
+            check_fields(op, input, &["text", "mime_hint"])?;
+            let text = match input.get("text") {
+                None => return Err(err("missing field text")),
+                Some(v) => v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "mistyped field text: want string, got {}",
+                        shape(v)
+                    ))
+                })?,
+            };
+            let kind = MediaKind::sniff(text.as_bytes(), opt_str(input, "mime_hint")?);
             Ok(json!({
                 "kind": serde_json::to_value(kind).map_err(|e| err(e.to_string()))?,
                 "ack_label": kind.ack_label(),
@@ -122,32 +226,46 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         // Row 191: byte-bounded working-set hydrate/evict batch.
         "working_set" => {
-            let max_bytes = input["max_bytes"]
-                .as_u64()
-                .unwrap_or(4096)
-                .clamp(1, 1_048_576) as usize;
-            let entries = input["entries"]
-                .as_array()
-                .ok_or_else(|| err("entries required"))?;
+            check_fields(op, input, &["max_bytes", "entries"])?;
+            let max_bytes = opt_u64(input, "max_bytes", 4096, 1, 1_048_576)? as usize;
+            let entries = match input.get("entries") {
+                None => return Err(err("missing field entries")),
+                Some(v) => v.as_array().ok_or_else(|| {
+                    err(format!(
+                        "mistyped field entries: want array, got {}",
+                        shape(v)
+                    ))
+                })?,
+            };
             if entries.len() > 256 {
                 return Err(err("entries capped at 256"));
             }
             let mut cache = WorkingSetCache::new(max_bytes);
             let mut hydrated = 0usize;
             for e in entries {
-                let text = e["text"]
-                    .as_str()
-                    .ok_or_else(|| err("entry.text required"))?;
-                let signals: HydrationSignals = serde_json::from_value(
-                    e.get("signals").cloned().unwrap_or_else(|| {
-                        json!({"semantic_relevance":0.0,"recency":0.0,"deadline_urgency":0.0,"active_matter_match":0.0})
-                    }),
-                )
-                .map_err(|x| err(format!("signals: {x}")))?;
+                check_fields("working_set entry", e, &["text", "signals", "matter_id"])?;
+                let text = match e.get("text") {
+                    None => return Err(err("missing field entry.text")),
+                    Some(v) => v.as_str().ok_or_else(|| {
+                        err(format!(
+                            "mistyped field entry.text: want string, got {}",
+                            shape(v)
+                        ))
+                    })?,
+                };
+                let signals: HydrationSignals = match e.get("signals") {
+                    None => HydrationSignals {
+                        semantic_relevance: 0.0,
+                        recency: 0.0,
+                        deadline_urgency: 0.0,
+                        active_matter_match: 0.0,
+                    },
+                    Some(_) => de(e, "signals")?,
+                };
                 let digest = ContentDigest::hash_bytes(text.as_bytes());
                 if cache.hydrate(
                     digest,
-                    e["matter_id"].as_str().map(str::to_string),
+                    opt_str(e, "matter_id")?.map(str::to_string),
                     signals,
                     text.as_bytes().to_vec(),
                 ) {
@@ -163,7 +281,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 json!({"hydrated": hydrated, "used_bytes": cache.used_bytes(), "inventory": inventory}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded_echo(op)
+        ))),
     }
 }
 
@@ -171,7 +292,7 @@ fn contract(op: &str, description: &str) -> Contract {
     Contract {
         op: op.to_string(),
         description: description.to_string(),
-        input_schema: json!({"type": "object"}),
+        input_schema: json!({"type": "object", "additionalProperties": false}),
         mutation_class: Some(MutationClass::ReadOnly),
         required_capability: None,
     }
@@ -183,7 +304,7 @@ pub fn manifest() -> OrganelleManifest {
         name: "luci2ota-core".to_string(),
         codon: "l1".to_string(),
         version: "0.1.0".to_string(),
-        description: "luci2ota core primitives: ready queue, HLC, lifecycle, digest, canon, evidence sniff, working set (registry rows 170/191)".to_string(),
+        description: "luci2ota core primitives: ready queue, HLC, lifecycle, digest, canon, evidence sniff, working set (registry rows 170/191); strict field handling: missing/null/mistyped distinct, unknown fields rejected".to_string(),
         contracts: vec![
             contract("ready_queue", "bounded ReadyQueue push/evict + chattiness-dial drain over a frame batch"),
             contract("hlc", "hybrid logical clock tick/observe with caller-supplied wall time"),
