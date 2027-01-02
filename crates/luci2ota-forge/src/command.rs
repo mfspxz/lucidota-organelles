@@ -9,7 +9,7 @@ use crate::recommend::{generate_fleet_bundle, preset_just_works, recommend_node_
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-fn bounded_echo(s: &str) -> String {
+pub fn bounded_echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
@@ -25,7 +25,10 @@ fn bounded_echo(s: &str) -> String {
                     | '\u{2060}'..='\u{206f}'
                     | '\u{2800}' | '\u{3164}'
                     | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+                    | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+                    | '\u{202f}' | '\u{205f}' | '\u{3000}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                    | '\u{e0100}'..='\u{e01ef}')
             {
                 '?'
             } else {
@@ -37,6 +40,92 @@ fn bounded_echo(s: &str) -> String {
         out.push('…');
     }
     out
+}
+
+/// Wave165: field errors name the actual JSON shape; missing,
+/// null and mistyped are distinct.
+pub fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Wave165: duplicate object keys were silently last-wins in
+/// serde_json::Value parsing; reject them at any depth.
+struct StrictValue(Value);
+impl<'de> serde::Deserialize<'de> for StrictValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = StrictValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value without duplicate object keys")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<StrictValue, E> {
+                Ok(StrictValue(Value::Bool(v)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<StrictValue, E> {
+                Ok(StrictValue(json!(v)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<StrictValue, E> {
+                Ok(StrictValue(json!(v)))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<StrictValue, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| StrictValue(Value::Number(n)))
+                    .ok_or_else(|| E::custom("non-finite number"))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<StrictValue, E> {
+                Ok(StrictValue(Value::String(v.to_string())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<StrictValue, E> {
+                Ok(StrictValue(Value::String(v)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<StrictValue, E> {
+                Ok(StrictValue(Value::Null))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<StrictValue, A::Error> {
+                let mut out = Vec::new();
+                while let Some(StrictValue(v)) = seq.next_element()? {
+                    out.push(v);
+                }
+                Ok(StrictValue(Value::Array(out)))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<StrictValue, A::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some((k, StrictValue(v))) = map.next_entry::<String, StrictValue>()? {
+                    if out.insert(k.clone(), v).is_some() {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON object key {}",
+                            bounded_echo(&k)
+                        )));
+                    }
+                }
+                Ok(StrictValue(Value::Object(out)))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+pub fn parse_strict_json(s: &str) -> Result<Value, String> {
+    serde_json::from_str::<StrictValue>(s)
+        .map(|StrictValue(v)| v)
+        .map_err(|e| bounded_echo(&e.to_string()))
 }
 
 /// Wave93: iterative (recursive canonical stack-overflowed on
@@ -129,11 +218,14 @@ pub fn run_op(op: &str, input: &Value) -> Result<Value, String> {
         "bundle" => &["fleet", "full"],
         other => return Err(format!("unknown op {}", bounded_echo(other))),
     };
-    let obj = input.as_object().ok_or("input must be object")?;
+    let obj = input
+        .as_object()
+        .ok_or_else(|| format!("input must be object, got {}", type_name(input)))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(format!(
-            "unknown field {} for op {}",
+            "unknown field {} ({}) for op {}",
             bounded_echo(k),
+            type_name(&obj[k]),
             bounded_echo(op)
         ));
     }
@@ -144,15 +236,23 @@ pub fn run_op(op: &str, input: &Value) -> Result<Value, String> {
             // Wave93: scalar checked before the nested object.
             let cloud = match input.get("cloud_peer_present") {
                 None => false,
-                Some(v) => v.as_bool().ok_or("input.cloud_peer_present must be bool")?,
+                Some(Value::Null) => {
+                    return Err("input.cloud_peer_present: null not allowed".to_string())
+                }
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    format!(
+                        "input.cloud_peer_present must be boolean, got {}",
+                        type_name(v)
+                    )
+                })?,
             };
-            let hw: NodeHardware = serde_json::from_value(
-                input
-                    .get("hardware")
-                    .cloned()
-                    .ok_or("input.hardware is required")?,
-            )
-            .map_err(|e| format!("input.hardware: {}", bounded_echo(&e.to_string())))?;
+            let hw_value = match input.get("hardware") {
+                None => return Err("input.hardware: missing (required)".to_string()),
+                Some(Value::Null) => return Err("input.hardware: null not allowed".to_string()),
+                Some(v) => v.clone(),
+            };
+            let hw: NodeHardware = serde_json::from_value(hw_value)
+                .map_err(|e| format!("input.hardware: {}", bounded_echo(&e.to_string())))?;
             // Wave93: recommend returned bundle-invalid specs for
             // unsafe names and zero ram/disk (schema allowed 0).
             let name_ok = crate::recommend::node_name_ok(&hw.name);
@@ -173,9 +273,13 @@ pub fn run_op(op: &str, input: &Value) -> Result<Value, String> {
             // fleets paid full generation before rejection).
             let full = match input.get("full") {
                 None => false,
-                Some(v) => v.as_bool().ok_or("input.full must be bool")?,
+                Some(Value::Null) => return Err("input.full: null not allowed".to_string()),
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| format!("input.full must be boolean, got {}", type_name(v)))?,
             };
             let fleet: FleetSpec = match input.get("fleet") {
+                Some(Value::Null) => return Err("input.fleet: null not allowed".to_string()),
                 Some(f) => serde_json::from_value(f.clone())
                     .map_err(|e| format!("input.fleet: {}", bounded_echo(&e.to_string())))?,
                 None => preset_just_works(),
@@ -216,35 +320,53 @@ pub fn dispatch_line(line: &str) -> Value {
         return json!({"ok": false, "verdict": "Rejected",
                       "error": "request line too large"});
     }
-    let req: Value = match serde_json::from_str(line) {
+    let req: Value = match parse_strict_json(line) {
         Ok(v) => v,
         Err(e) => {
             return json!({"ok": false, "verdict": "Rejected",
                           "error": format!("malformed JSON line: {e}")})
         }
     };
-    // Wave60: unknown envelope fields were silently ignored.
-    if let Some(obj) = req.as_object() {
-        if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "op" | "input")) {
-            return json!({"ok": false, "verdict": "Rejected",
-                          "error": format!("unknown envelope field {}", bounded_echo(k))});
-        }
-    }
-    let Some(op) = req
-        .get("op")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    else {
+    // Wave165: envelope defects name the actual shape; missing,
+    // null, mistyped and empty op are distinct.
+    let Some(obj) = req.as_object() else {
         return json!({"ok": false, "verdict": "Rejected",
-                      "error": "request requires non-empty string op"});
+                      "error": format!("request envelope must be object, got {}", type_name(&req))});
+    };
+    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "op" | "input")) {
+        return json!({"ok": false, "verdict": "Rejected",
+                      "error": format!("unknown envelope field {} ({})", bounded_echo(k), type_name(&obj[k]))});
+    }
+    let op = match req.get("op") {
+        None => {
+            return json!({"ok": false, "verdict": "Rejected",
+                          "error": "request op: missing (required)"})
+        }
+        Some(Value::Null) => {
+            return json!({"ok": false, "verdict": "Rejected",
+                          "error": "request op: null not allowed"})
+        }
+        Some(Value::String(s)) if s.is_empty() => {
+            return json!({"ok": false, "verdict": "Rejected",
+                          "error": "request op: empty string not allowed"})
+        }
+        Some(Value::String(s)) => s.as_str(),
+        Some(v) => {
+            return json!({"ok": false, "verdict": "Rejected",
+                          "error": format!("request op must be string, got {}", type_name(v))})
+        }
     };
     // Wave29: non-object input was silently treated as empty input.
     let input = match req.get("input") {
         None => json!({}),
         Some(v @ Value::Object(_)) => v.clone(),
-        Some(_) => {
+        Some(Value::Null) => {
             return json!({"ok": false, "verdict": "Rejected",
-                          "error": "request input must be object"})
+                          "error": "request input: null not allowed"})
+        }
+        Some(v) => {
+            return json!({"ok": false, "verdict": "Rejected",
+                          "error": format!("request input must be object, got {}", type_name(v))})
         }
     };
     dispatch(op, &input)

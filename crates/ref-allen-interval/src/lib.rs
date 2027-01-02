@@ -28,6 +28,8 @@ fn is_invisible(c: char) -> bool {
         | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
         | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+        | '\u{202f}' | '\u{205f}' | '\u{3000}'
         | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 fn echo(s: &str) -> String {
@@ -70,9 +72,13 @@ fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err(format!("{what}: object required")))?;
+        .ok_or_else(|| err(format!("{what}: object required, got {}", type_name(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {}", echo(k))));
+        return Err(err(format!(
+            "unknown field {} ({})",
+            echo(k),
+            type_name(&obj[k])
+        )));
     }
     Ok(())
 }
@@ -112,9 +118,18 @@ pub fn inverse(r: &str) -> Option<&'static str> {
 }
 /// Relation of A=[a1,a2] to B=[b1,b2]; proper intervals only.
 pub fn relate(a: (f64, f64), b: (f64, f64)) -> Result<&'static str, OrganelleError> {
-    for (s, e) in [a, b] {
-        if !s.is_finite() || !e.is_finite() || s >= e {
-            return Err(err("relate: proper intervals required (finite start<end)"));
+    // Wave165: errors name which interval/endpoint is at fault.
+    for (name, (s, e)) in [("a", a), ("b", b)] {
+        if !s.is_finite() {
+            return Err(err(format!("relate: {name} start must be finite")));
+        }
+        if !e.is_finite() {
+            return Err(err(format!("relate: {name} end must be finite")));
+        }
+        if s >= e {
+            return Err(err(format!(
+                "relate: {name} must be a proper interval (start<end)"
+            )));
         }
     }
     let (a1, a2, b1, b2) = (a.0, a.1, b.0, b.1);
@@ -149,15 +164,18 @@ pub fn relate(a: (f64, f64), b: (f64, f64)) -> Result<&'static str, OrganelleErr
 pub fn compose(r1: &str, r2: &str) -> Result<Vec<&'static str>, OrganelleError> {
     // Wave129: schema maxLength counts chars; byte length rejected
     // short multibyte names as "too long" instead of unknown.
-    if r1.chars().count() > 64 || r2.chars().count() > 64 {
-        return Err(err("compose: relation name too long"));
-    }
-    if !RELATIONS.contains(&r1) || !RELATIONS.contains(&r2) {
-        return Err(err(format!(
-            "compose: unknown relation {}/{}",
-            echo(r1),
-            echo(r2)
-        )));
+    // Wave165: errors name which field is at fault; padded names
+    // echo masked, not raw.
+    for (field, r) in [("first", r1), ("second", r2)] {
+        if r.chars().count() > 64 {
+            return Err(err(format!("compose: {field} relation name too long")));
+        }
+        if !RELATIONS.contains(&r) {
+            return Err(err(format!(
+                "compose: unknown relation ({field}) {}",
+                echo(&r.replace(' ', "?"))
+            )));
+        }
     }
     let mut out = BTreeSet::new();
     // Every Allen order-type is realizable with endpoint ranks in 0..6.
@@ -207,7 +225,10 @@ fn interval(v: &Value, key: &str) -> Result<(f64, f64), OrganelleError> {
         ))
     })?;
     if a.len() != 2 {
-        return Err(err(format!("{key}: [start,end] required")));
+        return Err(err(format!(
+            "{key}: [start,end] required, got {} elements",
+            a.len()
+        )));
     }
     let endpoint = |v: &Value, i: usize| -> Result<f64, OrganelleError> {
         // Integers beyond 2^53 are not exactly representable as f64;
@@ -270,11 +291,11 @@ pub fn manifest() -> OrganelleManifest {
         name: "allen-interval".to_string(),
         codon: "al".to_string(),
         version: "1.0.0".to_string(),
-        description: "Allen interval algebra: 13 relations + exact composition".to_string(),
+        description: "Allen interval algebra: 13 relations + exact composition; strict canonical input handling".to_string(),
         contracts: vec![
             Contract {
                 op: "relate".to_string(),
-                description: "Relation of interval a to interval b".to_string(),
+                description: "Relation of interval a to interval b; strict canonical input handling".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"b":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}}}),
                 mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
@@ -282,7 +303,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "compose".to_string(),
                 description:
-                    "Possible relations for first then second (exact order-type enumeration)"
+                    "Possible relations for first then second (exact order-type enumeration); strict canonical input handling"
                         .to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["first","second"],"properties":{"first":{"type":"string","maxLength":64,"enum":RELATIONS},"second":{"type":"string","maxLength":64,"enum":RELATIONS}}}),
                 mutation_class: Some(MutationClass::ReadOnly),

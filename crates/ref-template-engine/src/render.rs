@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::engine::{bounded_echo, parse_template, BinOp, Expr, MacroTable, Node, UnOp};
+use crate::engine::{
+    bounded_echo, is_invisible, parse_template, BinOp, Expr, MacroTable, Node, UnOp,
+};
 use crate::value::Value;
 
 pub struct Renderer {
@@ -58,36 +60,52 @@ impl Renderer {
         // arbitrary files. Require a plain relative path whose canonical
         // target stays inside the canonical templates dir; cap size.
         let rel = Path::new(rel_path);
+        // Wave165: non-canonical spellings (a//t, a/./t, trailing
+        // slash) loaded as distinct cache entries for one file.
         let shape_ok = !rel_path.is_empty()
             && rel_path.len() <= 4096
             && !rel_path.contains('\\')
+            && rel_path
+                .split('/')
+                .all(|c| !c.is_empty() && c != "." && c != "..")
             && rel
                 .components()
                 .all(|c| matches!(c, std::path::Component::Normal(_)));
         if !shape_ok {
             return Err(format!(
-                "template path {rel_path:?} must be relative, no .."
+                "template path {} must be canonical relative, no ..",
+                bounded_echo(rel_path)
             ));
         }
-        let base = self
-            .templates_dir
-            .canonicalize()
-            .map_err(|e| format!("templates_dir {}: {}", self.templates_dir.display(), e))?;
+        let base = self.templates_dir.canonicalize().map_err(|e| {
+            format!(
+                "templates_dir {}: {}",
+                bounded_echo(&self.templates_dir.display().to_string()),
+                e
+            )
+        })?;
         let full = base
             .join(rel)
             .canonicalize()
-            .map_err(|e| format!("cannot read template {}: {}", rel_path, e))?;
+            .map_err(|e| format!("cannot read template {}: {}", bounded_echo(rel_path), e))?;
         if !full.starts_with(&base) || full == base {
-            return Err(format!("template path {rel_path:?} escapes templates_dir"));
+            return Err(format!(
+                "template path {} escapes templates_dir",
+                bounded_echo(rel_path)
+            ));
         }
         let md = std::fs::metadata(&full)
-            .map_err(|e| format!("cannot read template {}: {}", rel_path, e))?;
+            .map_err(|e| format!("cannot read template {}: {}", bounded_echo(rel_path), e))?;
         if !md.is_file() || md.len() > 1_000_000 {
-            return Err(format!("template {rel_path:?} not a regular file <= 1MB"));
+            return Err(format!(
+                "template {} not a regular file <= 1MB",
+                bounded_echo(rel_path)
+            ));
         }
         let src = std::fs::read_to_string(&full)
-            .map_err(|e| format!("cannot read template {}: {}", rel_path, e))?;
-        let nodes = parse_template(&src).map_err(|e| format!("template {}: {}", rel_path, e))?;
+            .map_err(|e| format!("cannot read template {}: {}", bounded_echo(rel_path), e))?;
+        let nodes = parse_template(&src)
+            .map_err(|e| format!("template {}: {}", bounded_echo(rel_path), e))?;
         let rc = Rc::new(nodes);
         self.parsed.insert(rel_path.to_string(), rc.clone());
         Ok(rc)
@@ -128,6 +146,17 @@ impl Renderer {
         match context {
             Value::Map(pairs) => {
                 for (k, v) in pairs {
+                    // Wave165: nested duplicate keys silently
+                    // first-won and invisible keys were dead
+                    // identities, unlike the top level (wave60).
+                    validate_context_value(&v, 0)?;
+                    if k.is_empty()
+                        || k.trim() != k
+                        || k.chars().count() > 4096
+                        || k.chars().any(is_invisible)
+                    {
+                        return Err(format!("context key {} is not canonical", bounded_echo(&k)));
+                    }
                     if frame.insert(k.clone(), v).is_some() {
                         return Err(format!("duplicate context key {}", bounded_echo(&k)));
                     }
@@ -334,19 +363,30 @@ impl Renderer {
             Expr::Index(base, idx) => {
                 let b = self.eval(base, ctx)?;
                 let i = self.eval(idx, ctx)?;
-                Ok(index_of(&b, &i))
+                index_of(&b, &i)
             }
             Expr::Slice(base, lo, hi) => {
+                // Wave165: non-integer bounds silently coerced
+                // (floats truncated, strings/undefined became 0).
                 let b = self.eval(base, ctx)?;
+                let mut bound = |e: &Expr, ctx: &mut Ctx| -> Result<Option<i64>, String> {
+                    match self.eval(e, ctx)? {
+                        Value::Int(i) => Ok(Some(i)),
+                        other => Err(format!(
+                            "slice bound must be integer, got {}",
+                            other.type_name()
+                        )),
+                    }
+                };
                 let lo = match lo {
-                    Some(e) => Some(self.eval(e, ctx)?.as_f64().unwrap_or(0.0) as i64),
+                    Some(e) => bound(e, ctx)?,
                     None => None,
                 };
                 let hi = match hi {
-                    Some(e) => Some(self.eval(e, ctx)?.as_f64().unwrap_or(0.0) as i64),
+                    Some(e) => bound(e, ctx)?,
                     None => None,
                 };
-                Ok(slice_of(&b, lo, hi))
+                slice_of(&b, lo, hi)
             }
             Expr::ListLit(items) => {
                 let mut out = Vec::new();
@@ -582,6 +622,37 @@ impl Renderer {
 // Value operations
 // ---------------------------------------------------------------------------
 
+fn validate_context_value(v: &Value, depth: usize) -> Result<(), String> {
+    if depth > 64 {
+        return Err("context exceeds depth bound".to_string());
+    }
+    match v {
+        Value::List(items) => {
+            for item in items {
+                validate_context_value(item, depth + 1)?;
+            }
+        }
+        Value::Map(pairs) => {
+            let mut seen = std::collections::BTreeSet::new();
+            for (k, val) in pairs {
+                if k.is_empty()
+                    || k.trim() != k
+                    || k.chars().count() > 4096
+                    || k.chars().any(is_invisible)
+                {
+                    return Err(format!("context key {} is not canonical", bounded_echo(k)));
+                }
+                if !seen.insert(k.clone()) {
+                    return Err(format!("duplicate context key {}", bounded_echo(k)));
+                }
+                validate_context_value(val, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn attr_of(base: &Value, name: &str) -> Value {
     match base {
         Value::Map(_) => base.get_key(name),
@@ -597,8 +668,9 @@ pub fn attr_of(base: &Value, name: &str) -> Value {
     }
 }
 
-fn index_of(base: &Value, idx: &Value) -> Value {
-    match (base, idx) {
+fn index_of(base: &Value, idx: &Value) -> Result<Value, String> {
+    // Wave165: mistyped indexes silently became undefined.
+    Ok(match (base, idx) {
         (Value::List(l), Value::Int(i)) => {
             let n = norm_index(*i, l.len());
             n.and_then(|n| l.get(n).cloned())
@@ -611,8 +683,18 @@ fn index_of(base: &Value, idx: &Value) -> Value {
                 .unwrap_or(Value::Undefined)
         }
         (Value::Map(_), Value::Str(k)) => base.get_key(k),
+        (Value::Undefined | Value::Null, _) => Value::Undefined,
+        (Value::List(_) | Value::Str(_), other) => {
+            return Err(format!("index must be integer, got {}", other.type_name()))
+        }
+        (Value::Map(_), other) => {
+            return Err(format!(
+                "dict index must be string, got {}",
+                other.type_name()
+            ))
+        }
         _ => Value::Undefined,
-    }
+    })
 }
 
 fn norm_index(i: i64, len: usize) -> Option<usize> {
@@ -624,7 +706,7 @@ fn norm_index(i: i64, len: usize) -> Option<usize> {
     }
 }
 
-fn slice_of(base: &Value, lo: Option<i64>, hi: Option<i64>) -> Value {
+fn slice_of(base: &Value, lo: Option<i64>, hi: Option<i64>) -> Result<Value, String> {
     fn range(len: usize, lo: Option<i64>, hi: Option<i64>) -> (usize, usize) {
         let conv = |v: Option<i64>, default: i64| -> i64 {
             match v {
@@ -637,7 +719,7 @@ fn slice_of(base: &Value, lo: Option<i64>, hi: Option<i64>) -> Value {
         let b = conv(hi, len as i64).clamp(0, len as i64) as usize;
         (a, b.max(a))
     }
-    match base {
+    Ok(match base {
         Value::Str(s) => {
             let chars: Vec<char> = s.chars().collect();
             let (a, b) = range(chars.len(), lo, hi);
@@ -647,8 +729,9 @@ fn slice_of(base: &Value, lo: Option<i64>, hi: Option<i64>) -> Value {
             let (a, b) = range(l.len(), lo, hi);
             Value::List(l[a..b].to_vec())
         }
-        _ => Value::Undefined,
-    }
+        Value::Undefined | Value::Null => Value::Undefined,
+        other => return Err(format!("slice of non-sequence {}", other.type_name())),
+    })
 }
 
 /// Wave94: exact integer/float comparison. Through f64,

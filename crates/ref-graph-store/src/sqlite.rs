@@ -10,8 +10,8 @@
 //! to the in-memory backend's (proven by test).
 
 use crate::{
-    validate_assertion, validate_node_decl, Assertion, GraphError, NodeDecl, Store, MAX_ASSERTIONS,
-    MAX_NODES,
+    canonical_identity, validate_assertion, validate_assertion_id, validate_node_decl, Assertion,
+    GraphError, NodeDecl, Store, MAX_ASSERTIONS, MAX_NODES,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -132,6 +132,7 @@ impl Store for SqliteStore {
     }
 
     fn get_assertion(&mut self, id: &str) -> Result<Option<Assertion>, GraphError> {
+        validate_assertion_id(id)?;
         let mut stmt = self
             .conn
             .prepare(&format!(
@@ -162,7 +163,8 @@ impl Store for SqliteStore {
         Ok(out)
     }
 
-    fn put_node(&mut self, node: NodeDecl) -> Result<NodeDecl, GraphError> {
+    fn put_node(&mut self, mut node: NodeDecl) -> Result<NodeDecl, GraphError> {
+        node.traits.sort();
         validate_node_decl(&node)?;
         // Wave128: conflict/cap semantics match MemoryStore.
         if let Some(existing) = self.get_node(&node.id)? {
@@ -190,6 +192,7 @@ impl Store for SqliteStore {
     }
 
     fn get_node(&mut self, id: &str) -> Result<Option<NodeDecl>, GraphError> {
+        canonical_identity("node id", id)?;
         let mut stmt = self
             .conn
             .prepare("SELECT id, class, traits FROM nodes WHERE id = ?1")

@@ -400,30 +400,31 @@ pub struct ExprParser {
 
 /// Wave94: error echoes carried whole tags/names (up to the 1MB
 /// template) with control/bidi verbatim.
+/// Wave165: extended set completed with U+E0100..U+E01EF and
+/// unicode space separators (lookalike identities/echoes).
+pub fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}'
+            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+            | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+            | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+            | '\u{202f}' | '\u{205f}' | '\u{3000}'
+            | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
 pub fn bounded_echo(s: &str) -> String {
     // Wave128: extended invisible set + truncation marker.
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| {
-            if c.is_control()
-                || matches!(c,
-                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-                    | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
-                    | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-                    | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
-                    | '\u{e0020}'..='\u{e007f}')
-            {
-                '?'
-            } else {
-                c
-            }
-        })
+        .map(|c| if is_invisible(c) { '?' } else { c })
         .collect();
     if s.chars().count() > 64 {
-        out.push('…');
+        out.push('\u{2026}');
     }
     out
 }

@@ -38,14 +38,28 @@ fn contract(op: &str, description: &str) -> Contract {
                 "properties": {
                     "fleet_name": {"type": "string", "minLength": 1, "maxLength": 128},
                     "nodes": {"type": "array", "minItems": 1, "maxItems": 64,
-                              "items": {"type": "object"}}
+                              "items": {"type": "object", "additionalProperties": false,
+                                "required": ["hardware", "profile_kind", "packaging",
+                                  "node_principal", "cas", "event_log", "hot_index",
+                                  "vectors", "ner", "wasm_runtime", "working_set_mb",
+                                  "cas_cache_gb", "ready_queue_cap",
+                                  "enable_operator_chat_ws", "enable_allowlisted_mcp",
+                                  "enable_rest_api", "ontology", "enable_provenance_graph",
+                                  "enable_workflow_95_5", "enable_lease_broker",
+                                  "enable_mutation_gate", "enable_redteam_gate",
+                                  "policies", "capabilities", "estimated_ram_mb"],
+                                "properties": {
+                                  "hardware": {"type": "object"},
+                                  "profile_kind": {"type": "string"},
+                                  "policies": {"type": "array", "maxItems": 64},
+                                  "capabilities": {"type": "array", "maxItems": 64}}}}
                 }},
             "full": {"type": "boolean"}
         }}),
     };
     Contract {
         op: op.to_string(),
-        description: description.to_string(),
+        description: format!("{description}; strict canonical input handling"),
         input_schema,
         mutation_class: Some(MutationClass::ReadOnly),
         required_capability: None,
@@ -58,7 +72,7 @@ pub fn forge_manifest() -> OrganelleManifest {
         name: "luci2ota-forge".to_string(),
         codon: "fg".to_string(),
         version: "0.1.0".to_string(),
-        description: "deterministic fleet configurator: just-works preset, node recommendation, deployment bundle with dual-recall docs (vendored row192)".to_string(),
+        description: "deterministic fleet configurator: just-works preset, node recommendation, deployment bundle with dual-recall docs (vendored row192); strict canonical input handling".to_string(),
         contracts: vec![
             contract("preset", "just-works FleetSpec"),
             contract("recommend", "NodeHardware -> NodeDeploymentSpec"),
@@ -105,7 +119,7 @@ impl Organelle for ForgeOrg {
         if !matches!(op, "preset" | "recommend" | "bundle") {
             return Err(OrganelleError::not_found(format!(
                 "unknown op {}",
-                op.chars().take(64).collect::<String>()
+                crate::command::bounded_echo(op)
             )));
         }
         crate::command::run_op(op, &input).map_err(OrganelleError::failed)

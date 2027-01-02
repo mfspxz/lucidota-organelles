@@ -17,7 +17,7 @@ fn main() {
                     other => {
                         eprintln!(
                             "call: unknown or duplicate argument {}",
-                            other.chars().take(64).collect::<String>()
+                            luci2ota_forge::command::bounded_echo(other)
                         );
                         std::process::exit(2);
                     }
@@ -32,7 +32,9 @@ fn main() {
                 eprintln!("usage: luci2ota-forge call --op OP --input JSON");
                 std::process::exit(2);
             };
-            let input: serde_json::Value = match serde_json::from_str(&input) {
+            // Wave165: duplicate keys rejected, as on serve.
+            let input: serde_json::Value = match luci2ota_forge::command::parse_strict_json(&input)
+            {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("call: --input is not JSON: {e}");

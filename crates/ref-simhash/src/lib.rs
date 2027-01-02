@@ -26,6 +26,8 @@ fn is_invisible(c: char) -> bool {
         | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
         | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+        | '\u{202f}' | '\u{205f}' | '\u{3000}'
         | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 fn echo(s: &str) -> String {
@@ -79,23 +81,36 @@ pub fn fingerprint(features: &[(String, f64)]) -> Result<Value, OrganelleError> 
     // > 0). Validate, then sum in canonical token order so
     // permutations of the same feature set fingerprint identically.
     let mut canon: Vec<(String, f64)> = Vec::with_capacity(features.len());
-    for (tok, w) in features {
+    for (idx, (tok, w)) in features.iter().enumerate() {
         // Wave61: padded/blank/control tokens were hashed as distinct
         // identities while case was folded.
         // Wave94: cap is chars, not bytes (multibyte tokens were
         // refused early), and invisible/format/bidi characters minted
         // lookalike token identities.
+        // Wave165: decomposed accents, Kelvin/Angstrom signs and
+        // dotted capital I minted lookalike/colliding identities
+        // under case folding.
         if tok.is_empty()
             || tok.chars().count() > 256
             || tok.trim() != tok.as_str()
-            || tok.chars().any(|c| c.is_control() || is_invisible(c))
+            || tok.chars().any(|c| {
+                c.is_control()
+                    || is_invisible(c)
+                    || matches!(c,
+                        '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}'
+                        | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'
+                        | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}'
+                        | '\u{0130}' | '\u{212a}' | '\u{212b}')
+            })
         {
-            return Err(err(
-                "fingerprint: token 1..=256 chars, unpadded, no controls/invisibles",
-            ));
+            return Err(err(format!(
+                "fingerprint: features[{idx}] token 1..=256 chars, unpadded, no controls/invisibles"
+            )));
         }
         if !w.is_finite() || *w == 0.0 || w.abs() > 1_000_000.0 {
-            return Err(err("fingerprint: weights finite non-zero, |w| <= 1e6"));
+            return Err(err(format!(
+                "fingerprint: features[{idx}] weight finite non-zero, |w| <= 1e6"
+            )));
         }
         canon.push((tok.to_lowercase(), *w));
     }
@@ -163,9 +178,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     };
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input: object required"))?;
+        .ok_or_else(|| err(format!("input: object required, got {}", type_name(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {}", echo(k))));
+        return Err(err(format!(
+            "unknown field {} ({})",
+            echo(k),
+            type_name(&obj[k])
+        )));
     }
     match op {
         "fingerprint" => {
@@ -180,7 +199,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("fingerprint: 1..=10000 features required"));
             }
             let mut f = Vec::new();
-            for x in arr {
+            for (idx, x) in arr.iter().enumerate() {
+                // Wave165: element errors name index and shape;
+                // weight null is distinct from mistyped.
                 match x {
                     Value::String(s) => f.push((s.clone(), 1.0)),
                     Value::Object(o) => {
@@ -188,11 +209,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             .keys()
                             .find(|k| !["token", "weight"].contains(&k.as_str()))
                         {
-                            return Err(err(format!("unknown field features[].{}", echo(k))));
+                            return Err(err(format!(
+                                "unknown field features[{idx}].{} ({})",
+                                echo(k),
+                                type_name(&o[k])
+                            )));
                         }
                         let token = field(x, "token").map_err(|e| {
                             err(format!(
-                                "features[].token: {}",
+                                "features[{idx}].token: {}",
                                 e.message.split(": ").nth(1).unwrap_or("required")
                             ))
                         })?;
@@ -201,7 +226,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                                 .as_str()
                                 .ok_or_else(|| {
                                     err(format!(
-                                        "features[].token: string required, got {}",
+                                        "features[{idx}].token: string required, got {}",
                                         type_name(token)
                                     ))
                                 })?
@@ -210,13 +235,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             // must not silently default (wave30)
                             match x.get("weight") {
                                 None => 1.0,
-                                Some(w) => w
-                                    .as_f64()
-                                    .ok_or_else(|| err("features[].weight: numeric required"))?,
+                                Some(Value::Null) => {
+                                    return Err(err(format!(
+                                        "features[{idx}].weight: null not allowed"
+                                    )))
+                                }
+                                Some(w) => w.as_f64().ok_or_else(|| {
+                                    err(format!(
+                                        "features[{idx}].weight: numeric required, got {}",
+                                        type_name(w)
+                                    ))
+                                })?,
                             },
                         ))
                     }
-                    _ => return Err(err("features[]: string or {token,weight} required")),
+                    _ => {
+                        return Err(err(format!(
+                            "features[{idx}]: string or {{token,weight}} required, got {}",
+                            type_name(x)
+                        )))
+                    }
                 }
             }
             fingerprint(&f)
@@ -235,18 +273,18 @@ pub fn manifest() -> OrganelleManifest {
         name: "simhash".to_string(),
         codon: "sx".to_string(),
         version: "1.0.0".to_string(),
-        description: "SimHash fingerprint + Hamming distance (Charikar 2002)".to_string(),
+        description: "SimHash fingerprint + Hamming distance (Charikar 2002); strict canonical input handling".to_string(),
         contracts: vec![
             Contract {
                 op: "fingerprint".to_string(),
-                description: "64-bit SimHash of weighted features".to_string(),
+                description: "64-bit SimHash of weighted features; strict canonical input handling".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["features"],"properties":{"features":{"type":"array","minItems":1,"maxItems":10000,"items":{"maxLength":256,"description":"string token 1..=256 chars, or closed {token,weight} object: token 1..=256 chars, weight finite non-zero |w|<=1e6; enforced by handler (validator subset has no anyOf)"}}}}),
                 mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "distance".to_string(),
-                description: "Hamming distance + cosine estimate of two fingerprints".to_string(),
+                description: "Hamming distance + cosine estimate of two fingerprints; strict canonical input handling".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","pattern":"^[0-9a-fA-F]{16}$"},"b":{"type":"string","pattern":"^[0-9a-fA-F]{16}$"}}}),
                 mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,

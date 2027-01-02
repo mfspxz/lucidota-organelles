@@ -54,8 +54,30 @@ impl<'de> serde::Deserialize<'de> for StrictValue {
                 let mut out = serde_json::Map::new();
                 while let Some((k, StrictValue(v))) = map.next_entry::<String, StrictValue>()? {
                     if out.insert(k.clone(), v).is_some() {
+                        let masked: String = k
+                            .chars()
+                            .take(64)
+                            .map(|c| {
+                                if c.is_control()
+                                    || matches!(c,
+                                        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'
+                                        | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+                                        | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}'
+                                        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                                        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                                        | '\u{feff}' | '\u{ffa0}' | '\u{00a0}' | '\u{1680}'
+                                        | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}'
+                                        | '\u{3000}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                                        | '\u{e0100}'..='\u{e01ef}')
+                                {
+                                    '?'
+                                } else {
+                                    c
+                                }
+                            })
+                            .collect();
                         return Err(serde::de::Error::custom(format!(
-                            "duplicate JSON object key {k:?}"
+                            "duplicate JSON object key {masked}"
                         )));
                     }
                 }
@@ -100,13 +122,79 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let envelope_ok = v.as_object().is_some_and(|o| {
-        o.keys().all(|k| k == "op" || k == "input")
-            && o.get("op").is_some_and(|op| op.is_string())
-            && o.contains_key("input")
-    });
-    if !envelope_ok {
-        eprintln!("envelope must be exactly {{\"op\": string, \"input\": value}}");
+    // Wave165: envelope defects name the actual shape; missing,
+    // null and mistyped op are distinct, echoes masked.
+    fn type_name(v: &serde_json::Value) -> &'static str {
+        match v {
+            serde_json::Value::Null => "null",
+            serde_json::Value::Bool(_) => "boolean",
+            serde_json::Value::Number(_) => "number",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Array(_) => "array",
+            serde_json::Value::Object(_) => "object",
+        }
+    }
+    fn echo(s: &str) -> String {
+        let mut out: String = s
+            .chars()
+            .take(64)
+            .map(|c| {
+                if c.is_control()
+                    || matches!(c,
+                        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                        | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+                        | '\u{202f}' | '\u{205f}' | '\u{3000}'
+                        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                        | '\u{e0100}'..='\u{e01ef}')
+                {
+                    '?'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        if s.chars().count() > 64 {
+            out.push('\u{2026}');
+        }
+        out
+    }
+    let Some(obj) = v.as_object() else {
+        eprintln!("envelope must be object, got {}", type_name(&v));
+        return ExitCode::from(2);
+    };
+    if let Some(k) = obj.keys().find(|k| *k != "op" && *k != "input") {
+        eprintln!(
+            "unknown envelope field {} ({})",
+            echo(k),
+            type_name(&obj[k])
+        );
+        return ExitCode::from(2);
+    }
+    match obj.get("op") {
+        None => {
+            eprintln!("envelope op: missing (required)");
+            return ExitCode::from(2);
+        }
+        Some(serde_json::Value::Null) => {
+            eprintln!("envelope op: null not allowed");
+            return ExitCode::from(2);
+        }
+        Some(serde_json::Value::String(s)) if s.is_empty() => {
+            eprintln!("envelope op: empty string not allowed");
+            return ExitCode::from(2);
+        }
+        Some(serde_json::Value::String(_)) => {}
+        Some(other) => {
+            eprintln!("envelope op must be string, got {}", type_name(other));
+            return ExitCode::from(2);
+        }
+    }
+    if !obj.contains_key("input") {
+        eprintln!("envelope input: missing (required)");
         return ExitCode::from(2);
     }
     match ref_simhash::handle_op(v["op"].as_str().unwrap_or(""), &v["input"]) {

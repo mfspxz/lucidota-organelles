@@ -27,6 +27,8 @@ fn is_invisible(c: char) -> bool {
         | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
         | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+        | '\u{202f}' | '\u{205f}' | '\u{3000}'
         | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 fn echo(s: &str) -> String {
@@ -87,8 +89,12 @@ pub fn analyze(numbers: &[f64]) -> Result<Value, OrganelleError> {
         return Err(err("analyze: 1..=100000 numbers required"));
     }
     let mut counts = [0usize; 9];
-    for &x in numbers {
-        counts[(first_digit(x)? - 1) as usize] += 1;
+    for (idx, &x) in numbers.iter().enumerate() {
+        // Wave165: element errors name the index, as on the
+        // organelle surface.
+        let d =
+            first_digit(x).map_err(|_| err(format!("numbers[{idx}]: finite non-zero required")))?;
+        counts[(d - 1) as usize] += 1;
     }
     analyze_counts(counts, numbers.len())
 }
@@ -146,9 +152,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     };
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input: object required"))?;
+        .ok_or_else(|| err(format!("input: object required, got {}", type_name(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {}", echo(k))));
+        return Err(err(format!(
+            "unknown field {} ({})",
+            echo(k),
+            type_name(&obj[k])
+        )));
     }
     match op {
         "analyze" => {
@@ -202,18 +212,18 @@ pub fn manifest() -> OrganelleManifest {
         name: "benford".to_string(),
         codon: "bf".to_string(),
         version: "1.0.0".to_string(),
-        description: "Benford first-digit analysis: chi-square, MAD, z".to_string(),
+        description: "Benford first-digit analysis: chi-square, MAD, z; strict canonical input handling".to_string(),
         contracts: vec![
             Contract {
                 op: "analyze".to_string(),
-                description: "First-digit conformity of a number set".to_string(),
+                description: "First-digit conformity of a number set; strict canonical input handling".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["numbers"],"properties":{"numbers":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","description":"finite non-zero; zero rejected by handler"}}}}),
                 mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "expected".to_string(),
-                description: "Benford expected distribution P(d)=log10(1+1/d)".to_string(),
+                description: "Benford expected distribution P(d)=log10(1+1/d); strict canonical input handling".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{}}),
                 mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,

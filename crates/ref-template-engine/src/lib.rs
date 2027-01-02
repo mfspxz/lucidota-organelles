@@ -52,10 +52,10 @@ mod organelle_impl {
             name: "template-engine".to_string(),
             codon: "tj".to_string(),
             version: "1.0.0".to_string(),
-            description: "Jinja2-subset template engine (Regulator Router harvest)".to_string(),
+            description: "Jinja2-subset template engine (Regulator Router harvest); strict canonical input handling".to_string(),
             contracts: vec![Contract {
                 op: "render".to_string(),
-                description: "render a template file from templates_dir against a JSON context"
+                description: "render a template file from templates_dir against a JSON context; strict canonical input handling"
                     .to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
@@ -82,6 +82,17 @@ mod organelle_impl {
                 algorithm: RECEIPT_ALGORITHM.to_string(),
                 chain: true,
             },
+        }
+    }
+
+    fn type_name(v: &Json) -> &'static str {
+        match v {
+            Json::Null => "null",
+            Json::Bool(_) => "boolean",
+            Json::Number(_) => "number",
+            Json::String(_) => "string",
+            Json::Array(_) => "array",
+            Json::Object(_) => "object",
         }
     }
 
@@ -139,16 +150,20 @@ mod organelle_impl {
             match op {
                 "render" => {
                     // Wave60: unknown/typo'd fields silently ignored.
-                    let obj = input
-                        .as_object()
-                        .ok_or_else(|| OrganelleError::failed("input must be object"))?;
+                    let obj = input.as_object().ok_or_else(|| {
+                        OrganelleError::failed(format!(
+                            "input must be object, got {}",
+                            type_name(&input)
+                        ))
+                    })?;
                     if let Some(k) = obj
                         .keys()
                         .find(|k| !matches!(k.as_str(), "templates_dir" | "template" | "context"))
                     {
                         return Err(OrganelleError::failed(format!(
-                            "unknown field {}",
-                            crate::engine::bounded_echo(k)
+                            "unknown field {} ({})",
+                            crate::engine::bounded_echo(k),
+                            type_name(&obj[k])
                         )));
                     }
                     // Wave29: missing/mistyped fields silently defaulted
@@ -158,6 +173,9 @@ mod organelle_impl {
                     let req_str = |k: &str| -> Result<&str, OrganelleError> {
                         match input.get(k) {
                             None => Err(OrganelleError::failed(format!("missing field {k}"))),
+                            Some(Json::Null) => Err(OrganelleError::failed(format!(
+                                "null field {k}: null not allowed"
+                            ))),
                             Some(v) => match v.as_str() {
                                 Some("") => Err(OrganelleError::failed(format!("empty field {k}"))),
                                 Some(s) if s.chars().count() > 4096 => {
@@ -165,7 +183,8 @@ mod organelle_impl {
                                 }
                                 Some(s) => Ok(s),
                                 None => Err(OrganelleError::failed(format!(
-                                    "mistyped field {k}: want string"
+                                    "mistyped field {k}: want string, got {}",
+                                    type_name(v)
                                 ))),
                             },
                         }
@@ -176,10 +195,16 @@ mod organelle_impl {
                         None => {
                             return Err(OrganelleError::failed("missing field context"));
                         }
-                        Some(v) if !v.is_object() => {
+                        Some(Json::Null) => {
                             return Err(OrganelleError::failed(
-                                "mistyped field context: want object",
+                                "null field context: null not allowed",
                             ));
+                        }
+                        Some(v) if !v.is_object() => {
+                            return Err(OrganelleError::failed(format!(
+                                "mistyped field context: want object, got {}",
+                                type_name(v)
+                            )));
                         }
                         _ => {}
                     }

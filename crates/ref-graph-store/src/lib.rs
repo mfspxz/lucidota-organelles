@@ -236,11 +236,40 @@ pub enum State {
 /// One end of a triple.  A subject is always a [`Term::Node`]
 /// (enforced at assertion time); an object may be a node or a
 /// literal value.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Term {
     Node { id: String },
     Literal { value: Value },
+}
+
+/// Wave165: derived Deserialize ignored unknown extra fields on
+/// term objects ({"kind":"node","id":"a","note":"x"}).
+impl<'de> Deserialize<'de> for Term {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let v = Value::deserialize(deserializer)?;
+        let bad = |m: &str| serde::de::Error::custom(m.to_string());
+        let obj = v.as_object().ok_or_else(|| bad("term must be an object"))?;
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        match keys.as_slice() {
+            ["id", "kind"] if obj["kind"] == "node" => {
+                let id = obj["id"]
+                    .as_str()
+                    .ok_or_else(|| bad("term node id must be a string"))?;
+                Ok(Term::Node { id: id.to_string() })
+            }
+            ["kind", "value"] if obj["kind"] == "literal" => Ok(Term::Literal {
+                value: obj["value"].clone(),
+            }),
+            _ => Err(bad(
+                "term keys must be exactly kind+id (node) or kind+value (literal)",
+            )),
+        }
+    }
 }
 
 impl Term {
@@ -288,10 +317,12 @@ impl<'de> Deserialize<'de> for NodeDecl {
             traits: Vec<String>,
         }
         let raw = Raw::deserialize(deserializer)?;
+        let mut traits = raw.traits;
+        traits.sort();
         let node = NodeDecl {
             id: raw.id,
             class: raw.class,
-            traits: raw.traits,
+            traits,
         };
         validate_node_decl(&node).map_err(serde::de::Error::custom)?;
         Ok(node)
@@ -341,18 +372,30 @@ impl<'de> Deserialize<'de> for Assertion {
             object: Term,
             state: State,
             provenance: String,
-            valid_from_ms: Option<i64>,
-            valid_to_ms: Option<i64>,
+            // Wave165: Option fields deserialized missing as null,
+            // conflating absent validity with unbounded.
+            valid_from_ms: Value,
+            valid_to_ms: Value,
         }
         let raw = Raw::deserialize(deserializer)?;
+        let parse_valid = |v: &Value, field: &str| -> Result<Option<i64>, D::Error> {
+            match v {
+                Value::Null => Ok(None),
+                _ => v.as_i64().filter(|_| !v.is_f64()).map(Some).ok_or_else(|| {
+                    serde::de::Error::custom(format!("{field} must be an integer or null"))
+                }),
+            }
+        };
+        let valid_from_ms = parse_valid(&raw.valid_from_ms, "valid_from_ms")?;
+        let valid_to_ms = parse_valid(&raw.valid_to_ms, "valid_to_ms")?;
         let rebuilt = Assertion::new(
             raw.subject,
             raw.predicate,
             raw.object,
             raw.state,
             raw.provenance,
-            raw.valid_from_ms,
-            raw.valid_to_ms,
+            valid_from_ms,
+            valid_to_ms,
         )
         .map_err(serde::de::Error::custom)?;
         if raw.id != rebuilt.id {
@@ -375,7 +418,9 @@ fn is_invisible(c: char) -> bool {
         | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
         | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+        | '\u{202f}' | '\u{205f}' | '\u{3000}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// Wave128: store growth was unbounded on every backend.
@@ -566,6 +611,21 @@ pub(crate) fn validate_assertion(assertion: &Assertion) -> Result<(), GraphError
     Ok(())
 }
 
+/// Wave165: malformed ids returned None, indistinguishable from
+/// genuine absence (the organelle surface already rejected them).
+pub(crate) fn validate_assertion_id(id: &str) -> Result<(), GraphError> {
+    if id.len() != 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(GraphError::Invalid(
+            "id must be 64 lowercase hex chars".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_node_decl(node: &NodeDecl) -> Result<(), GraphError> {
     canonical_identity("node id", &node.id)?;
     canonical_identity("node class", &node.class)?;
@@ -602,6 +662,7 @@ impl Store for MemoryStore {
     }
 
     fn get_assertion(&mut self, id: &str) -> Result<Option<Assertion>, GraphError> {
+        validate_assertion_id(id)?;
         Ok(self.assertions.get(id).cloned())
     }
 
@@ -609,7 +670,10 @@ impl Store for MemoryStore {
         Ok(self.assertions.values().cloned().collect())
     }
 
-    fn put_node(&mut self, node: NodeDecl) -> Result<NodeDecl, GraphError> {
+    fn put_node(&mut self, mut node: NodeDecl) -> Result<NodeDecl, GraphError> {
+        // Wave165: trait order is not semantic; canonicalize so a
+        // re-declaration with the same set replays, not conflicts.
+        node.traits.sort();
         validate_node_decl(&node)?;
         // Wave128: re-declaration silently replaced class/traits
         // history; identical replay is fine, conflict is not.
@@ -630,6 +694,7 @@ impl Store for MemoryStore {
     }
 
     fn get_node(&mut self, id: &str) -> Result<Option<NodeDecl>, GraphError> {
+        canonical_identity("node id", id)?;
         Ok(self.nodes.get(id).cloned())
     }
 
@@ -827,6 +892,8 @@ impl<S: Store> GraphStore<S> {
         class: impl Into<String>,
         traits: Vec<String>,
     ) -> Result<NodeDecl, GraphError> {
+        let mut traits = traits;
+        traits.sort();
         self.store.put_node(NodeDecl {
             id: id.into(),
             class: class.into(),
@@ -867,8 +934,14 @@ impl<S: Store> GraphStore<S> {
         if let Some(predicate) = &query.predicate {
             canonical_identity("predicate", predicate)?;
         }
-        if let Some(Term::Node { id }) = &query.object {
-            canonical_identity("object node id", id)?;
+        match &query.object {
+            Some(Term::Node { id }) => canonical_identity("object node id", id)?,
+            // Wave165: a non-canonical literal query (float,
+            // oversize) silently matched nothing.
+            Some(Term::Literal { value }) => {
+                thing_id(value).map_err(GraphError::Invalid)?;
+            }
+            None => {}
         }
         Ok(self
             .store
@@ -1091,61 +1164,61 @@ fn manifest() -> OrganelleManifest {
             "typed triple store with ternary state (proven/claimed/unknown), provenance, \
              and validity intervals on every assertion; point lookup, predicate scan, \
              one-hop and bounded traversal, temporal filtering; no query returns a bare \
-             fact stripped of state or provenance"
+             fact stripped of state or provenance; strict canonical input handling"
                 .to_string(),
         contracts: vec![
             Contract {
                 op: "declare_node".to_string(),
-                description: "declare_node {id, class, traits} -> the node declaration; class and traits use the typed-traits-v1 vocabulary".to_string(),
+                description: "declare_node {id, class, traits} -> the node declaration; class and traits use the typed-traits-v1 vocabulary; strict canonical input handling".to_string(),
                 input_schema: obj(&["id", "class"], vec![id_prop("id"), id_prop("class"), ("traits".to_string(), serde_json::json!({"type": "array", "maxItems": 1024, "items": {"type": "string", "minLength": 1, "maxLength": 4096}}))]),
                 mutation_class: write,
                 required_capability: Some("graph.store".to_string()),
             },
             Contract {
                 op: "assert".to_string(),
-                description: "assert {subject, predicate, object, state, provenance, valid_from_ms?, valid_to_ms?} -> the stored assertion with its content-hash id; provenance is required and non-empty; re-asserting identical content is a replay".to_string(),
+                description: "assert {subject, predicate, object, state, provenance, valid_from_ms?, valid_to_ms?} -> the stored assertion with its content-hash id; provenance is required and non-empty; re-asserting identical content is a replay; strict canonical input handling".to_string(),
                 input_schema: obj(&["subject", "predicate", "object", "state", "provenance"], vec![id_prop("subject"), id_prop("predicate"), ("object".to_string(), term_schema.clone()), ("state".to_string(), serde_json::json!({"enum": ["proven", "claimed", "unknown"]})), id_prop("provenance"), prop("valid_from_ms", "integer"), prop("valid_to_ms", "integer")]),
                 mutation_class: write,
                 required_capability: Some("graph.store".to_string()),
             },
             Contract {
                 op: "get".to_string(),
-                description: "get {id} -> the assertion or null".to_string(),
+                description: "get {id} -> the assertion or null; strict canonical input handling".to_string(),
                 input_schema: obj(&["id"], vec![("id".to_string(), serde_json::json!({"type": "string", "pattern": "^[0-9a-f]{64}$"}))]),
                 mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "lookup".to_string(),
-                description: "lookup {subject?, predicate?, object?, at_ms?} -> assertions matching every stated field (point lookup / predicate scan), each with state and provenance, sorted by id".to_string(),
+                description: "lookup {subject?, predicate?, object?, at_ms?} -> assertions matching every stated field (point lookup / predicate scan), each with state and provenance, sorted by id; strict canonical input handling".to_string(),
                 input_schema: obj(&[], vec![id_prop("subject"), id_prop("predicate"), ("object".to_string(), term_schema.clone()), prop("at_ms", "integer")]),
                 mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "neighbors".to_string(),
-                description: "neighbors {node, direction?, at_ms?} -> one-hop assertions touching the node (direction out|in|both, default both)".to_string(),
+                description: "neighbors {node, direction?, at_ms?} -> one-hop assertions touching the node (direction out|in|both, default both); strict canonical input handling".to_string(),
                 input_schema: obj(&["node"], vec![id_prop("node"), ("direction".to_string(), serde_json::json!({"enum": ["out", "in", "both"]})), prop("at_ms", "integer")]),
                 mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "traverse".to_string(),
-                description: "traverse {start, max_depth, direction?, at_ms?} -> {assertions, reached:[{id, depth}]}: bounded multi-hop traversal over node-to-node assertions; the depth bound is exact; every assertion carries state and provenance".to_string(),
+                description: "traverse {start, max_depth, direction?, at_ms?} -> {assertions, reached:[{id, depth}]}: bounded multi-hop traversal over node-to-node assertions; the depth bound is exact; every assertion carries state and provenance; strict canonical input handling".to_string(),
                 input_schema: obj(&["start", "max_depth"], vec![id_prop("start"), ("max_depth".to_string(), serde_json::json!({"type": "integer", "minimum": 0, "maximum": 4294967295u64})), ("direction".to_string(), serde_json::json!({"enum": ["out", "in", "both"]})), prop("at_ms", "integer")]),
                 mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "stats".to_string(),
-                description: "stats {} -> {assertions, nodes, by_state}: counts with the unknown mass as a number".to_string(),
+                description: "stats {} -> {assertions, nodes, by_state}: counts with the unknown mass as a number; strict canonical input handling".to_string(),
                 input_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
                 mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "list".to_string(),
-                description: "list {} -> every assertion in the store, sorted by id".to_string(),
+                description: "list {} -> every assertion in the store, sorted by id; strict canonical input handling".to_string(),
                 input_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
                 mutation_class: read,
                 required_capability: None,
@@ -1200,6 +1273,18 @@ fn bounded_echo(s: &str) -> String {
 }
 
 #[cfg(feature = "organelle")]
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+#[cfg(feature = "organelle")]
 fn rejected<T>(msg: impl Into<String>) -> Result<T, OrganelleError> {
     Err(OrganelleError::new("rejected", msg.into()))
 }
@@ -1209,10 +1294,14 @@ fn req_str(input: &Value, field: &str) -> Result<String, OrganelleError> {
     // Wave128: missing vs mistyped vs empty distinct.
     match input.get(field) {
         None => rejected(format!("missing field {field}")),
+        Some(Value::Null) => rejected(format!("null field {field}: null not allowed")),
         Some(v) => match v.as_str() {
             Some(s) if !s.is_empty() => Ok(s.to_string()),
             Some(_) => rejected(format!("empty field {field}")),
-            None => rejected(format!("mistyped field {field}: want string")),
+            None => rejected(format!(
+                "mistyped field {field}: want string, got {}",
+                type_name(v)
+            )),
         },
     }
 }
@@ -1240,12 +1329,12 @@ fn opt_i64(input: &Value, field: &str) -> Result<Option<i64>, OrganelleError> {
                     // float timestamp cannot be trusted exact.
                     Some(f) if f.abs() < 9_007_199_254_740_992.0 => Ok(Some(f as i64)),
                     Some(_) => rejected(format!("{field} out of exact integer range")),
-                    None => rejected(format!("{field} must be an integer")),
+                    None => rejected(format!("{field} must be an integer, got number")),
                 }
             } else if let Some(i) = v.as_i64() {
                 Ok(Some(i))
             } else {
-                rejected(format!("{field} must be an integer"))
+                rejected(format!("{field} must be an integer, got {}", type_name(v)))
             }
         }
     }
@@ -1269,15 +1358,23 @@ fn term_from_json(v: &Value) -> Result<Term, OrganelleError> {
     }
     let obj = match v.as_object() {
         Some(o) => o,
-        None => return rejected("term must be a node id string or term object"),
+        None => {
+            return rejected(format!(
+                "term must be a node id string or term object, got {}",
+                type_name(v)
+            ))
+        }
     };
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
     keys.sort_unstable();
     match keys.as_slice() {
         ["node"] => {
-            let id = obj["node"]
-                .as_str()
-                .ok_or_else(|| OrganelleError::new("rejected", "node id must be string"))?;
+            let id = obj["node"].as_str().ok_or_else(|| {
+                OrganelleError::new(
+                    "rejected",
+                    format!("node id must be string, got {}", type_name(&obj["node"])),
+                )
+            })?;
             if id.is_empty()
                 || id.trim() != id
                 || id.chars().any(|c| c.is_control() || is_invisible(c))
@@ -1310,7 +1407,11 @@ fn direction_from_json(input: &Value) -> Result<Direction, OrganelleError> {
                 bounded_echo(other)
             )),
         },
-        Some(_) => rejected("direction must be out|in|both"),
+        Some(Value::Null) => rejected("direction: null not allowed"),
+        Some(v) => rejected(format!(
+            "direction must be out|in|both, got {}",
+            type_name(v)
+        )),
     }
 }
 
@@ -1363,13 +1464,17 @@ impl Organelle for GraphStoreOrganelle {
                 )))
             }
         };
-        let obj = input
-            .as_object()
-            .ok_or_else(|| OrganelleError::new("rejected", "input must be object"))?;
+        let obj = input.as_object().ok_or_else(|| {
+            OrganelleError::new(
+                "rejected",
+                format!("input must be object, got {}", type_name(&input)),
+            )
+        })?;
         if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
             return rejected(format!(
-                "unknown field {} for op {}",
+                "unknown field {} ({}) for op {}",
                 bounded_echo(k),
+                type_name(&obj[k]),
                 bounded_echo(op)
             ));
         }
@@ -1380,8 +1485,27 @@ impl Organelle for GraphStoreOrganelle {
                 // Wave60: mistyped traits silently became [].
                 let traits: Vec<String> = match input.get("traits") {
                     None => Vec::new(),
-                    Some(v) => serde_json::from_value(v.clone())
-                        .map_err(|e| OrganelleError::new("rejected", format!("traits: {e}")))?,
+                    Some(Value::Null) => {
+                        return rejected("traits: null not allowed");
+                    }
+                    Some(Value::Array(items)) => {
+                        let mut out = Vec::with_capacity(items.len());
+                        for (i, item) in items.iter().enumerate() {
+                            match item.as_str() {
+                                Some(s) => out.push(s.to_string()),
+                                None => {
+                                    return rejected(format!(
+                                        "traits[{i}]: string required, got {}",
+                                        type_name(item)
+                                    ))
+                                }
+                            }
+                        }
+                        out
+                    }
+                    Some(v) => {
+                        return rejected(format!("traits: array required, got {}", type_name(v)))
+                    }
                 };
                 let node = store.declare_node(id, class, traits).map_err(fail)?;
                 to_json(&node)
@@ -1389,9 +1513,29 @@ impl Organelle for GraphStoreOrganelle {
             "assert" => {
                 let subject = Term::node(req_str(&input, "subject")?);
                 let predicate = req_str(&input, "predicate")?;
-                let object = term_from_json(&input["object"])?;
-                let state: State = serde_json::from_value(input["state"].clone())
-                    .map_err(|e| OrganelleError::new("rejected", format!("state: {e}")))?;
+                let object = match input.get("object") {
+                    None => return rejected("missing field object"),
+                    Some(Value::Null) => return rejected("null field object: null not allowed"),
+                    Some(v) => term_from_json(v)?,
+                };
+                let state: State = match input.get("state") {
+                    None => return rejected("missing field state"),
+                    Some(Value::Null) => return rejected("null field state: null not allowed"),
+                    Some(v @ Value::String(_)) => {
+                        serde_json::from_value(v.clone()).map_err(|e| {
+                            OrganelleError::new(
+                                "rejected",
+                                format!("state: {}", bounded_echo(&e.to_string())),
+                            )
+                        })?
+                    }
+                    Some(v) => {
+                        return rejected(format!(
+                            "mistyped field state: want string, got {}",
+                            type_name(v)
+                        ))
+                    }
+                };
                 let provenance = req_str(&input, "provenance")?;
                 let a = store
                     .assert(
@@ -1427,14 +1571,26 @@ impl Organelle for GraphStoreOrganelle {
                 // lookup to match-all.
                 let mut q = Query::new();
                 if let Some(v) = input.get("subject") {
-                    let s = v
-                        .as_str()
-                        .ok_or_else(|| OrganelleError::new("rejected", "subject must be string"))?;
+                    if v.is_null() {
+                        return rejected("subject: null not allowed");
+                    }
+                    let s = v.as_str().ok_or_else(|| {
+                        OrganelleError::new(
+                            "rejected",
+                            format!("subject must be string, got {}", type_name(v)),
+                        )
+                    })?;
                     q.subject = Some(term_from_json(&Value::String(s.to_string()))?);
                 }
                 if let Some(v) = input.get("predicate") {
+                    if v.is_null() {
+                        return rejected("predicate: null not allowed");
+                    }
                     let p = v.as_str().ok_or_else(|| {
-                        OrganelleError::new("rejected", "predicate must be string")
+                        OrganelleError::new(
+                            "rejected",
+                            format!("predicate must be string, got {}", type_name(v)),
+                        )
                     })?;
                     q.predicate = Some(p.to_string());
                 }
