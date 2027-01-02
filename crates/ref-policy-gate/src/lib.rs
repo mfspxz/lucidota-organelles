@@ -410,25 +410,55 @@ pub fn evaluate_signed(
 }
 
 fn brief(s: &str) -> String {
-    s.chars().take(64).collect()
+    echo(s)
 }
+/// Wave154: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave154: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+#[cfg(feature = "organelle")]
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+#[cfg(feature = "organelle")]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| OrganelleError::new("rejected", format!("{key}: missing required field")))
+}
+
 fn clean_identity(s: &str) -> bool {
-    !s.trim().is_empty()
-        && s.trim() == s
-        && s.len() <= 4096
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                )
-        })
+    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(is_invisible)
 }
 fn value_budget(v: &Value, depth: usize, total: &mut usize) -> Result<(), PolicyError> {
     if depth > 64 {
@@ -470,7 +500,7 @@ fn validate_policy_inputs(policy: &Policy, inputs: &Inputs) -> Result<(), Policy
     for gate in &policy.gates {
         if !clean_identity(&gate.name) {
             return Err(PolicyError(
-                "gate names must be clean strings <= 4096 chars".into(),
+                "gate names must be clean strings <= 4096 chars, no invisible/control".into(),
             ));
         }
         if !gate_names.insert(gate.name.as_str()) {
@@ -486,7 +516,8 @@ fn validate_policy_inputs(policy: &Policy, inputs: &Inputs) -> Result<(), Policy
         for pred in &gate.predicates {
             if !clean_identity(&pred.input) {
                 return Err(PolicyError(
-                    "predicate inputs must be clean strings <= 4096 chars".into(),
+                    "predicate inputs must be clean strings <= 4096 chars, no invisible/control"
+                        .into(),
                 ));
             }
             if let Some(t) = &pred.threshold {
@@ -497,7 +528,7 @@ fn validate_policy_inputs(policy: &Policy, inputs: &Inputs) -> Result<(), Policy
     for (k, v) in inputs {
         if !clean_identity(k) {
             return Err(PolicyError(
-                "input names must be clean strings <= 4096 chars".into(),
+                "input names must be clean strings <= 4096 chars, no invisible/control".into(),
             ));
         }
         value_budget(v, 0, &mut total)?;
@@ -594,6 +625,16 @@ fn eval_predicate(
         return Ok(trace(actual, PredicateOutcome::InvalidPredicate));
     }
     if p.op == Op::In && !p.threshold.as_ref().map(Value::is_array).unwrap_or(false) {
+        return Ok(trace(actual, PredicateOutcome::InvalidPredicate));
+    }
+    // Wave154: an empty `in` threshold can never pass — malformed,
+    // like the empty contains needle, not a plain failure.
+    if p.op == Op::In
+        && p.threshold
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.is_empty())
+    {
         return Ok(trace(actual, PredicateOutcome::InvalidPredicate));
     }
     // Wave119: an empty needle is contained in every string — a
@@ -826,14 +867,16 @@ fn canonical_json(value: &serde_json::Value) -> String {
 // ---------------------------------------------------------------------
 
 #[cfg(feature = "organelle")]
-fn manifest() -> OrganelleManifest {
+pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "policy-gate".to_string(),
         codon: "pg".to_string(),
         version: "1.0.0".to_string(),
         description: "deterministic ordered hard-gate evaluator over caller-supplied policy data; \
-             returns verdict + complete evaluation trace; ships no presets, groupings or defaults"
+             returns verdict + complete evaluation trace; ships no presets, groupings or defaults; \
+             gate/input identities no invisible/control; empty in threshold is an invalid predicate; \
+             missing/null/mistyped fields distinct"
             .to_string(),
         contracts: vec![Contract {
             op: "evaluate".to_string(),
@@ -875,7 +918,7 @@ fn manifest() -> OrganelleManifest {
                     "inputs": {"type": "object"}
                 }
             }),
-            mutation_class: None,
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }],
         authority: Authority {
@@ -896,6 +939,13 @@ fn manifest() -> OrganelleManifest {
 #[cfg(feature = "organelle")]
 pub struct PolicyGate {
     manifest: OrganelleManifest,
+}
+
+/// Wave154: CLI surface entry (envelope op/input), same handle path.
+#[cfg(feature = "organelle")]
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let host = organelle_host::Host::new();
+    organelle().handle(&CallContext::new("cli", vec![]), &*host, op, input.clone())
 }
 
 #[cfg(feature = "organelle")]
@@ -920,24 +970,37 @@ impl Organelle for PolicyGate {
     ) -> Result<Value, OrganelleError> {
         match op {
             "evaluate" => {
-                let obj = input
-                    .as_object()
-                    .ok_or_else(|| OrganelleError::new("rejected", "input must be an object"))?;
+                let obj = input.as_object().ok_or_else(|| {
+                    OrganelleError::new(
+                        "rejected",
+                        format!("input must be an object, got {}", shape(&input)),
+                    )
+                })?;
                 for k in obj.keys() {
                     if !["policy", "inputs"].contains(&k.as_str()) {
                         return Err(OrganelleError::new(
                             "rejected",
-                            format!("unknown field {}", brief(k)),
+                            format!("unknown field {}", echo(k)),
                         ));
                     }
                 }
-                let policy: Policy = serde_json::from_value(input["policy"].clone())
+                let policy_v = field(&input, "policy")?;
+                if !policy_v.is_object() {
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("policy must be an object, got {}", shape(policy_v)),
+                    ));
+                }
+                let policy: Policy = serde_json::from_value(policy_v.clone())
                     .map_err(|e| OrganelleError::new("rejected", format!("policy: {e}")))?;
-                let inputs_value = &input["inputs"];
+                let inputs_value = field(&input, "inputs")?;
                 if !inputs_value.is_object() {
                     return Err(OrganelleError::new(
                         "rejected",
-                        "inputs must be an object of named values",
+                        format!(
+                            "inputs must be an object of named values, got {}",
+                            shape(inputs_value)
+                        ),
                     ));
                 }
                 let inputs: Inputs = serde_json::from_value(inputs_value.clone())
@@ -949,7 +1012,7 @@ impl Organelle for PolicyGate {
             }
             _ => Err(OrganelleError::not_found(format!(
                 "unknown op {}",
-                brief(op)
+                echo(op)
             ))),
         }
     }

@@ -6,6 +6,11 @@ description = "Deterministic ordered hard-gate evaluator over caller-supplied po
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "ref-policy-gate"
+path = "src/main.rs"
+required-features = ["organelle"]
+
 [features]
 default = ["organelle"]
 # The Organelle trait surface.  Consumers that only want the pure

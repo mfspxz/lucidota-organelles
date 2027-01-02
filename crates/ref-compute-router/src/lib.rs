@@ -12,6 +12,49 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+/// Wave154: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave154: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -79,16 +122,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {}", brief(k))));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
 }
 fn brief(s: &str) -> String {
-    s.chars().take(64).collect()
+    echo(s)
 }
 fn nz(v: f64) -> f64 {
     if v == 0.0 {
@@ -98,24 +141,10 @@ fn nz(v: f64) -> f64 {
     }
 }
 fn clean(s: &str) -> Result<(), OrganelleError> {
-    if s.is_empty()
-        || s.trim() != s
-        || s.len() > 4096
-        || s.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                )
-        })
-    {
-        return Err(err("identities must be non-blank, unpadded, <= 4096 chars"));
+    if s.is_empty() || s.trim() != s || s.len() > 4096 || s.chars().any(is_invisible) {
+        return Err(err(
+            "identities must be non-blank, unpadded, <= 4096 chars, no invisible/control",
+        ));
     }
     Ok(())
 }
@@ -139,24 +168,9 @@ const EXTRA_FIELDS: &[&str] = &[
     "campaign",
 ];
 fn clean_reason(s: &str) -> Result<(), OrganelleError> {
-    if s.trim().is_empty()
-        || s.len() > 4096
-        || s.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                )
-        })
-    {
+    if s.trim().is_empty() || s.len() > 4096 || s.chars().any(is_invisible) {
         return Err(err(
-            "reasons/notes must be non-blank, <= 4096 chars, no control",
+            "reasons/notes must be non-blank, <= 4096 chars, no invisible/control",
         ));
     }
     Ok(())
@@ -197,16 +211,18 @@ fn validate_task(task: &Value) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn req_obj<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
-    match input.get(key) {
-        Some(v) if v.is_object() => Ok(v),
-        _ => Err(err(format!("{key} required (object)"))),
+    let v = field(input, key)?;
+    if v.is_object() {
+        Ok(v)
+    } else {
+        Err(err(format!("{key} must be an object, got {}", shape(v))))
     }
 }
 fn opt_obj<'a>(input: &'a Value, key: &str) -> Result<Option<&'a Value>, OrganelleError> {
     match input.get(key) {
         None => Ok(None),
         Some(v) if v.is_object() => Ok(Some(v)),
-        Some(_) => Err(err(format!("{key} must be an object"))),
+        Some(v) => Err(err(format!("{key} must be an object, got {}", shape(v)))),
     }
 }
 fn opt_str<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, OrganelleError> {
@@ -215,7 +231,7 @@ fn opt_str<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, Organelle
         Some(v) => v
             .as_str()
             .map(Some)
-            .ok_or_else(|| err(format!("{key} must be a string"))),
+            .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v)))),
     }
 }
 fn opt_nonblank_str<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, OrganelleError> {
@@ -229,30 +245,30 @@ fn opt_bool(input: &Value, key: &str, default: bool) -> Result<bool, OrganelleEr
         None => Ok(default),
         Some(v) => v
             .as_bool()
-            .ok_or_else(|| err(format!("{key} must be a boolean"))),
+            .ok_or_else(|| err(format!("{key} must be a boolean, got {}", shape(v)))),
     }
 }
 fn valid_keys(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| err(format!("{key} must be a string array")))?;
+        .ok_or_else(|| err(format!("{key} must be an array, got {}", shape(v))))?;
     if arr.len() > 100_000 {
         return Err(err(format!("{key} exceeds 100000 entries")));
     }
     let mut seen = std::collections::HashSet::new();
     let mut total = 0usize;
     let mut keys = Vec::with_capacity(arr.len());
-    for item in arr {
+    for (i, item) in arr.iter().enumerate() {
         let k = item
             .as_str()
-            .ok_or_else(|| err(format!("{key} must be a string array")))?;
+            .ok_or_else(|| err(format!("{key}[{i}] must be a string, got {}", shape(item))))?;
         total += k.len();
         if total > 1_000_000 {
             return Err(err(format!("{key} exceeds 1000000 total chars")));
         }
         if clean(k).is_err() || !seen.insert(k) {
             return Err(err(format!(
-                "{key} entries must be unique non-blank strings"
+                "{key} entries must be unique non-blank strings, no invisible/control"
             )));
         }
         keys.push(k.to_string());
@@ -394,10 +410,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "compat" => {
             check_fields(input, &["task_class", "feasible"])?;
+            field(input, "task_class")?;
             let task_class = opt_nonblank_str(input, "task_class")?
-                .ok_or_else(|| err("task_class required (string)"))?;
+                .ok_or_else(|| err("task_class: missing required field"))?;
             canonical_class(task_class)?;
-            let feasible = valid_keys(&input["feasible"], "feasible")?;
+            let feasible = valid_keys(field(input, "feasible")?, "feasible")?;
             let mut infeasible = serde_json::Map::new();
             let kept: Vec<String> = match compat_prefixes(task_class) {
                 None => feasible.clone(),
@@ -480,9 +497,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     o.as_object().unwrap().clone()
                 }
             };
-            let feasible_arr = input["feasible"]
-                .as_array()
-                .ok_or_else(|| err("feasible array required"))?;
+            let feasible_v = field(input, "feasible")?;
+            let feasible_arr = feasible_v.as_array().ok_or_else(|| {
+                err(format!(
+                    "feasible must be an array, got {}",
+                    shape(feasible_v)
+                ))
+            })?;
             if feasible_arr.len() > 100_000 {
                 return Err(err("feasible exceeds 100000 entries"));
             }
@@ -492,8 +513,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 let mut total = 0usize;
                 for f in &feasible {
                     check_fields(f, &["key", "has_evidence", "quality", "quality_note"])?;
+                    field(f, "key")
+                        .map_err(|_| err("feasible entry key: missing required field"))?;
                     let k = opt_nonblank_str(f, "key")?
-                        .ok_or_else(|| err("feasible entry key required"))?;
+                        .ok_or_else(|| err("feasible entry key: missing required field"))?;
                     clean(k)?;
                     total += k.len();
                     if total > 1_000_000 {
@@ -558,7 +581,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if let Some(c) = &csrc {
                 feasible.retain(|f| {
                     let k = f["key"].as_str().unwrap_or("");
-                    let ok = k.starts_with(c.as_str());
+                    // Wave154: raw prefix matched local/agent-evil for
+                    // source local/agent; boundary-match like compat.
+                    let ok = prefix_match(k, c.as_str());
                     if !ok {
                         infeasible
                             .insert(k.into(), Value::String(format!("cannot characterize {c}")));
@@ -770,42 +795,42 @@ pub fn manifest() -> OrganelleManifest {
         codon: "cx".to_string(),
         version: "1.0.0".to_string(),
         description:
-            "Reference deterministic lexicographic compute router (compute/router.py port)"
+            "Reference deterministic lexicographic compute router (compute/router.py port); identities no invisible/control; characterizes_source boundary-matched; missing/null/mistyped fields distinct"
                 .to_string(),
         contracts: vec![
             Contract {
                 op: "task_value".to_string(),
                 description: "Sanitized proposer value".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"extra":{"type":"object","additionalProperties":false,"properties":{"value":{},"priority":{"type":"string","enum":["P0","P1","P2","P3","P4","P5"]},"priority_minted_by":{"type":"string","maxLength":4096},"second_opinion":{"type":"boolean","default":false},"characterizes":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"characterizes_source":{"type":"string","maxLength":4096},"campaign":{"type":"string","maxLength":4096}}}},"required":["extra"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "priority".to_string(),
                 description: "Production priority with minting guard".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"extra":{"type":"object","additionalProperties":false,"properties":{"value":{},"priority":{"type":"string","enum":["P0","P1","P2","P3","P4","P5"]},"priority_minted_by":{"type":"string","maxLength":4096},"second_opinion":{"type":"boolean","default":false},"characterizes":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"characterizes_source":{"type":"string","maxLength":4096},"campaign":{"type":"string","maxLength":4096}}}},"required":["extra"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "strategy".to_string(),
                 description: "choose_strategy cascade/war_room/cross_check/single".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"task":{"type":"object","additionalProperties":false,"properties":{"task_class":{"type":"string","maxLength":4096},"security_class":{"type":"string","enum":["low","medium","high","critical"]},"failure_cost":{"type":"string","enum":["low","medium","high","extreme"]},"input_size":{"type":"integer","minimum":0},"extra":{"type":"object","additionalProperties":false,"properties":{"value":{},"priority":{"type":"string","enum":["P0","P1","P2","P3","P4","P5"]},"priority_minted_by":{"type":"string","maxLength":4096},"second_opinion":{"type":"boolean","default":false},"characterizes":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"characterizes_source":{"type":"string","maxLength":4096},"campaign":{"type":"string","maxLength":4096}}}}},"nvidia_feasible":{"type":"boolean","default":false},"cheap_feasible":{"type":"boolean","default":false}},"required":["task"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "compat".to_string(),
                 description: "Task-class compatibility filter".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"task_class":{"type":"string","maxLength":4096},"feasible":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"required":["task_class","feasible"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "rank".to_string(),
                 description: "Lexicographic ranking over supplied feasible sources".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"task":{"type":"object","additionalProperties":false,"properties":{"task_class":{"type":"string","maxLength":4096},"security_class":{"type":"string","enum":["low","medium","high","critical"]},"failure_cost":{"type":"string","enum":["low","medium","high","extreme"]},"input_size":{"type":"integer","minimum":0},"extra":{"type":"object","additionalProperties":false,"properties":{"value":{},"priority":{"type":"string","enum":["P0","P1","P2","P3","P4","P5"]},"priority_minted_by":{"type":"string","maxLength":4096},"second_opinion":{"type":"boolean","default":false},"characterizes":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"characterizes_source":{"type":"string","maxLength":4096},"campaign":{"type":"string","maxLength":4096}}}}},"feasible":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"key":{"type":"string","maxLength":4096},"has_evidence":{"type":"boolean","default":false},"quality":{"type":"number","minimum":0,"maximum":1},"quality_note":{"type":"string","maxLength":4096}},"required":["key"]},"maxItems":100000},"infeasible":{"type":"object","additionalProperties":{"type":"string","maxLength":4096}},"exclude":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"budget_infeasible":{"type":"object","additionalProperties":{"type":"string","maxLength":4096}},"campaign_valid":{"type":"boolean","default":false},"quota":{"type":"object","additionalProperties":false,"properties":{"utilization":{"type":"number","minimum":0}}}},"required":["task","feasible"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

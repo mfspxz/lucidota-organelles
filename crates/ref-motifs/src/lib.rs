@@ -10,6 +10,48 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+/// Wave154: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave154: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
 // explicit (n, edges[, node_types, type_names, node_ids]) input. ----
@@ -81,20 +123,15 @@ impl Graph {
 }
 /// Bounded caller-string echo for errors (wave86: unbounded echo).
 fn bounded(s: &str) -> String {
-    let mut out: String = s
-        .chars()
-        .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect();
-    if s.chars().count() > 64 {
-        out.push_str("...");
-    }
-    out
+    echo(s)
+}
+fn clean_id(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(is_invisible)
 }
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", bounded(k))));
@@ -103,13 +140,18 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
-    let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
+    let n_v = field(input, "n")?;
+    let n = n_v
+        .as_u64()
+        .ok_or_else(|| err(format!("n must be an integer, got {}", shape(n_v))))?
+        as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
     }
-    let edge_arr = input["edges"]
+    let edges_v = field(input, "edges")?;
+    let edge_arr = edges_v
         .as_array()
-        .ok_or_else(|| err("edges required"))?;
+        .ok_or_else(|| err(format!("edges must be an array, got {}", shape(edges_v))))?;
     if edge_arr.len() > 1_000_000 {
         return Err(err("edges too long"));
     }
@@ -144,8 +186,10 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         Some(v) => {
             let a = v
                 .as_array()
-                .filter(|a| a.len() == n)
-                .ok_or_else(|| err("node_types must be an array of length n"))?;
+                .ok_or_else(|| err(format!("node_types must be an array, got {}", shape(v))))?;
+            if a.len() != n {
+                return Err(err("node_types must be an array of length n"));
+            }
             a.iter()
                 .map(|v| {
                     v.as_u64()
@@ -161,22 +205,19 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         Some(v) => {
             let a = v
                 .as_array()
-                .filter(|a| a.len() == n)
-                .ok_or_else(|| err("node_ids must be an array of length n"))?;
+                .ok_or_else(|| err(format!("node_ids must be an array, got {}", shape(v))))?;
+            if a.len() != n {
+                return Err(err("node_ids must be an array of length n"));
+            }
             let mut seen = std::collections::HashSet::new();
             let mut total_id_chars = 0usize;
             let mut ids = Vec::with_capacity(n);
             for v in a {
                 let id = v
                     .as_str()
-                    .filter(|s| {
-                        !s.trim().is_empty()
-                            && s.trim() == *s
-                            && s.len() <= 4096
-                            && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'))
-                    })
+                    .filter(|s| clean_id(s))
                     .ok_or_else(|| {
-                        err("node_ids entries must be non-blank unpadded strings <=4096 bytes, no control chars")
+                        err("node_ids entries must be non-blank unpadded strings <=4096 bytes, no invisible/control chars")
                     })?;
                 // wave86: total identity-char budget (n x 4096 was unbounded).
                 total_id_chars += id.chars().count();
@@ -204,7 +245,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         Some(v) => {
             let a = v
                 .as_array()
-                .ok_or_else(|| err("type_names must be an array of strings"))?;
+                .ok_or_else(|| err(format!("type_names must be an array, got {}", shape(v))))?;
             if a.is_empty() || a.len() > 256 {
                 return Err(err("type_names must have 1..=256 entries"));
             }
@@ -212,14 +253,9 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
                 .iter()
                 .map(|v| {
                     v.as_str()
-                        .filter(|s| {
-                            !s.trim().is_empty()
-                                && s.trim() == *s
-                                && s.len() <= 4096
-                                && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'))
-                        })
+                        .filter(|s| clean_id(s))
                         .map(String::from)
-                        .ok_or_else(|| err("type_names entries must be non-blank unpadded strings, no control chars"))
+                        .ok_or_else(|| err("type_names entries must be non-blank unpadded strings, no invisible/control chars"))
                 })
                 .collect::<Result<Vec<String>, OrganelleError>>()?;
             if names.iter().map(|s| s.chars().count()).sum::<usize>() > 1_000_000 {
@@ -234,6 +270,13 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     };
     if input.get("type_names").is_some() && types.iter().any(|&t| t as usize >= type_names.len()) {
         return Err(err("node_types entry beyond type_names"));
+    }
+    // Wave154: nonzero node_types without type_names silently merged
+    // every type into "?" and type-named motifs counted zero.
+    if input.get("type_names").is_none() && types.iter().any(|&t| t != 0) {
+        return Err(err(
+            "node_types nonzero entries require type_names to name them",
+        ));
     }
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
     for &(s, o, p) in &edges {
@@ -1015,9 +1058,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         match input.get(key) {
             None => Ok(default as usize),
             Some(v) => {
-                let c = v
-                    .as_u64()
-                    .ok_or_else(|| err(format!("{key} must be a non-negative integer")))?;
+                let c = v.as_u64().ok_or_else(|| {
+                    err(format!(
+                        "{key} must be a non-negative integer, got {}",
+                        shape(v)
+                    ))
+                })?;
                 if c > 10_000 {
                     return Err(err(format!("{key} out of range")));
                 }
@@ -1045,9 +1091,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         ),
         "time_window" => {
             let mut ts: HashMap<u32, Vec<(String, i64)>> = HashMap::new();
-            let ts_arr = input["timestamps"]
+            let ts_v = field(input, "timestamps")?;
+            let ts_arr = ts_v
                 .as_array()
-                .ok_or_else(|| err("timestamps required"))?;
+                .ok_or_else(|| err(format!("timestamps must be an array, got {}", shape(ts_v))))?;
             if ts_arr.len() > 100_000 {
                 return Err(err("timestamps too long"));
             }
@@ -1063,27 +1110,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     as u32;
                 let kind = a[1]
                     .as_str()
-                    .filter(|s| {
-                        !s.trim().is_empty()
-                            && s.trim() == *s
-                            && s.len() <= 4096
-                            && !s.chars().any(|c| {
-                                c.is_control()
-                                    || matches!(
-                                        c,
-                                        '\u{00ad}'
-                                            | '\u{061c}'
-                                            | '\u{180e}'
-                                            | '\u{200b}'
-                                            | '\u{200e}'
-                                            | '\u{200f}'
-                                            | '\u{202a}'
-                                            ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                                    )
-                            })
-                    })
+                    .filter(|s| clean_id(s))
                     .ok_or_else(|| {
-                        err("timestamp kind must be a non-blank unpadded string, no control chars")
+                        err("timestamp kind must be a non-blank unpadded string, no invisible/control chars")
                     })?
                     .to_string();
                 let epoch = a[2]
@@ -1135,13 +1164,13 @@ pub fn manifest() -> OrganelleManifest {
         name: "motifs".to_string(),
         codon: "mo".to_string(),
         version: "1.0.0".to_string(),
-        description: "Reference motif counting organelle (inventory A13)".to_string(),
+        description: "Reference motif counting organelle (inventory A13); node_types nonzero entries require type_names; identities no invisible/control; missing/null/mistyped fields distinct".to_string(),
         contracts: vec![
             Contract {
                 op: "triangle".to_string(),
                 description: "A13 triangle motif count + samples (VF2 monotone)".to_string(),
                 input_schema: graph_schema(&[], &[]),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -1149,14 +1178,14 @@ pub fn manifest() -> OrganelleManifest {
                 description: "A13 doc-folder-doc wedge, combinatorial exact + VF2 cross-check"
                     .to_string(),
                 input_schema: graph_schema(&[], &[]),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "star3".to_string(),
                 description: "A13 star-3 exact count + VF2 samples".to_string(),
                 input_schema: graph_schema(&[], &[]),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -1164,14 +1193,14 @@ pub fn manifest() -> OrganelleManifest {
                 description: "A13 broker star-3 (non-adjacent leaves), VF2 count/lower bound"
                     .to_string(),
                 input_schema: graph_schema(&[], &[]),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "path_through_hub".to_string(),
                 description: "A13 A-H-B paths with deg(H)>=100, exact + VF2 samples".to_string(),
                 input_schema: graph_schema(&[], &[]),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -1184,7 +1213,7 @@ pub fn manifest() -> OrganelleManifest {
                     )],
                     &[],
                 ),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -1198,7 +1227,7 @@ pub fn manifest() -> OrganelleManifest {
                     )],
                     &["timestamps"],
                 ),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

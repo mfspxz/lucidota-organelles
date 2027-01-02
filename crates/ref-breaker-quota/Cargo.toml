@@ -6,6 +6,11 @@ description = "Circuit breaker + quota meter over caller-supplied configuration:
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "ref-breaker-quota"
+path = "src/main.rs"
+required-features = ["organelle"]
+
 [features]
 default = ["organelle"]
 # The Organelle trait surface.  Consumers that only want the pure

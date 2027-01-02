@@ -60,6 +60,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "task_value"
     },
     {
@@ -115,6 +116,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "priority"
     },
     {
@@ -210,6 +212,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "strategy"
     },
     {
@@ -236,6 +239,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "compat"
     },
     {
@@ -390,10 +394,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "rank"
     }
   ],
-  "description": "Reference deterministic lexicographic compute router (compute/router.py port)",
+  "description": "Reference deterministic lexicographic compute router (compute/router.py port); identities no invisible/control; characterizes_source boundary-matched; missing/null/mistyped fields distinct",
   "name": "compute-router",
   "receipt_policy": {
     "algorithm": "sha256",

@@ -175,22 +175,52 @@ impl std::error::Error for BreakerQuotaError {}
 type CfgResult<T> = std::result::Result<T, BreakerQuotaError>;
 
 fn clean_identity(s: &str) -> bool {
-    !s.trim().is_empty()
-        && s.trim() == s
-        && s.len() <= 4096
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                )
-        })
+    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(is_invisible)
+}
+/// Wave154: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+#[cfg(feature = "organelle")]
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave154: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+#[cfg(feature = "organelle")]
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+#[cfg(feature = "organelle")]
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| OrganelleError::new("rejected", format!("{key}: missing required field")))
 }
 
 fn invalid(msg: impl Into<String>) -> BreakerQuotaError {
@@ -242,6 +272,11 @@ impl CooldownPolicy {
                 factor,
                 max_ms,
             } => {
+                // Wave154: factor 1 / base 0 never reaches max_ms and
+                // looped open_count times (u32::MAX direct call = DoS).
+                if *factor == 1 || *base_ms == 0 {
+                    return (*base_ms).min(*max_ms);
+                }
                 let mut v = *base_ms;
                 for _ in 1..n {
                     v = v.saturating_mul(i64::from(*factor));
@@ -544,7 +579,9 @@ impl Breaker {
         config.validate()?;
         let name = name.into();
         if !clean_identity(&name) {
-            return Err(invalid("subject name must be a clean string <= 4096 chars"));
+            return Err(invalid(
+                "subject name must be a clean string <= 4096 chars, no invisible/control",
+            ));
         }
         let config_sha256 = config_sha256(&config);
         let mut b = Breaker {
@@ -836,7 +873,9 @@ impl QuotaMeter {
         config.validate()?;
         let name = name.into();
         if !clean_identity(&name) {
-            return Err(invalid("subject name must be a clean string <= 4096 chars"));
+            return Err(invalid(
+                "subject name must be a clean string <= 4096 chars, no invisible/control",
+            ));
         }
         let config_sha256 = config_sha256(&config);
         let mut q = QuotaMeter {
@@ -1006,7 +1045,17 @@ impl QuotaMeter {
                 let need_free = used.saturating_add(units).saturating_sub(self.config.limit);
                 let mut freed = 0u64;
                 let floor = now_ms as i128 - window_ms as i128;
-                for (t, u) in self.events.iter().filter(|(t, _)| *t as i128 > floor) {
+                // Wave154: out-of-order consumptions made retry walk
+                // insertion order and report a later expiry than the
+                // earliest moment enough quota frees.
+                let mut events: Vec<(i64, u64)> = self
+                    .events
+                    .iter()
+                    .copied()
+                    .filter(|(t, _)| *t as i128 > floor)
+                    .collect();
+                events.sort_by_key(|(t, _)| *t);
+                for (t, u) in events.iter() {
                     freed += u;
                     if freed >= need_free {
                         return Some(t.saturating_add(window_ms));
@@ -1161,7 +1210,7 @@ impl SyncQuota {
 // ---------------------------------------------------------------------
 
 #[cfg(feature = "organelle")]
-fn manifest() -> OrganelleManifest {
+pub fn manifest() -> OrganelleManifest {
     let now_prop = ("now_ms".to_string(), serde_json::json!({"type": "integer"}));
     let obj = |required: &[&str], mut props: Vec<(String, Value)>| {
         props.push(now_prop.clone());
@@ -1193,7 +1242,10 @@ fn manifest() -> OrganelleManifest {
              thresholds, counting windows, cooldown schedules, probe budgets, quota \
              limits and window shapes are all data stated in full by the caller; \
              every state transition emits a trace record carrying the counts and the \
-             config fingerprint; ships no presets, groupings or defaults"
+             config fingerprint; ships no presets, groupings or defaults; subject names \
+             no invisible/control; sliding retry_at is the earliest expiry that frees \
+             enough quota; exponential cooldown is O(1) for factor 1 / base 0; \
+             missing/null/mistyped fields distinct"
                 .to_string(),
         contracts: vec![
             Contract {
@@ -1360,6 +1412,19 @@ impl Default for BreakerQuotaOrganelle {
     }
 }
 
+/// Wave154: CLI surface entry (envelope op/input), same handle path.
+/// One process = one registry; state does not persist across calls.
+#[cfg(feature = "organelle")]
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let host = organelle_host::Host::new();
+    organelle().handle(
+        &CallContext::new("cli", vec!["breaker.quota".to_string()]),
+        &*host,
+        op,
+        input.clone(),
+    )
+}
+
 #[cfg(feature = "organelle")]
 pub fn organelle() -> std::sync::Arc<dyn Organelle> {
     std::sync::Arc::new(BreakerQuotaOrganelle::new())
@@ -1367,14 +1432,17 @@ pub fn organelle() -> std::sync::Arc<dyn Organelle> {
 
 #[cfg(feature = "organelle")]
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
-    let obj = input
-        .as_object()
-        .ok_or_else(|| OrganelleError::new("rejected", "input must be an object"))?;
+    let obj = input.as_object().ok_or_else(|| {
+        OrganelleError::new(
+            "rejected",
+            format!("input must be an object, got {}", shape(input)),
+        )
+    })?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(OrganelleError::new(
                 "rejected",
-                format!("unknown field {}", k.chars().take(64).collect::<String>()),
+                format!("unknown field {}", echo(k)),
             ));
         }
     }
@@ -1383,13 +1451,20 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
 
 #[cfg(feature = "organelle")]
 fn req_name(input: &Value) -> Result<String, OrganelleError> {
-    input["name"]
-        .as_str()
-        .filter(|s| clean_identity(s))
-        .map(str::to_string)
-        .ok_or_else(|| {
-            OrganelleError::new("rejected", "name (clean string <= 4096 chars) is required")
-        })
+    let v = field(input, "name")?;
+    let s = v.as_str().ok_or_else(|| {
+        OrganelleError::new(
+            "rejected",
+            format!("name must be a string, got {}", shape(v)),
+        )
+    })?;
+    if !clean_identity(s) {
+        return Err(OrganelleError::new(
+            "rejected",
+            "name must be a clean string <= 4096 chars, no invisible/control",
+        ));
+    }
+    Ok(s.to_string())
 }
 
 #[cfg(feature = "organelle")]
@@ -1404,18 +1479,36 @@ fn opt_name(input: &Value) -> Result<Option<String>, OrganelleError> {
 fn opt_i64(input: &Value, key: &str) -> Result<Option<i64>, OrganelleError> {
     match input.get(key) {
         None => Ok(None),
-        Some(v) => v
-            .as_i64()
-            .map(Some)
-            .ok_or_else(|| OrganelleError::new("rejected", format!("{key} (integer) is required"))),
+        Some(v) => v.as_i64().map(Some).ok_or_else(|| {
+            OrganelleError::new(
+                "rejected",
+                format!("{key} must be an integer, got {}", shape(v)),
+            )
+        }),
     }
 }
 
 #[cfg(feature = "organelle")]
 fn req_now(input: &Value) -> Result<i64, OrganelleError> {
-    input["now_ms"]
-        .as_i64()
-        .ok_or_else(|| OrganelleError::new("rejected", "now_ms (integer) is required"))
+    let v = field(input, "now_ms")?;
+    v.as_i64().ok_or_else(|| {
+        OrganelleError::new(
+            "rejected",
+            format!("now_ms must be an integer, got {}", shape(v)),
+        )
+    })
+}
+#[cfg(feature = "organelle")]
+fn req_config(input: &Value) -> Result<&Value, OrganelleError> {
+    let v = field(input, "config")?;
+    if v.is_object() {
+        Ok(v)
+    } else {
+        Err(OrganelleError::new(
+            "rejected",
+            format!("config must be an object, got {}", shape(v)),
+        ))
+    }
 }
 
 #[cfg(feature = "organelle")]
@@ -1435,7 +1528,7 @@ impl Organelle for BreakerQuotaOrganelle {
             "configure_breaker" => {
                 check_fields(&input, &["name", "config", "now_ms"])?;
                 let name = req_name(&input)?;
-                let config: BreakerConfig = serde_json::from_value(input["config"].clone())
+                let config: BreakerConfig = serde_json::from_value(req_config(&input)?.clone())
                     .map_err(|e| OrganelleError::new("rejected", format!("breaker config: {e}")))?;
                 let now = opt_i64(&input, "now_ms")?.unwrap_or(0);
                 let breaker = Breaker::new(name, config, now)
@@ -1448,7 +1541,7 @@ impl Organelle for BreakerQuotaOrganelle {
             "configure_quota" => {
                 check_fields(&input, &["name", "config", "now_ms"])?;
                 let name = req_name(&input)?;
-                let config: QuotaConfig = serde_json::from_value(input["config"].clone())
+                let config: QuotaConfig = serde_json::from_value(req_config(&input)?.clone())
                     .map_err(|e| OrganelleError::new("rejected", format!("quota config: {e}")))?;
                 let now = opt_i64(&input, "now_ms")?.unwrap_or(0);
                 let quota = QuotaMeter::new(name, config, now)
@@ -1463,9 +1556,9 @@ impl Organelle for BreakerQuotaOrganelle {
                 let name = req_name(&input)?;
                 let now = req_now(&input)?;
                 let reg = self.breakers.lock().expect("registry lock poisoned");
-                let b = reg
-                    .get(&name)
-                    .ok_or_else(|| OrganelleError::not_found(format!("no breaker named {name}")))?;
+                let b = reg.get(&name).ok_or_else(|| {
+                    OrganelleError::not_found(format!("no breaker named {}", echo(&name)))
+                })?;
                 serde_json::to_value(b.admit(now))
                     .map_err(|e| OrganelleError::failed(format!("serialize admission: {e}")))
             }
@@ -1474,9 +1567,9 @@ impl Organelle for BreakerQuotaOrganelle {
                 let name = req_name(&input)?;
                 let now = req_now(&input)?;
                 let reg = self.breakers.lock().expect("registry lock poisoned");
-                let b = reg
-                    .get(&name)
-                    .ok_or_else(|| OrganelleError::not_found(format!("no breaker named {name}")))?;
+                let b = reg.get(&name).ok_or_else(|| {
+                    OrganelleError::not_found(format!("no breaker named {}", echo(&name)))
+                })?;
                 b.record_success(now);
                 serde_json::to_value(b.snapshot(now))
                     .map_err(|e| OrganelleError::failed(format!("serialize snapshot: {e}")))
@@ -1487,9 +1580,9 @@ impl Organelle for BreakerQuotaOrganelle {
                 let now = req_now(&input)?;
                 let jitter = opt_i64(&input, "jitter_ms")?.unwrap_or(0);
                 let reg = self.breakers.lock().expect("registry lock poisoned");
-                let b = reg
-                    .get(&name)
-                    .ok_or_else(|| OrganelleError::not_found(format!("no breaker named {name}")))?;
+                let b = reg.get(&name).ok_or_else(|| {
+                    OrganelleError::not_found(format!("no breaker named {}", echo(&name)))
+                })?;
                 b.record_failure(now, jitter);
                 serde_json::to_value(b.snapshot(now))
                     .map_err(|e| OrganelleError::failed(format!("serialize snapshot: {e}")))
@@ -1498,13 +1591,20 @@ impl Organelle for BreakerQuotaOrganelle {
                 check_fields(&input, &["name", "now_ms", "units"])?;
                 let name = req_name(&input)?;
                 let now = req_now(&input)?;
-                let units = input["units"].as_u64().ok_or_else(|| {
-                    OrganelleError::new("rejected", "units (non-negative integer) is required")
+                let units_v = field(&input, "units")?;
+                let units = units_v.as_u64().ok_or_else(|| {
+                    OrganelleError::new(
+                        "rejected",
+                        format!(
+                            "units must be a non-negative integer, got {}",
+                            shape(units_v)
+                        ),
+                    )
                 })?;
                 let reg = self.quotas.lock().expect("registry lock poisoned");
-                let q = reg
-                    .get(&name)
-                    .ok_or_else(|| OrganelleError::not_found(format!("no quota named {name}")))?;
+                let q = reg.get(&name).ok_or_else(|| {
+                    OrganelleError::not_found(format!("no quota named {}", echo(&name)))
+                })?;
                 serde_json::to_value(q.try_consume(now, units))
                     .map_err(|e| OrganelleError::failed(format!("serialize outcome: {e}")))
             }
@@ -1513,9 +1613,9 @@ impl Organelle for BreakerQuotaOrganelle {
                 let name = req_name(&input)?;
                 let now = req_now(&input)?;
                 let reg = self.quotas.lock().expect("registry lock poisoned");
-                let q = reg
-                    .get(&name)
-                    .ok_or_else(|| OrganelleError::not_found(format!("no quota named {name}")))?;
+                let q = reg.get(&name).ok_or_else(|| {
+                    OrganelleError::not_found(format!("no quota named {}", echo(&name)))
+                })?;
                 Ok(serde_json::json!({"available": q.available(now)}))
             }
             "state" => {
@@ -1560,7 +1660,7 @@ impl Organelle for BreakerQuotaOrganelle {
             }
             _ => Err(OrganelleError::not_found(format!(
                 "unknown op {}",
-                op.chars().take(64).collect::<String>()
+                echo(op)
             ))),
         }
     }

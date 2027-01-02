@@ -27,10 +27,10 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    let v = field(input, key)?;
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key} must be a finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -60,21 +60,22 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
-        .ok_or_else(|| err("string array required"))?
+        .ok_or_else(|| err(format!("must be an array, got {}", shape(v))))?
         .iter()
-        .map(|x| {
+        .enumerate()
+        .map(|(i, x)| {
             x.as_str()
                 .map(String::from)
-                .ok_or_else(|| err("string array required"))
+                .ok_or_else(|| err(format!("[{i}] must be a string, got {}", shape(x))))
         })
         .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
@@ -104,25 +105,53 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 fn brief(s: &str) -> String {
-    s.chars().take(64).collect()
+    echo(s)
 }
+/// Wave154: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave154: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
+
 fn clean_identity(s: &str) -> bool {
-    !s.trim().is_empty()
-        && s.trim() == s
-        && s.len() <= 4096
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                )
-        })
+    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(is_invisible)
 }
 /// Borrowed size/depth scan: total string+key chars and nesting depth,
 /// counted before any clone/serialize of caller data.
@@ -494,9 +523,15 @@ fn ontology_set(packet: &Value) -> std::collections::BTreeSet<String> {
             }
         }
     }
+    // Wave154: substring matching invented EVENT/TIME/CLAIM from
+    // EVENTUAL/TIMEOUT/CLAIMS; ontology terms are whole tokens.
     let text = packet["text_surface"].as_str().unwrap_or("").to_uppercase();
+    let tokens: std::collections::BTreeSet<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|t| !t.is_empty())
+        .collect();
     for term in GO25 {
-        if text.contains(term) {
+        if tokens.contains(term) {
             out.insert(term.to_string());
         }
     }
@@ -516,7 +551,7 @@ fn bounded_payload(payload: &Value) -> String {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", brief(k))));
@@ -525,11 +560,9 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn packet_obj<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
-    let v = input
-        .get(key)
-        .ok_or_else(|| err(format!("{key} required")))?;
+    let v = field(input, key)?;
     if !v.is_object() {
-        return Err(err(format!("{key} must be an object")));
+        return Err(err(format!("{key} must be an object, got {}", shape(v))));
     }
     Ok(v)
 }
@@ -537,14 +570,14 @@ fn opt_string(obj: &Value, key: &str) -> Result<(), OrganelleError> {
     match obj.get(key) {
         None => Ok(()),
         Some(v) if v.is_string() => Ok(()),
-        Some(_) => Err(err(format!("{key} must be a string"))),
+        Some(v) => Err(err(format!("{key} must be a string, got {}", shape(v)))),
     }
 }
 fn opt_bool(obj: &Value, key: &str) -> Result<(), OrganelleError> {
     match obj.get(key) {
         None => Ok(()),
         Some(v) if v.is_boolean() => Ok(()),
-        Some(_) => Err(err(format!("{key} must be a boolean"))),
+        Some(v) => Err(err(format!("{key} must be a boolean, got {}", shape(v)))),
     }
 }
 fn opt_nonneg(obj: &Value, key: &str) -> Result<(), OrganelleError> {
@@ -552,7 +585,10 @@ fn opt_nonneg(obj: &Value, key: &str) -> Result<(), OrganelleError> {
         None => Ok(()),
         Some(v) => match v.as_f64() {
             Some(x) if x.is_finite() && x >= 0.0 => Ok(()),
-            _ => Err(err(format!("{key} must be a finite non-negative number"))),
+            _ => Err(err(format!(
+                "{key} must be a finite non-negative number, got {}",
+                shape(v)
+            ))),
         },
     }
 }
@@ -565,14 +601,16 @@ fn validate_packet(packet: &Value) -> Result<(), OrganelleError> {
                 .as_str()
                 .is_some_and(|s| s.is_empty() || clean_identity(s))
             {
-                return Err(err(format!("{k} must be a clean string <= 4096 chars")));
+                return Err(err(format!(
+                    "{k} must be a clean string <= 4096 chars, no invisible/control"
+                )));
             }
         }
     }
     if let Some(v) = packet.get("text_surface") {
         let t = v
             .as_str()
-            .ok_or_else(|| err("text_surface must be a string"))?;
+            .ok_or_else(|| err(format!("text_surface must be a string, got {}", shape(v))))?;
         if t.len() > 1_000_000 {
             return Err(err("text_surface exceeds 1000000 chars"));
         }
@@ -585,18 +623,20 @@ fn validate_packet(packet: &Value) -> Result<(), OrganelleError> {
     }
     opt_bool(packet, "injection_flag")?;
     if let Some(terms) = packet.get("ontology_terms") {
-        let a = terms
-            .as_array()
-            .ok_or_else(|| err("ontology_terms must be an array"))?;
+        let a = terms.as_array().ok_or_else(|| {
+            err(format!(
+                "ontology_terms must be an array, got {}",
+                shape(terms)
+            ))
+        })?;
         if a.len() > 100_000 {
             return Err(err("ontology_terms too long"));
         }
         let mut total = 0usize;
         for t in a {
-            let s = t
-                .as_str()
-                .filter(|s| clean_identity(s))
-                .ok_or_else(|| err("ontology_terms entries must be clean strings"))?;
+            let s = t.as_str().filter(|s| clean_identity(s)).ok_or_else(|| {
+                err("ontology_terms entries must be clean strings, no invisible/control")
+            })?;
             total += s.len();
             if total > 1_000_000 {
                 return Err(err("ontology_terms exceeds 1000000 total chars"));
@@ -606,13 +646,18 @@ fn validate_packet(packet: &Value) -> Result<(), OrganelleError> {
     let activity = match packet.get("compressed_activity") {
         None => None,
         Some(v) if v.is_object() => Some(v),
-        Some(_) => return Err(err("compressed_activity must be an object")),
+        Some(v) => {
+            return Err(err(format!(
+                "compressed_activity must be an object, got {}",
+                shape(v)
+            )))
+        }
     };
     let payload = match packet.get("payload") {
         None => None,
         Some(v) if v.is_null() => None,
         Some(v) if v.is_object() => Some(v),
-        Some(_) => return Err(err("payload must be an object")),
+        Some(v) => return Err(err(format!("payload must be an object, got {}", shape(v)))),
     };
     for obj in [Some(packet), activity, payload].into_iter().flatten() {
         for k in [
@@ -806,9 +851,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let existing: Option<Vec<String>> = match input.get("existing_paths") {
                 None => None,
                 Some(v) => {
-                    let a = v
-                        .as_array()
-                        .ok_or_else(|| err("existing_paths must be a string array"))?;
+                    let a = v.as_array().ok_or_else(|| {
+                        err(format!("existing_paths must be an array, got {}", shape(v)))
+                    })?;
                     if a.len() > 100_000 {
                         return Err(err("existing_paths too long"));
                     }
@@ -818,7 +863,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         let s = item
                             .as_str()
                             .filter(|s| clean_identity(s))
-                            .ok_or_else(|| err("existing_paths entries must be clean strings"))?;
+                            .ok_or_else(|| err("existing_paths entries must be clean strings, no invisible/control"))?;
                         total += s.len();
                         if total > 1_000_000 {
                             return Err(err("existing_paths exceeds 1000000 total chars"));
@@ -859,7 +904,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "plan" => {
             check_fields(input, &["pool", "selected_algorithm", "packet"])?;
-            let pool = str_list(&input["pool"])?;
+            let pool =
+                str_list(field(input, "pool")?).map_err(|e| err(format!("pool {}", e.message)))?;
             if pool.is_empty() {
                 return Err(err("pool must be non-empty"));
             }
@@ -997,7 +1043,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "stable_hash" => {
             check_fields(input, &["obj"])?;
-            let obj = input.get("obj").ok_or_else(|| err("obj required"))?;
+            let obj = field(input, "obj")?;
             let mut total = 0usize;
             value_budget(obj, 0, &mut total)?;
             // json.dumps(sort_keys=True, separators=(",", ":"), default=str);
@@ -1120,12 +1166,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )?;
             let context_id = text_of(d, "context_id")?;
             if !clean_identity(&context_id) {
-                return Err(err("context_id must be a clean string <= 4096 chars"));
+                return Err(err(
+                    "context_id must be a clean string <= 4096 chars, no invisible/control",
+                ));
             }
             let action_id = text_of(d, "selected_algorithm")?;
             known_algorithm(&action_id)?;
             let reward = num(d, "reward")?;
-            let pool = str_list(&d["algorithm_pool"])?;
+            let pool = str_list(field(d, "algorithm_pool")?)
+                .map_err(|e| err(format!("algorithm_pool {}", e.message)))?;
             if pool.is_empty() {
                 return Err(err("algorithm_pool must be non-empty"));
             }
@@ -1158,49 +1207,49 @@ pub fn manifest() -> OrganelleManifest {
         name: "rete-gate".to_string(),
         codon: "rt".to_string(),
         version: "1.0.0".to_string(),
-        description: "Reference RETE bandit gate organelle (ALGOS rete_bandit_gate.py port)"
+        description: "Reference RETE bandit gate organelle (ALGOS rete_bandit_gate.py port); ontology terms whole-token matched; identities no invisible/control; missing/null/mistyped fields distinct"
             .to_string(),
         contracts: vec![
             Contract {
                 op: "prune".to_string(),
                 description: "RETE prune packet to algorithm pool".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet"],"properties":{"packet":{"type":"object"},"existing_paths":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "plan".to_string(),
                 description: "Parallel dual-engine plan".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["pool","selected_algorithm","packet"],"properties":{"pool":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"string","maxLength":4096}},"selected_algorithm":{"type":"string","maxLength":4096},"packet":{"type":"object"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "reward".to_string(),
                 description: "Reward/penalty calculation".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet","result","runtime_ms","algorithm"],"properties":{"packet":{"type":"object"},"result":{"type":"object"},"runtime_ms":{"type":"number","minimum":0},"algorithm":{"type":"string","maxLength":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "stable_hash".to_string(),
                 description: "SHA256 of canonical JSON".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["obj"],"properties":{"obj":{}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "execute".to_string(),
                 description: "Execute subset: minhash/semantic/possum/treelite".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["algorithm","packet"],"properties":{"algorithm":{"type":"string","maxLength":4096},"packet":{"type":"object"},"artifact_exists":{"type":"boolean"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "bandit_update".to_string(),
                 description: "Bandit update from decision".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["decision"],"properties":{"decision":{"type":"object","additionalProperties":false,"required":["context_id","selected_algorithm","reward","algorithm_pool"],"properties":{"context_id":{"type":"string","maxLength":4096},"selected_algorithm":{"type":"string","maxLength":4096},"reward":{"type":"number"},"algorithm_pool":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"string","maxLength":4096}}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

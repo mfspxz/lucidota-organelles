@@ -29,6 +29,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "prune"
     },
     {
@@ -60,6 +61,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "plan"
     },
     {
@@ -90,6 +92,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "reward"
     },
     {
@@ -104,6 +107,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "stable_hash"
     },
     {
@@ -128,6 +132,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "execute"
     },
     {
@@ -173,10 +178,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "bandit_update"
     }
   ],
-  "description": "Reference RETE bandit gate organelle (ALGOS rete_bandit_gate.py port)",
+  "description": "Reference RETE bandit gate organelle (ALGOS rete_bandit_gate.py port); ontology terms whole-token matched; identities no invisible/control; missing/null/mistyped fields distinct",
   "name": "rete-gate",
   "receipt_policy": {
     "algorithm": "sha256",

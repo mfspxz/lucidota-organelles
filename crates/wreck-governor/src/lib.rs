@@ -31,6 +31,47 @@ pub enum DecideOutcome {
     Decided(DecisionRecord),
 }
 
+/// Wave154: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) sealed identities / leaked through error echoes;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave154: identity shape named distinctly — empty vs padded vs
+/// invisible were one generic "duplicate or empty" / silently accepted.
+fn identity_shape(s: &str) -> Option<&'static str> {
+    if s.trim().is_empty() {
+        Some("empty")
+    } else if s.trim() != s {
+        Some("padded")
+    } else if s.len() > 4096 {
+        Some("overlong")
+    } else if s.chars().any(is_invisible) {
+        Some("invisible/control")
+    } else {
+        None
+    }
+}
+
 fn conflict_key(k: &ConflictKind) -> &'static str {
     match k {
         ConflictKind::Textual => "textual",
@@ -138,17 +179,32 @@ impl Governor {
         }
         let mut claim_ids = HashSet::new();
         for claim in &change.claims {
-            if claim.id.trim().is_empty() || !claim_ids.insert(claim.id.as_str()) {
-                return Err(format!("duplicate or empty claim id {:?}", claim.id));
+            if let Some(shape) = identity_shape(&claim.id) {
+                return Err(format!(
+                    "claim id {} is {shape} (no invisible/control)",
+                    echo(&claim.id)
+                ));
+            }
+            if !claim_ids.insert(claim.id.as_str()) {
+                return Err(format!("duplicate claim id {}", echo(&claim.id)));
             }
         }
         let mut evidence_ids = HashSet::new();
         for e in &change.evidence {
-            if e.id.trim().is_empty() || !evidence_ids.insert(e.id.as_str()) {
-                return Err(format!("duplicate or empty evidence id {:?}", e.id));
+            if let Some(shape) = identity_shape(&e.id) {
+                return Err(format!(
+                    "evidence id {} is {shape} (no invisible/control)",
+                    echo(&e.id)
+                ));
             }
-            if e.digest.trim().is_empty() || e.digest.trim() != e.digest {
-                return Err(format!("evidence {} pins no clean digest", e.id));
+            if !evidence_ids.insert(e.id.as_str()) {
+                return Err(format!("duplicate evidence id {}", echo(&e.id)));
+            }
+            if let Some(shape) = identity_shape(&e.digest) {
+                return Err(format!(
+                    "evidence {} digest is {shape} (no invisible/control)",
+                    echo(&e.id)
+                ));
             }
         }
         for claim in &change.claims {
@@ -159,9 +215,18 @@ impl Governor {
                     || e.id.starts_with(&format!("{}-", claim.id))
                     || e.id == claim.id
             });
-            let unattached = change.evidence.iter().any(|e| !e.reference.contains(':'));
+            // Wave154: evidence id-attached to a DIFFERENT claim with a
+            // colon-free reference counted as unattached and covered
+            // every claim. Unattached means attached to no claim at all.
+            let unattached = change.evidence.iter().any(|e| {
+                !e.reference.contains(':')
+                    && !change
+                        .claims
+                        .iter()
+                        .any(|c| e.id == c.id || e.id.starts_with(&format!("{}-", c.id)))
+            });
             if !linked && !unattached {
-                return Err(format!("claim {} has no linked evidence", claim.id));
+                return Err(format!("claim {} has no linked evidence", echo(&claim.id)));
             }
         }
         Ok(())
@@ -176,7 +241,12 @@ impl Governor {
         // Wave119: paths compare normalized ("./src/x" == "src/x");
         // absolute/traversal paths are never in scope, declared or not.
         fn normalize(path: &str) -> Option<String> {
-            if path.is_empty() || path.starts_with('/') || path.contains('\\') {
+            if path.is_empty()
+                || path.trim() != path
+                || path.chars().any(is_invisible)
+                || path.starts_with('/')
+                || path.contains('\\')
+            {
                 return None;
             }
             let mut parts: Vec<&str> = Vec::new();
@@ -198,12 +268,19 @@ impl Governor {
             if let ScopeItem::File { path } = s {
                 match normalize(path) {
                     Some(p) => {
-                        declared.insert(p);
+                        // Wave154: duplicate normalized declared paths
+                        // were silently merged.
+                        if !declared.insert(p.clone()) {
+                            return Err(format!(
+                                "scope attestation failed: duplicate declared scope path {}",
+                                echo(&p)
+                            ));
+                        }
                     }
                     None => {
                         return Err(format!(
                             "scope attestation failed: declared path {} is not a clean relative path",
-                            path
+                            echo(path)
                         ));
                     }
                 }
@@ -219,7 +296,7 @@ impl Governor {
                 _ => {
                     return Err(format!(
                         "scope attestation failed: measured change to {} not in declared scope",
-                        f.path
+                        echo(&f.path)
                     ));
                 }
             }
@@ -289,7 +366,8 @@ impl Governor {
         if change.status.is_terminal() {
             return Err(format!(
                 "wreck-governor: change {} is terminal ({:?})",
-                change.change_id, change.status
+                echo(&change.change_id),
+                change.status
             ));
         }
         // Wave119: empty/short seal keys and bidi/invisible actor
@@ -298,29 +376,73 @@ impl Governor {
         if self.key.len() < 16 {
             return Err("wreck-governor: seal key must be at least 16 bytes".into());
         }
-        if self.actor.trim().is_empty()
-            || self.actor.trim() != self.actor
-            || self.actor.chars().any(|c| {
-                c.is_control()
-                    || matches!(
-                        c,
-                        '\u{00ad}'
-                            | '\u{061c}'
-                            | '\u{180e}'
-                            | '\u{200b}'
-                            | '\u{200e}'
-                            | '\u{200f}'
-                            | '\u{202a}'
-                            ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                    )
-            })
+        if let Some(shape) = identity_shape(&self.actor) {
+            return Err(format!(
+                "wreck-governor: actor identity is {shape} (no invisible/control)"
+            ));
+        }
+        // Wave154: policy rules and dependencies are declared data —
+        // duplicate rule ids silently shadowed, an empty forbidden
+        // contract matched an empty declaration, empty/invisible/
+        // duplicate dependencies sealed a nonsense Blocked.
         {
-            return Err("wreck-governor: actor identity is not clean".into());
+            let mut rule_ids = HashSet::new();
+            for rule in &self.policy.rules {
+                if let Some(shape) = identity_shape(&rule.id) {
+                    return Err(format!(
+                        "wreck-governor: policy rule id {} is {shape}",
+                        echo(&rule.id)
+                    ));
+                }
+                if !rule_ids.insert(rule.id.as_str()) {
+                    return Err(format!(
+                        "wreck-governor: policy rule id {} is duplicate",
+                        echo(&rule.id)
+                    ));
+                }
+                if let Some(shape) = identity_shape(&rule.forbidden_contract) {
+                    return Err(format!(
+                        "wreck-governor: policy rule {} forbidden_contract is {shape}",
+                        echo(&rule.id)
+                    ));
+                }
+                if rule.reason.trim().is_empty() || rule.reason.chars().any(is_invisible) {
+                    return Err(format!(
+                        "wreck-governor: policy rule {} reason is not clean",
+                        echo(&rule.id)
+                    ));
+                }
+                for pat in &rule.file_patterns {
+                    if let Some(shape) = identity_shape(pat) {
+                        return Err(format!(
+                            "wreck-governor: policy rule {} file pattern {} is {shape}",
+                            echo(&rule.id),
+                            echo(pat)
+                        ));
+                    }
+                }
+            }
+            let mut deps = HashSet::new();
+            for dep in &view.dependencies {
+                if let Some(shape) = identity_shape(dep) {
+                    return Err(format!(
+                        "wreck-governor: dependency {} is {shape}",
+                        echo(dep)
+                    ));
+                }
+                if !deps.insert(dep.as_str()) {
+                    return Err(format!(
+                        "wreck-governor: dependency {} is duplicate",
+                        echo(dep)
+                    ));
+                }
+            }
         }
         if view.change_id != change.change_id {
             return Err(format!(
-                "wreck-governor: view change_id {:?} != claim change_id {:?}",
-                view.change_id, change.change_id
+                "wreck-governor: view change_id {} != claim change_id {}",
+                echo(&view.change_id),
+                echo(&change.change_id)
             ));
         }
 
@@ -340,10 +462,23 @@ impl Governor {
         for e in &change.evidence {
             // evidence entry hash = the pinned digest the governor required
             // and consumed (non-empty enforced by check_evidence).
+            // Wave154: an invalid evidence id/digest is rejected by
+            // check_evidence below, but provenance is built first and
+            // with_provenance would refuse the raw values, turning the
+            // sealed Reject into an Err. Bind a sanitized stand-in.
             prov.push(ProvenanceEntry {
                 kind: ProvenanceKind::Claim,
-                id: e.id.clone(),
-                hash: e.digest.clone(),
+                id: if identity_shape(&e.id).is_some() {
+                    echo(&e.id)
+                } else {
+                    e.id.clone()
+                },
+                hash: if identity_shape(&e.digest).is_some() {
+                    wreck_protocol::content_hash(&e.digest)
+                        .unwrap_or_else(|_| "invalid-digest".to_string())
+                } else {
+                    e.digest.clone()
+                },
             });
         }
 

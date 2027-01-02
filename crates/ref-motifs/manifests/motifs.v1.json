@@ -71,6 +71,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "triangle"
     },
     {
@@ -137,6 +138,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "common_neighbor"
     },
     {
@@ -203,6 +205,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "star3"
     },
     {
@@ -269,6 +272,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "broker_star3"
     },
     {
@@ -335,6 +339,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "path_through_hub"
     },
     {
@@ -407,6 +412,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "broker_stats"
     },
     {
@@ -483,10 +489,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "time_window"
     }
   ],
-  "description": "Reference motif counting organelle (inventory A13)",
+  "description": "Reference motif counting organelle (inventory A13); node_types nonzero entries require type_names; identities no invisible/control; missing/null/mistyped fields distinct",
   "name": "motifs",
   "receipt_policy": {
     "algorithm": "sha256",
