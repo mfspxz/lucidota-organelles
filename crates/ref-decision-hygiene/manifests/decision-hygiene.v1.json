@@ -22,6 +22,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "counts"
     },
     {
@@ -86,6 +87,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "score"
     },
     {
@@ -109,6 +111,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "excerpt"
     },
     {
@@ -129,6 +132,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "monthly"
     },
     {
@@ -149,10 +153,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "compare_halves"
     }
   ],
-  "description": "Reference decision hygiene organelle (ALGOS decision_hygiene.py port)",
+  "description": "Reference decision hygiene organelle (ALGOS decision_hygiene.py port); text <=1000000 chars no invisible format characters; counts values integer in [0, 1000000000]; occurred_at UTC offset in [-12:00, +14:00]; n integer in [0, 100000]",
   "name": "decision-hygiene",
   "receipt_policy": {
     "algorithm": "sha256",

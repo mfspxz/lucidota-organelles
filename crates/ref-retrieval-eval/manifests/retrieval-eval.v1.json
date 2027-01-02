@@ -61,6 +61,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "self_retrieval"
     },
     {
@@ -102,10 +103,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "eval"
     }
   ],
-  "description": "Reference retrieval eval organelle (inventory A18, A19)",
+  "description": "Reference retrieval eval organelle (inventory A18, A19); ids non-blank unpadded <=4096 no invisible/control; keep integer in [1, 100000]; query_id unique per eval; answer_ids non-empty per query",
   "name": "retrieval-eval",
   "receipt_policy": {
     "algorithm": "sha256",

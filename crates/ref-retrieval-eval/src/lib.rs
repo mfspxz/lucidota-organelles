@@ -11,6 +11,49 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Wave152: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave152: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
+
 fn exact_f64(v: &Value) -> Option<f64> {
     if let Some(i) = v.as_i64() {
         if i.unsigned_abs() > (1u64 << 53) {
@@ -23,6 +66,7 @@ fn exact_f64(v: &Value) -> Option<f64> {
     }
     v.as_f64().filter(|f| f.is_finite())
 }
+#[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
@@ -32,13 +76,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 
 fn invisible(c: char) -> bool {
-    // Wave116: bidi/invisible lookalikes passed the controls-only check.
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+    is_invisible(c)
 }
 
 fn clean_identity(t: &str) -> bool {
@@ -308,19 +346,27 @@ fn median_usize(mut v: Vec<usize>) -> f64 {
     }
 }
 
+#[allow(dead_code)]
 fn id_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("id array required"))?;
+    id_list_named(v, "ids")
+}
+fn id_list_named(v: &Value, ctx: &str) -> Result<Vec<String>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{ctx} must be an array, got {}", shape(v))))?;
     if a.len() > 100_000 {
         return Err(err("id list capped at 100000"));
     }
     // Borrowed identity budget before cloning any id string.
     let mut seen = std::collections::HashSet::new();
     let mut total = 0usize;
-    for x in a {
-        let id = x
-            .as_str()
-            .filter(|t| clean_identity(t))
-            .ok_or_else(|| err("ids must be non-blank unpadded strings"))?;
+    for (i, x) in a.iter().enumerate() {
+        let id = x.as_str().filter(|t| clean_identity(t)).ok_or_else(|| {
+            err(format!(
+                "{ctx}[{i}] must be a non-blank unpadded string, got {}",
+                shape(x)
+            ))
+        })?;
         total = total.saturating_add(id.chars().count());
         if total > 1_000_000 {
             return Err(err("id list total chars exceeds 1000000"));
@@ -334,7 +380,7 @@ fn id_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 fn opt_id_list(q: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
     match q.get(key) {
         None => Ok(Vec::new()),
-        Some(v) => id_list(v),
+        Some(v) => id_list_named(v, key),
     }
 }
 fn opt_name(input: &Value, key: &str, default: &str) -> Result<String, OrganelleError> {
@@ -344,17 +390,25 @@ fn opt_name(input: &Value, key: &str, default: &str) -> Result<String, Organelle
             .as_str()
             .filter(|t| clean_identity(t))
             .map(String::from)
-            .ok_or_else(|| err(format!("{key} must be a non-blank unpadded string"))),
+            .ok_or_else(|| {
+                err(format!(
+                    "{key} must be a non-blank unpadded string, got {}",
+                    shape(v)
+                ))
+            }),
     }
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -373,25 +427,44 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(v) => v
                     .as_u64()
                     .filter(|k| (1..=100_000).contains(k))
-                    .ok_or_else(|| err("keep must be an integer in [1,100000]"))?
-                    as usize,
+                    .ok_or_else(|| {
+                        err(format!(
+                            "keep must be an integer in [1,100000], got {}",
+                            shape(v)
+                        ))
+                    })? as usize,
             };
             let model = opt_name(input, "model", "supplied")?;
             if let Some(v) = input.get("query_index") {
-                v.as_u64()
-                    .ok_or_else(|| err("query_index must be an in-range integer"))?;
+                v.as_u64().ok_or_else(|| {
+                    err(format!(
+                        "query_index must be an in-range integer, got {}",
+                        shape(v)
+                    ))
+                })?;
             }
             if let Some(v) = input.get("query_id") {
                 v.as_str()
                     .filter(|t| clean_identity(t))
-                    .ok_or_else(|| err("query_id must be a string"))?;
+                    .ok_or_else(|| err(format!("query_id must be a string, got {}", shape(v))))?;
             }
-            let ids = id_list(&input["ids"])?;
-            let rows = input["vectors"]
-                .as_array()
-                .ok_or_else(|| err("vectors required"))?;
+            let ids = id_list_named(field(input, "ids")?, "ids")?;
+            let rows = field(input, "vectors")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "vectors must be an array, got {}",
+                    shape(&input["vectors"])
+                ))
+            })?;
             if rows.len() != ids.len() || ids.is_empty() {
                 return Err(err("ids/vectors length mismatch"));
+            }
+            for (ri, r) in rows.iter().enumerate() {
+                if !r.is_array() {
+                    return Err(err(format!(
+                        "vectors[{ri}] must be an array, got {}",
+                        shape(r)
+                    )));
+                }
             }
             let dim = rows[0].as_array().map(|a| a.len()).unwrap_or(0);
             if dim == 0 {
@@ -401,14 +474,32 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("vector elements capped at 10000000"));
             }
             let mut data: Vec<f32> = Vec::with_capacity(ids.len() * dim);
-            for r in rows {
+            for (ri, r) in rows.iter().enumerate() {
                 // Borrowed shape check before converting the row.
                 match r.as_array() {
                     Some(a) if a.len() == dim => {}
                     Some(_) => return Err(err("ragged vectors")),
-                    None => return Err(err("number array required")),
+                    None => {
+                        return Err(err(format!(
+                            "vectors[{ri}] must be an array, got {}",
+                            shape(r)
+                        )))
+                    }
                 }
-                let v = f64_list(r)?;
+                let v: Vec<f64> = r
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .map(|(ci, x)| {
+                        exact_f64(x).ok_or_else(|| {
+                            err(format!(
+                                "vectors[{ri}][{ci}] must be a finite number, got {}",
+                                shape(x)
+                            ))
+                        })
+                    })
+                    .collect::<Result<_, OrganelleError>>()?;
                 // Scaled norm: unscaled squares overflow at 1e308 and
                 // underflow at 1e-308, silently zeroing the row.
                 let scale = v.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
@@ -477,7 +568,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if let Some(g) = input.get("groups") {
                 let o = g
                     .as_object()
-                    .ok_or_else(|| err("groups must be an object"))?;
+                    .ok_or_else(|| err(format!("groups must be an object, got {}", shape(g))))?;
                 if o.len() > 100_000 {
                     return Err(err("groups capped at 100000"));
                 }
@@ -485,10 +576,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     if !clean_identity(k) {
                         return Err(err("group keys must be non-blank unpadded"));
                     }
-                    let val = v
-                        .as_str()
-                        .filter(|t| clean_identity(t))
-                        .ok_or_else(|| err("group values must be non-blank unpadded strings"))?;
+                    let val = v.as_str().filter(|t| clean_identity(t)).ok_or_else(|| {
+                        err(format!(
+                            "groups.{} must be a non-blank unpadded string, got {}",
+                            echo(k),
+                            shape(v)
+                        ))
+                    })?;
                     identity_total = identity_total
                         .saturating_add(k.chars().count())
                         .saturating_add(val.chars().count());
@@ -498,9 +592,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     groups.insert(k.clone(), val.to_string());
                 }
             }
-            let queries = input["queries"]
-                .as_array()
-                .ok_or_else(|| err("queries required"))?;
+            let queries = field(input, "queries")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "queries must be an array, got {}",
+                    shape(&input["queries"])
+                ))
+            })?;
             if queries.is_empty() || queries.len() > 100_000 {
                 return Err(err("queries must be 1..=100000"));
             }
@@ -532,8 +629,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let group_of = |id: &str| groups.get(id).cloned().unwrap_or_else(|| id.to_string());
             let mut per_query: Vec<QueryResult> = Vec::with_capacity(queries.len());
-            for q in queries {
-                check_fields(
+            let mut seen_query_ids = std::collections::HashSet::new();
+            for (qi, q) in queries.iter().enumerate() {
+                check_fields_named(
                     q,
                     &[
                         "chunk_id",
@@ -544,6 +642,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         "query_id",
                         "model",
                     ],
+                    &format!("queries[{qi}]"),
                 )?;
                 // Per-query optionals before required fields/lists.
                 let query_id_opt = match q.get("query_id") {
@@ -551,12 +650,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     Some(_) => Some(opt_name(q, "query_id", "")?),
                 };
                 let model = opt_name(q, "model", "supplied")?;
-                let chunk_id = q["chunk_id"]
+                let chunk_v = field(q, "chunk_id")?;
+                let chunk_id = chunk_v
                     .as_str()
                     .filter(|t| clean_identity(t))
-                    .ok_or_else(|| err("chunk_id required (non-blank unpadded string)"))?
+                    .ok_or_else(|| {
+                        err(format!(
+                            "chunk_id must be a non-blank unpadded string, got {}",
+                            shape(chunk_v)
+                        ))
+                    })?
                     .to_string();
-                let answers: HashSet<String> = id_list(&q["answer_ids"])?.into_iter().collect();
+                // Wave152: duplicate query_id (explicit, or via
+                // chunk_id default) silently double-counted a query.
+                let effective_qid = query_id_opt.clone().unwrap_or_else(|| chunk_id.clone());
+                if !seen_query_ids.insert(effective_qid) {
+                    return Err(err("query_id values must be duplicate-free (unique)"));
+                }
+                let answers: HashSet<String> =
+                    id_list_named(field(q, "answer_ids")?, "answer_ids")?
+                        .into_iter()
+                        .collect();
                 if answers.is_empty() {
                     return Err(err("answer_ids required per query"));
                 }
@@ -602,7 +716,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let block = summarize(&name, &seed, per_query);
             Ok(serde_json::to_value(&block).unwrap())
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -610,9 +727,9 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "retrieval-eval".to_string(), codon: "re".to_string(),
-        version: "1.0.0".to_string(), description: "Reference retrieval eval organelle (inventory A18, A19)".to_string(),
-        contracts: vec![Contract { op: "self_retrieval".to_string(), description: "A18 brute-force cosine top-k + exact sim-1.0 tie stats for a self-query".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ids","vectors"],"properties":{"ids":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"minItems":1,"maxItems":100000},"vectors":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":1},"minItems":1,"maxItems":100000},"query_index":{"type":"integer","minimum":0},"query_id":{"type":"string","maxLength":4096},"keep":{"type":"integer","minimum":1,"maximum":100000,"default":50},"model":{"type":"string","minLength":1,"maxLength":4096,"default":"supplied"}}}), mutation_class: None, required_capability: None },
-Contract { op: "eval".to_string(), description: "A19 known-item eval: FTS phrase/term + vector + RRF ranks, oracle + reranker gap".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["queries"],"properties":{"queries":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":100000},"groups":{"type":"object","additionalProperties":{"type":"string","minLength":1,"maxLength":4096}},"name":{"type":"string","minLength":1,"maxLength":4096,"default":"supplied"},"seed":{"type":"string","minLength":1,"maxLength":4096,"default":"supplied"}}}), mutation_class: None, required_capability: None }],
+        version: "1.0.0".to_string(), description: "Reference retrieval eval organelle (inventory A18, A19); ids non-blank unpadded <=4096 no invisible/control; keep integer in [1, 100000]; query_id unique per eval; answer_ids non-empty per query".to_string(),
+        contracts: vec![Contract { op: "self_retrieval".to_string(), description: "A18 brute-force cosine top-k + exact sim-1.0 tie stats for a self-query".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ids","vectors"],"properties":{"ids":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"minItems":1,"maxItems":100000},"vectors":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":1},"minItems":1,"maxItems":100000},"query_index":{"type":"integer","minimum":0},"query_id":{"type":"string","maxLength":4096},"keep":{"type":"integer","minimum":1,"maximum":100000,"default":50},"model":{"type":"string","minLength":1,"maxLength":4096,"default":"supplied"}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "eval".to_string(), description: "A19 known-item eval: FTS phrase/term + vector + RRF ranks, oracle + reranker gap".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["queries"],"properties":{"queries":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":100000},"groups":{"type":"object","additionalProperties":{"type":"string","minLength":1,"maxLength":4096}},"name":{"type":"string","minLength":1,"maxLength":4096,"default":"supplied"},"seed":{"type":"string","minLength":1,"maxLength":4096,"default":"supplied"}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

@@ -57,6 +57,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "product"
     },
     {
@@ -98,6 +99,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "apply_rotor"
     },
     {
@@ -134,6 +136,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "forward"
     },
     {
@@ -175,6 +178,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "hybrid"
     },
     {
@@ -195,10 +199,11 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "residency"
     }
   ],
-  "description": "Reference GA-TTT rotor organelle (ALGOS ga_ttt_rotor.py port)",
+  "description": "Reference GA-TTT rotor organelle (ALGOS ga_ttt_rotor.py port); mv.n integer in [0, 64]; blade indices strictly increasing in [0, n); eta_w/eta_r finite >= 0; gpu_total_mb integer >= 0",
   "name": "ga-ttt",
   "receipt_policy": {
     "algorithm": "sha256",

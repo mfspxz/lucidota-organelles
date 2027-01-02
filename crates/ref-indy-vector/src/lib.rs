@@ -13,6 +13,49 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave152: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave152: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -71,10 +114,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 
 use sha2::{Digest, Sha256};
@@ -175,21 +218,7 @@ fn sha256_json(v: &Value) -> String {
     sha256_hex(py_json(v, true).as_bytes())
 }
 fn check_identity(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if s.chars().count() > 4096
-        || s.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                )
-        })
-    {
+    if s.chars().count() > 4096 || s.chars().any(is_invisible) {
         return Err(err(format!(
             "{what} exceeds 4096 chars or contains controls"
         )));
@@ -229,16 +258,24 @@ fn terms_of(input: &Value) -> Result<Vec<String>, OrganelleError> {
     if input.get("terms").is_none() {
         return Ok(DEFAULT_TERMS.iter().map(|s| s.to_string()).collect());
     }
-    let arr = input["terms"]
-        .as_array()
-        .ok_or_else(|| err("string array required"))?;
+    let arr = input["terms"].as_array().ok_or_else(|| {
+        err(format!(
+            "terms must be an array (string array), got {}",
+            shape(&input["terms"])
+        ))
+    })?;
     if arr.len() > 10_000 {
         return Err(err("terms capped at 10000"));
     }
     // Borrowed identity/total budget before cloning any term.
     let mut total_chars = 0usize;
-    for x in arr {
-        let s = x.as_str().ok_or_else(|| err("string array required"))?;
+    for (i, x) in arr.iter().enumerate() {
+        let s = x.as_str().ok_or_else(|| {
+            err(format!(
+                "terms[{i}] must be a string (string array), got {}",
+                shape(x)
+            ))
+        })?;
         check_identity(s, "term")?;
         total_chars += s.chars().count();
         if total_chars > 1_000_000 {
@@ -267,10 +304,12 @@ fn text_capped(input: &Value) -> Result<String, OrganelleError> {
 fn int_or(input: &Value, key: &str, default: i64, lo: i64, hi: i64) -> Result<i64, OrganelleError> {
     match input.get(key) {
         None => Ok(default),
-        Some(v) => v
-            .as_i64()
-            .filter(|n| (lo..=hi).contains(n))
-            .ok_or_else(|| err(format!("{key} must be an integer in [{lo},{hi}]"))),
+        Some(v) => v.as_i64().filter(|n| (lo..=hi).contains(n)).ok_or_else(|| {
+            err(format!(
+                "{key} must be an integer in [{lo},{hi}], got {}",
+                shape(v)
+            ))
+        }),
     }
 }
 fn source_ref_of(input: &Value) -> Result<Value, OrganelleError> {
@@ -282,7 +321,10 @@ fn source_ref_of(input: &Value) -> Result<Value, OrganelleError> {
             check_passthrough(v, "source_ref")?;
             Ok(v.clone())
         }
-        Some(_) => Err(err("source_ref must be an object")),
+        Some(v) => Err(err(format!(
+            "source_ref must be an object, got {}",
+            shape(v)
+        ))),
     }
 }
 struct ChunkIn {
@@ -291,9 +333,12 @@ struct ChunkIn {
     index: i64,
 }
 fn chunks_of(input: &Value) -> Result<Vec<ChunkIn>, OrganelleError> {
-    let arr = input["chunks"]
-        .as_array()
-        .ok_or_else(|| err("chunks required"))?;
+    let arr = field(input, "chunks")?.as_array().ok_or_else(|| {
+        err(format!(
+            "chunks must be an array, got {}",
+            shape(&input["chunks"])
+        ))
+    })?;
     if arr.len() > 100_000 {
         return Err(err("chunks capped at 100000"));
     }
@@ -314,37 +359,53 @@ fn chunks_of(input: &Value) -> Result<Vec<ChunkIn>, OrganelleError> {
     let mut seen = std::collections::HashSet::new();
     let mut seen_index = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(arr.len());
-    for c in arr {
+    for (pos, c) in arr.iter().enumerate() {
         if !c.is_object() {
-            return Err(err("chunks entries must be objects"));
+            return Err(err(format!(
+                "chunks[{pos}] must be an object, got {}",
+                shape(c)
+            )));
         }
-        check_fields(c, &["chunk_id", "text", "chunk_index"])?;
-        let id = c["chunk_id"]
+        check_fields_named(
+            c,
+            &["chunk_id", "text", "chunk_index"],
+            &format!("chunks[{pos}]"),
+        )?;
+        let id_v = field(c, "chunk_id")?;
+        let id = id_v
             .as_str()
             .filter(|x| !x.trim().is_empty() && x.trim() == *x)
-            .ok_or_else(|| err("chunk_id required (non-blank unpadded string)"))?;
+            .ok_or_else(|| {
+                err(format!(
+                    "chunk_id must be a non-blank unpadded string, got {}",
+                    shape(id_v)
+                ))
+            })?;
         if !seen.insert(id.to_string()) {
             return Err(err("chunk_id values must be unique"));
         }
-        let text = c["text"]
+        let text_v = field(c, "text")?;
+        let text = text_v
             .as_str()
-            .ok_or_else(|| err("chunk text required (string)"))?;
+            .ok_or_else(|| err(format!("text must be a string, got {}", shape(text_v))))?;
         if text.chars().count() > 1_000_000 {
             return Err(err("chunk text capped at 1000000 chars"));
         }
+        // Wave152: absent chunk_index defaulted every chunk to 0,
+        // colliding despite explicit-index uniqueness. Default to
+        // position; effective indices must be unique.
         let index = match c.get("chunk_index") {
-            None => 0,
-            Some(v) => {
-                let n = v
-                    .as_i64()
-                    .filter(|n| *n >= 0)
-                    .ok_or_else(|| err("chunk_index must be a non-negative integer"))?;
-                if !seen_index.insert(n) {
-                    return Err(err("chunk_index values must be unique"));
-                }
-                n
-            }
+            None => pos as i64,
+            Some(v) => v.as_i64().filter(|n| *n >= 0).ok_or_else(|| {
+                err(format!(
+                    "chunk_index must be a non-negative integer, got {}",
+                    shape(v)
+                ))
+            })?,
         };
+        if !seen_index.insert(index) {
+            return Err(err("chunk_index values must be duplicate-free (unique)"));
+        }
         out.push(ChunkIn {
             id: id.to_string(),
             text: text.to_string(),
@@ -413,12 +474,15 @@ fn ontology_hits_upper(text: &str, terms: &[String], upper_terms: &[Vec<char>]) 
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -630,7 +694,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }).collect();
             Ok(serde_json::json!({"rows": rows}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -646,37 +713,37 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "tokenize".to_string(),
-                description: "Whitespace tokens with char spans".to_string(),
+                description: "Whitespace tokens with char spans; text <=1000000 chars; terms/chunk_id non-blank unpadded <=4096 no invisible/control; chunk_index defaults to position and is unique; max_tokens integer in [1, 1000000]".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "chunk".to_string(),
                 description: "Chunk text by tokens with sha256 ids".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000,"default":500},"overlap_tokens":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"source_ref":{}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "ontology_hits".to_string(),
                 description: "GO term hits in text".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"terms":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"maxItems":10000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "learning_vector".to_string(),
                 description: "Build learning vector from chunks".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["chunks"],"properties":{"chunks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["chunk_id","text"],"properties":{"chunk_id":{"type":"string","minLength":1,"maxLength":4096},"text":{"type":"string","maxLength":1000000},"chunk_index":{"type":"integer","minimum":0}}},"maxItems":100000},"source_ref":{},"terms":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"maxItems":10000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "lora_rows".to_string(),
                 description: "LoRA rows from chunks".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["chunks"],"properties":{"chunks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["chunk_id","text"],"properties":{"chunk_id":{"type":"string","minLength":1,"maxLength":4096},"text":{"type":"string","maxLength":1000000},"chunk_index":{"type":"integer","minimum":0}}},"maxItems":100000},"source_ref":{},"limit":{"type":"integer","minimum":0,"maximum":100000,"default":256},"terms":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"maxItems":10000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

@@ -80,6 +80,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "coboundary"
     },
     {
@@ -164,6 +165,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "residual"
     },
     {
@@ -253,6 +255,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "inconsistency"
     },
     {
@@ -282,10 +285,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "identity"
     }
   ],
-  "description": "Reference sheaf cohomology organelle (ALGOS sheaf_cohomology.py port)",
+  "description": "Reference sheaf cohomology organelle (ALGOS sheaf_cohomology.py port); node names non-blank unpadded <=4096 no invisible/control; restriction maps non-empty for positive-dim nodes; tol finite >= 0; dim integer in [0, 1024]",
   "name": "sheaf-cohomology",
   "receipt_policy": {
     "algorithm": "sha256",

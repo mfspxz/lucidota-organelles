@@ -13,13 +13,59 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave152: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave152: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -42,21 +88,7 @@ fn clean(s: &str, what: &str) -> Result<(), OrganelleError> {
     if s.trim().is_empty() || s.trim() != s {
         return Err(err(format!("{what} must be non-blank and unpadded")));
     }
-    if s.chars().count() > 4096
-        || s.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
-                )
-        })
-    {
+    if s.chars().count() > 4096 || s.chars().any(is_invisible) {
         return Err(err(format!(
             "{what} exceeds 4096 chars or contains controls/invisibles"
         )));
@@ -98,7 +130,8 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact_f64(v).ok_or_else(|| err(format!("{key} must be a finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -149,12 +182,67 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         })
         .collect()
 }
+fn f64_list_named(v: &Value, ctx: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{ctx} must be an array, got {}", shape(v))))?;
+    if a.len() > 100_000 {
+        return Err(err("number array exceeds 100000 entries"));
+    }
+    a.iter()
+        .enumerate()
+        .map(|(i, x)| {
+            exact_f64(x).ok_or_else(|| {
+                err(format!(
+                    "{ctx}[{i}] must be a finite number, got {}",
+                    shape(x)
+                ))
+            })
+        })
+        .collect()
+}
+fn matrix_named(v: &Value, ctx: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    let rows = v
+        .as_array()
+        .ok_or_else(|| err(format!("{ctx} must be an array, got {}", shape(v))))?;
+    if rows.len() > 100_000 {
+        return Err(err("matrix exceeds 100000 rows"));
+    }
+    let mut total = 0usize;
+    for r in rows {
+        total += r.as_array().map_or(0, |a| a.len());
+        if total > 100_000 {
+            return Err(err("matrix exceeds 100000 elements"));
+        }
+    }
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| f64_list_named(r, &format!("{ctx}[{i}]")))
+        .collect()
+}
+fn str_list_named(v: &Value, ctx: &str) -> Result<Vec<String>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{ctx} must be an array, got {}", shape(v))))?;
+    if a.len() > 100_000 {
+        return Err(err("string array exceeds 100000 entries"));
+    }
+    a.iter()
+        .enumerate()
+        .map(|(i, x)| {
+            x.as_str()
+                .filter(|s| s.chars().count() <= 1_000_000)
+                .map(String::from)
+                .ok_or_else(|| err(format!("{ctx}[{i}] must be a string, got {}", shape(x))))
+        })
+        .collect()
+}
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
@@ -249,7 +337,7 @@ fn sheaf_of(input: &Value) -> Result<Sheaf, OrganelleError> {
     // node order: caller-supplied "nodes" list wins (Python dict order);
     // else sorted keys (JSON object order is sorted in serde_json).
     if input.get("nodes").is_some() {
-        nodes = str_list(&input["nodes"])?;
+        nodes = str_list_named(&input["nodes"], "nodes")?;
     }
     let mut seen_nodes = std::collections::HashSet::new();
     for n in &nodes {
@@ -259,22 +347,24 @@ fn sheaf_of(input: &Value) -> Result<Sheaf, OrganelleError> {
         }
     }
     // node_dims is schema-required; missing meant a vacuous empty sheaf.
-    if input.get("node_dims").is_none() {
-        return Err(err("node_dims required"));
-    }
-    if let Some(nd) = input.get("node_dims") {
+    let nd = field(input, "node_dims")?;
+    {
         let obj = nd
             .as_object()
-            .ok_or_else(|| err("node_dims must be an object"))?;
+            .ok_or_else(|| err(format!("node_dims must be an object, got {}", shape(nd))))?;
         if obj.len() > 100_000 {
             return Err(err("node_dims exceeds 100000 entries"));
         }
         let mut total_dim = 0usize;
         for (k, v) in obj {
             clean(k, "node")?;
-            let d = v
-                .as_i64()
-                .ok_or_else(|| err("node_dims integers required"))?;
+            let d = v.as_i64().ok_or_else(|| {
+                err(format!(
+                    "node_dims.{} must be an integer, got {}",
+                    echo(k),
+                    shape(v)
+                ))
+            })?;
             if !(0..=100_000).contains(&d) {
                 return Err(err("node_dims must be in 0..=100000"));
             }
@@ -291,16 +381,19 @@ fn sheaf_of(input: &Value) -> Result<Sheaf, OrganelleError> {
     if nodes.iter().any(|n| !dims.contains_key(n)) {
         return Err(err("nodes must all appear in node_dims"));
     }
-    let edge_arr = input["edges"]
-        .as_array()
-        .ok_or_else(|| err("edges required"))?;
+    let edge_arr = field(input, "edges")?.as_array().ok_or_else(|| {
+        err(format!(
+            "edges must be an array, got {}",
+            shape(&input["edges"])
+        ))
+    })?;
     if edge_arr.len() > 100_000 {
         return Err(err("edges exceeds 100000 entries"));
     }
     let mut edges = Vec::new();
     let mut seen_edges = std::collections::HashSet::new();
-    for e in edge_arr {
-        let pair = str_list(e)?;
+    for (ei, e) in edge_arr.iter().enumerate() {
+        let pair = str_list_named(e, &format!("edges[{ei}]"))?;
         if pair.len() != 2 {
             return Err(err("edges are [u, v] pairs"));
         }
@@ -319,9 +412,12 @@ fn sheaf_of(input: &Value) -> Result<Sheaf, OrganelleError> {
         }
         edges.push((pair[0].clone(), pair[1].clone()));
     }
-    let restriction_arr = input["restrictions"]
-        .as_array()
-        .ok_or_else(|| err("restrictions required"))?;
+    let restriction_arr = field(input, "restrictions")?.as_array().ok_or_else(|| {
+        err(format!(
+            "restrictions must be an array, got {}",
+            shape(&input["restrictions"])
+        ))
+    })?;
     if restriction_arr.len() > 100_000 {
         return Err(err("restrictions exceeds 100000 entries"));
     }
@@ -343,9 +439,13 @@ fn sheaf_of(input: &Value) -> Result<Sheaf, OrganelleError> {
     }
     let mut restrictions = BTreeMap::new();
     let mut seen_restrictions = std::collections::HashSet::new();
-    for r in restriction_arr {
-        check_fields(r, &["edge", "src_map", "dst_map"])?;
-        let pair = str_list(&r["edge"])?;
+    for (ri, r) in restriction_arr.iter().enumerate() {
+        check_fields_named(
+            r,
+            &["edge", "src_map", "dst_map"],
+            &format!("restrictions[{ri}]"),
+        )?;
+        let pair = str_list_named(field(r, "edge")?, "edge")?;
         if pair.len() != 2 {
             return Err(err("restriction edge is [u, v] pair"));
         }
@@ -365,10 +465,20 @@ fn sheaf_of(input: &Value) -> Result<Sheaf, OrganelleError> {
         if !seen_restrictions.insert(key) {
             return Err(err("duplicate restriction"));
         }
-        restrictions.insert(
-            (pair[0].clone(), pair[1].clone()),
-            (matrix(&r["src_map"])?, matrix(&r["dst_map"])?),
-        );
+        let src_map = matrix_named(field(r, "src_map")?, "src_map")?;
+        let dst_map = matrix_named(field(r, "dst_map")?, "dst_map")?;
+        // Wave152: zero-row restriction on positive-dim nodes
+        // silently reported every section consistent.
+        if src_map.is_empty()
+            && dst_map.is_empty()
+            && (dims.get(&pair[0]).copied().unwrap_or(0) > 0
+                || dims.get(&pair[1]).copied().unwrap_or(0) > 0)
+        {
+            return Err(err(
+                "restriction maps must not be empty for positive-dim nodes",
+            ));
+        }
+        restrictions.insert((pair[0].clone(), pair[1].clone()), (src_map, dst_map));
     }
     Ok(Sheaf {
         nodes,
@@ -447,17 +557,17 @@ impl Sheaf {
         if let Some(sec) = input.get("sections") {
             let obj = sec
                 .as_object()
-                .ok_or_else(|| err("sections must be an object"))?;
+                .ok_or_else(|| err(format!("sections must be an object, got {}", shape(sec))))?;
             for k in obj.keys() {
                 if !self.dims.contains_key(k) {
-                    return Err(err("section for unknown node"));
+                    return Err(err(format!("section for unknown node {}", echo(k))));
                 }
             }
         }
         let mut s = Vec::new();
         for n in &self.nodes {
             if input["sections"].get(n).is_some() {
-                let sec = f64_list(&input["sections"][n])?;
+                let sec = f64_list_named(&input["sections"][n], &format!("sections.{}", echo(n)))?;
                 if sec.len() != self.dims[n] {
                     return Err(err("section size does not match node dim"));
                 }
@@ -491,7 +601,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             ],
         )?,
         "identity" => check_fields(input, &["dim", "adj"])?,
-        _ => return Err(OrganelleError::not_found("unknown op")),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(op)
+            )))
+        }
     }
     match op {
         "coboundary" => Ok(serde_json::json!({"delta":
@@ -528,13 +643,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "residual": residual, "inconsistent_edges": bad}))
         }
         "identity" => {
-            let dim = input["dim"].as_i64().ok_or_else(|| err("dim required"))?;
+            let dim_v = field(input, "dim")?;
+            let dim = dim_v
+                .as_i64()
+                .ok_or_else(|| err(format!("dim must be an integer, got {}", shape(dim_v))))?;
             if !(0..=1024).contains(&dim) {
                 return Err(err("dim must be in 0..=1024"));
             }
-            let adj = input["adj"]
+            let adj_v = field(input, "adj")?;
+            let adj = adj_v
                 .as_object()
-                .ok_or_else(|| err("adj object required"))?;
+                .ok_or_else(|| err(format!("adj must be an object, got {}", shape(adj_v))))?;
             if adj.len() > 100_000 {
                 return Err(err("adj exceeds 100000 nodes"));
             }
@@ -562,7 +681,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // duplicates and one-way edges were silently unioned.
             let mut directed = std::collections::HashSet::new();
             for u in &all_nodes {
-                for v in str_list(&adj[u])? {
+                for v in str_list_named(&adj[u], &format!("adj.{}", echo(u)))? {
                     clean(&v, "node")?;
                     if &v == u {
                         return Err(err("self-loop edges are not allowed"));
@@ -583,7 +702,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut seen = std::collections::HashSet::new();
             let mut edge_list: Vec<(String, String)> = Vec::new();
             for u in &all_nodes {
-                for v in str_list(&adj[u])? {
+                for v in str_list_named(&adj[u], &format!("adj.{}", echo(u)))? {
                     let key = if u < &v {
                         (u.clone(), v.clone())
                     } else {
@@ -628,7 +747,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"edges": edge_list,
                 "delta": sh.coboundary()?}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -638,35 +760,35 @@ pub fn manifest() -> OrganelleManifest {
         name: "sheaf-cohomology".to_string(),
         codon: "sc".to_string(),
         version: "1.0.0".to_string(),
-        description: "Reference sheaf cohomology organelle (ALGOS sheaf_cohomology.py port)"
+        description: "Reference sheaf cohomology organelle (ALGOS sheaf_cohomology.py port); node names non-blank unpadded <=4096 no invisible/control; restriction maps non-empty for positive-dim nodes; tol finite >= 0; dim integer in [0, 1024]"
             .to_string(),
         contracts: vec![
             Contract {
                 op: "coboundary".to_string(),
                 description: "Coboundary operator delta".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_dims", "edges", "restrictions"],"properties":{"nodes":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"maxItems":100000},"node_dims":{"type":"object","additionalProperties":{"type":"integer","minimum":0,"maximum":100000}},"edges":{"type":"array","items":{"type":"array","items":{"type":"string","maxLength":4096},"minItems":2,"maxItems":2},"maxItems":100000},"restrictions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["edge","src_map","dst_map"],"properties":{"edge":{"type":"array","items":{"type":"string","maxLength":4096},"minItems":2,"maxItems":2},"src_map":{"type":"array"},"dst_map":{"type":"array"}}},"maxItems":100000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "residual".to_string(),
                 description: "Consistency residual delta@s".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_dims", "edges", "restrictions"],"properties":{"nodes":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"maxItems":100000},"node_dims":{"type":"object","additionalProperties":{"type":"integer","minimum":0,"maximum":100000}},"edges":{"type":"array","items":{"type":"array","items":{"type":"string","maxLength":4096},"minItems":2,"maxItems":2},"maxItems":100000},"restrictions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["edge","src_map","dst_map"],"properties":{"edge":{"type":"array","items":{"type":"string","maxLength":4096},"minItems":2,"maxItems":2},"src_map":{"type":"array"},"dst_map":{"type":"array"}}},"maxItems":100000},"sections":{"type":"object","additionalProperties":{"type":"array","items":{"type":"number"}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "inconsistency".to_string(),
                 description: "Global inconsistency + inconsistent edges".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_dims", "edges", "restrictions"],"properties":{"nodes":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"maxItems":100000},"node_dims":{"type":"object","additionalProperties":{"type":"integer","minimum":0,"maximum":100000}},"edges":{"type":"array","items":{"type":"array","items":{"type":"string","maxLength":4096},"minItems":2,"maxItems":2},"maxItems":100000},"restrictions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["edge","src_map","dst_map"],"properties":{"edge":{"type":"array","items":{"type":"string","maxLength":4096},"minItems":2,"maxItems":2},"src_map":{"type":"array"},"dst_map":{"type":"array"}}},"maxItems":100000},"sections":{"type":"object","additionalProperties":{"type":"array","items":{"type":"number"}}},"tol":{"type":"number","minimum":0,"default":1e-9}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "identity".to_string(),
                 description: "Identity sheaf from adjacency".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["adj", "dim"],"properties":{"adj":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string","maxLength":4096}}},"dim":{"type":"integer","minimum":0,"maximum":1024}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

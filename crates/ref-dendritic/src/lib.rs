@@ -13,6 +13,49 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave152: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave152: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -40,7 +83,8 @@ fn exact_f64(v: &Value) -> Option<f64> {
     v.as_f64().filter(|f| f.is_finite())
 }
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact_f64(v).ok_or_else(|| err(format!("{key} must be a finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -210,21 +254,18 @@ fn step(
 }
 
 fn invisible(c: char) -> bool {
-    // Wave115: bidi/invisible lookalikes passed the controls-only check.
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+    is_invisible(c)
 }
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -302,24 +343,36 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if input["adj_V"].as_array().is_some_and(|a| a.len() > 100_000) {
                 return Err(err("adj_V capped at 100000"));
             }
-            let adj: Vec<(f64, f64)> = input["adj_V"]
-                .as_array()
-                .ok_or_else(|| err("adj_V required"))?
+            let adj_arr = field(input, "adj_V")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "adj_V must be an array, got {}",
+                    shape(&input["adj_V"])
+                ))
+            })?;
+            let adj: Vec<(f64, f64)> = adj_arr
                 .iter()
-                .map(|p| {
-                    let pair = p
-                        .as_array()
-                        .filter(|a| a.len() == 2)
-                        .ok_or_else(|| err("adj_V entries must be [V, g]"))?;
-                    let vj = exact_f64(&pair[0]).ok_or_else(|| err("adj V"))?;
-                    let gj = exact_f64(&pair[1])
-                        .filter(|f| *f >= 0.0)
-                        .ok_or_else(|| err("adj g must be finite >= 0"))?;
+                .enumerate()
+                .map(|(i, p)| {
+                    let pair = p.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                        err(format!("adj_V[{i}] must be [V, g], got {}", shape(p)))
+                    })?;
+                    let vj = exact_f64(&pair[0]).ok_or_else(|| {
+                        err(format!(
+                            "adj_V[{i}][0] must be a finite number, got {}",
+                            shape(&pair[0])
+                        ))
+                    })?;
+                    let gj = exact_f64(&pair[1]).filter(|f| *f >= 0.0).ok_or_else(|| {
+                        err(format!(
+                            "adj_V[{i}][1] must be finite >= 0, got {}",
+                            shape(&pair[1])
+                        ))
+                    })?;
                     Ok((vj, gj))
                 })
                 .collect::<Result<_, OrganelleError>>()?;
-            let gating = &input["gating"];
-            check_fields(gating, &["m", "h", "n"])?;
+            let gating = field(input, "gating")?;
+            check_fields_named(gating, &["m", "h", "n"], "gating")?;
             let (v_new, g) = step(
                 num(input, "V")?,
                 unit(gating, "m")?,
@@ -346,19 +399,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("T must be >= 0"));
             }
             // Borrowed identity budget before cloning node names.
-            let node_arr = input["node_order"]
-                .as_array()
-                .ok_or_else(|| err("node_order must be a string array"))?;
+            let node_arr = field(input, "node_order")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "node_order must be an array, got {}",
+                    shape(&input["node_order"])
+                ))
+            })?;
             if node_arr.is_empty() || node_arr.len() > 100_000 {
                 return Err(err(
                     "node_order must be 1..=100000 non-blank unpadded names",
                 ));
             }
             let mut total_chars = 0usize;
-            for x in node_arr {
-                let n = x
-                    .as_str()
-                    .ok_or_else(|| err("node_order must be 1..=100000 non-blank unpadded names"))?;
+            for (i, x) in node_arr.iter().enumerate() {
+                let n = x.as_str().ok_or_else(|| {
+                    err(format!(
+                        "node_order[{i}] must be a string, got {}",
+                        shape(x)
+                    ))
+                })?;
                 if n.trim().is_empty()
                     || n.trim() != n
                     || n.chars().count() > 4096
@@ -385,11 +444,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             // 0.3/0.1 = 2.999... truncated to 2 steps.
             let rounded = steps_f.round();
-            let n_steps = if (steps_f - rounded).abs() < 1e-9 {
-                rounded as usize
-            } else {
-                steps_f as usize
-            };
+            // Wave152: non-multiple T/dt truncated silently; the
+            // trace ended before T (or never moved when T < dt).
+            if (steps_f - rounded).abs() >= 1e-9 {
+                return Err(err("T must be an integer multiple of dt"));
+            }
+            let n_steps = rounded as usize;
             if nodes.len().saturating_mul(n_steps + 1) > 1_000_000 {
                 return Err(err("simulation trace elements capped at 1000000"));
             }
@@ -397,7 +457,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if let Some(v) = input.get(key) {
                     let o = v
                         .as_object()
-                        .ok_or_else(|| err(format!("{key} must be an object")))?;
+                        .ok_or_else(|| err(format!("{key} must be an object, got {}", shape(v))))?;
                     // Typo'd node keys were silently ignored (defaults used).
                     for k in o.keys() {
                         if !node_set.contains(k.as_str()) {
@@ -541,9 +601,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "build_linear" => {
             check_fields(input, &["n_compartments", "g_axial"])?;
-            let n = input["n_compartments"]
-                .as_i64()
-                .ok_or_else(|| err("n_compartments required"))?;
+            let n_v = field(input, "n_compartments")?;
+            let n = n_v.as_i64().ok_or_else(|| {
+                err(format!(
+                    "n_compartments must be an integer, got {}",
+                    shape(n_v)
+                ))
+            })?;
             if !(0..=100_000).contains(&n) {
                 return Err(err("n_compartments must be 0..100000"));
             }
@@ -561,7 +625,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"adj": Value::Object(adj)}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -577,37 +644,37 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "currents".to_string(),
-                description: "Na/K/leak currents".to_string(),
+                description: "Na/K/leak currents; m/h/n in [0, 1]; node_order names non-blank unpadded <=4096 no invisible/control; T integer multiple of dt; n_compartments integer in [0, 100000]".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["V","m","h","n"],"properties":{"V":{"type":"number"},"m":{"type":"number","minimum":0,"maximum":1},"h":{"type":"number","minimum":0,"maximum":1},"n":{"type":"number","minimum":0,"maximum":1},"g_Na":{"type":"number","minimum":0,"default":120.0},"g_K":{"type":"number","minimum":0,"default":36.0},"g_L":{"type":"number","minimum":0,"default":0.3},"E_Na":{"type":"number","default":50.0},"E_K":{"type":"number","default":-77.0},"E_L":{"type":"number","default":-54.4}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "gates".to_string(),
                 description: "Alpha/beta gate rates".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["V"],"properties":{"V":{"type":"number"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "step".to_string(),
                 description: "One compartment Euler step".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["V","gating","adj_V","I_syn"],"properties":{"V":{"type":"number"},"gating":{"type":"object","additionalProperties":false,"required":["m","h","n"],"properties":{"m":{"type":"number","minimum":0,"maximum":1},"h":{"type":"number","minimum":0,"maximum":1},"n":{"type":"number","minimum":0,"maximum":1}}},"adj_V":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"I_syn":{"type":"number"},"C_m":{"type":"number","default":1.0},"dt":{"type":"number","default":0.025},"g_L":{"type":"number","minimum":0,"default":0.3},"E_L":{"type":"number","default":-65.0}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "simulate".to_string(),
                 description: "Tree simulation traces".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_order"],"properties":{"node_order":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"string","maxLength":4096}},"adj":{"type":"object"},"V0":{"type":"object"},"I_syn":{"type":"object"},"dt":{"type":"number","default":0.025},"T":{"type":"number","minimum":0,"default":100.0}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "build_linear".to_string(),
                 description: "Linear dendrite adjacency".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n_compartments"],"properties":{"n_compartments":{"type":"integer","minimum":0,"maximum":100000},"g_axial":{"type":"number","minimum":0,"default":0.1}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

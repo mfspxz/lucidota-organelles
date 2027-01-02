@@ -13,6 +13,49 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave152: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave152: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -71,31 +114,32 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
 }
 fn format_char(c: char) -> bool {
-    // Bidi/invisible format chars split keywords invisibly; ordinary
-    // whitespace/control in text stays valid.
-    matches!(
-        c,
-        '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-            ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-    )
+    // ZWJ + variation selectors are legitimate grapheme parts (wave115).
+    !c.is_control()
+        && is_invisible(c)
+        && c != '\u{200d}'
+        && !matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
 }
 fn capped_text(input: &Value, key: &str) -> Result<String, OrganelleError> {
     let t = text_of(input, key)?;
@@ -110,14 +154,20 @@ fn capped_text(input: &Value, key: &str) -> Result<String, OrganelleError> {
     Ok(t)
 }
 fn rows_of(input: &Value) -> Result<&Vec<Value>, OrganelleError> {
-    let rows = input["rows"]
+    let rows_v = field(input, "rows")?;
+    let rows = rows_v
         .as_array()
-        .ok_or_else(|| err("rows required"))?;
+        .ok_or_else(|| err(format!("rows must be an array, got {}", shape(rows_v))))?;
     if rows.len() > 100_000 {
         return Err(err("rows exceed 100000 entries"));
     }
-    if rows.iter().any(|r| !r.is_object()) {
-        return Err(err("rows must be objects"));
+    for (i, r) in rows.iter().enumerate() {
+        if !r.is_object() {
+            return Err(err(format!(
+                "rows[{i}] must be an object, got {}",
+                shape(r)
+            )));
+        }
     }
     Ok(rows)
 }
@@ -250,10 +300,10 @@ const COUNT_KEYS: [&str; 9] = [
 fn score(c: &Value) -> Result<(i64, &'static str), OrganelleError> {
     let obj = c
         .as_object()
-        .ok_or_else(|| err("counts must be an object"))?;
+        .ok_or_else(|| err(format!("counts must be an object, got {}", shape(c))))?;
     for k in obj.keys() {
         if !COUNT_KEYS.contains(&k.as_str()) {
-            return Err(err("unknown count"));
+            return Err(err(format!("unknown count {}", echo(k))));
         }
     }
     let g = |k: &str| -> Result<i128, OrganelleError> {
@@ -263,7 +313,12 @@ fn score(c: &Value) -> Result<(i64, &'static str), OrganelleError> {
                 .as_i64()
                 .filter(|n| (0..=1_000_000_000).contains(n))
                 .map(|n| n as i128)
-                .ok_or_else(|| err(format!("{k} must be an integer in [0, 1000000000]"))),
+                .ok_or_else(|| {
+                    err(format!(
+                        "{k} must be an integer in [0, 1000000000], got {}",
+                        shape(v)
+                    ))
+                }),
         }
     };
     let positive = g("evidence_count")? * 1600
@@ -386,18 +441,29 @@ fn valid_time(s: &str) -> bool {
     }
     let off = &rest[1..];
     let parts: Vec<&str> = off.split(':').collect();
+    // Wave152: offsets up to +23:59 accepted; real UTC offsets
+    // are [-12:00, +14:00].
+    let limit = if rb[0] == b'+' { 14 * 60 } else { 12 * 60 };
     match parts.len() {
         1 => {
             (off.len() == 2 || off.len() == 4)
                 && off.bytes().all(|c| c.is_ascii_digit())
-                && off[..2].parse::<u32>().unwrap_or(99) <= 23
+                && off[..2].parse::<u32>().unwrap_or(99) * 60
+                    + if off.len() == 2 {
+                        0
+                    } else {
+                        off[2..].parse::<u32>().unwrap_or(99)
+                    }
+                    <= limit
                 && (off.len() == 2 || off[2..].parse::<u32>().unwrap_or(99) <= 59)
         }
         2 => {
             parts[0].len() == 2
                 && parts[1].len() == 2
                 && parts.iter().all(|p| p.bytes().all(|c| c.is_ascii_digit()))
-                && parts[0].parse::<u32>().unwrap_or(99) <= 23
+                && parts[0].parse::<u32>().unwrap_or(99) * 60
+                    + parts[1].parse::<u32>().unwrap_or(99)
+                    <= limit
                 && parts[1].parse::<u32>().unwrap_or(99) <= 59
         }
         _ => false,
@@ -462,10 +528,15 @@ fn valid_date(ts: &str) -> bool {
     b.len() >= 10 && valid_month(ts) && b[7] == b'-'
 }
 fn row_score(r: &Value) -> Result<i64, OrganelleError> {
-    r["score"]
-        .as_i64()
+    let v = field(r, "score")?;
+    v.as_i64()
         .filter(|n| (-100_000..=100_000).contains(n))
-        .ok_or_else(|| err("score must be an integer in [-100000, 100000]"))
+        .ok_or_else(|| {
+            err(format!(
+                "score must be an integer in [-100000, 100000], got {}",
+                shape(v)
+            ))
+        })
 }
 fn grapheme_take(s: &str, n: usize) -> String {
     // Char truncation split combining sequences / ZWJ emoji / flags.
@@ -503,7 +574,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "score" => {
             check_fields(input, &["counts"])?;
-            let (s, label) = score(&input["counts"])?;
+            let (s, label) = score(field(input, "counts")?)?;
             Ok(serde_json::json!({"score": s, "label": label}))
         }
         "excerpt" => {
@@ -515,7 +586,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_i64()
                     .filter(|n| (0..=100_000).contains(n))
                     .map(|n| n as usize)
-                    .ok_or_else(|| err("n must be an integer in [0, 100000]"))?,
+                    .ok_or_else(|| {
+                        err(format!(
+                            "n must be an integer in [0, 100000], got {}",
+                            shape(v)
+                        ))
+                    })?,
             };
             let text = capped_text(input, "text")?;
             let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -529,10 +605,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     None => "unknown".into(),
                     Some(v) if v.is_null() => "unknown".into(),
                     Some(v) => {
-                        let ts = v
-                            .as_str()
-                            .filter(|ts| valid_month(ts))
-                            .ok_or_else(|| err("occurred_at must be YYYY-MM..."))?;
+                        let ts = v.as_str().ok_or_else(|| {
+                            err(format!("occurred_at must be a string, got {}", shape(v)))
+                        })?;
+                        if !valid_month(ts) {
+                            return Err(err("occurred_at must be YYYY-MM..."));
+                        }
                         ts.chars().take(7).collect::<String>()
                     }
                 };
@@ -603,7 +681,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 } else if delta.abs() <= 500.0 { "roughly_flat" }
                 else { "more_strained_late_signal" } }))
         }
-        _ => Err(OrganelleError::not_found("unknown op".to_string())),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -613,42 +694,42 @@ pub fn manifest() -> OrganelleManifest {
         name: "decision-hygiene".to_string(),
         codon: "dh".to_string(),
         version: "1.0.0".to_string(),
-        description: "Reference decision hygiene organelle (ALGOS decision_hygiene.py port)"
+        description: "Reference decision hygiene organelle (ALGOS decision_hygiene.py port); text <=1000000 chars no invisible format characters; counts values integer in [0, 1000000000]; occurred_at UTC offset in [-12:00, +14:00]; n integer in [0, 100000]"
             .to_string(),
         contracts: vec![
             Contract {
                 op: "counts".to_string(),
                 description: "Regex feature counts + score/label (composition)".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "score".to_string(),
                 description: "Score from feature counts".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["counts"],"properties":{"counts":{"type":"object","additionalProperties":false,"properties":{"evidence_count":{"type":"integer","minimum":0,"maximum":1000000000},"planning_count":{"type":"integer","minimum":0,"maximum":1000000000},"delay_count":{"type":"integer","minimum":0,"maximum":1000000000},"support_count":{"type":"integer","minimum":0,"maximum":1000000000},"boundary_count":{"type":"integer","minimum":0,"maximum":1000000000},"outcome_count":{"type":"integer","minimum":0,"maximum":1000000000},"impulsive_count":{"type":"integer","minimum":0,"maximum":1000000000},"scarcity_count":{"type":"integer","minimum":0,"maximum":1000000000},"risk_count":{"type":"integer","minimum":0,"maximum":1000000000}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "excerpt".to_string(),
                 description: "Whitespace-collapsed excerpt".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"n":{"type":"integer","minimum":0,"maximum":100000,"default":260}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "monthly".to_string(),
                 description: "Monthly score buckets".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["rows"],"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "compare_halves".to_string(),
                 description: "Early vs late score comparison".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["rows"],"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

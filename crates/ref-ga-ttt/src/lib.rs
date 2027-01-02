@@ -13,13 +13,59 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave152: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave152: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    check_fields_named(input, allowed, "input")
+}
+fn check_fields_named(input: &Value, allowed: &[&str], ctx: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("{ctx} must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -54,7 +100,8 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact_f64(v).ok_or_else(|| err(format!("{key} must be a finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -96,6 +143,38 @@ fn matrix_capped(
     }
     rows.iter().map(f64_list).collect()
 }
+fn f64_list_named(v: &Value, ctx: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{ctx} must be an array, got {}", shape(v))))?;
+    a.iter()
+        .enumerate()
+        .map(|(i, x)| {
+            exact_f64(x).ok_or_else(|| {
+                err(format!(
+                    "{ctx}[{i}] must be a finite number, got {}",
+                    shape(x)
+                ))
+            })
+        })
+        .collect()
+}
+fn matrix_named(v: &Value, ctx: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    let rows = v
+        .as_array()
+        .ok_or_else(|| err(format!("{ctx} must be an array, got {}", shape(v))))?;
+    if rows.len() > 512
+        || rows
+            .iter()
+            .any(|r| r.as_array().is_some_and(|a| a.len() > 512))
+    {
+        return Err(err("W/x dimension exceeds 512"));
+    }
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| f64_list_named(r, &format!("{ctx}[{i}]")))
+        .collect()
+}
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
@@ -110,10 +189,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
+    let v = field(input, key)?;
+    v.as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
@@ -195,26 +274,48 @@ fn mv_clean(m: Mv) -> Mv {
         .filter(|(_, v)| !v.is_finite() || v.abs() > 1e-15)
         .collect()
 }
+#[allow(dead_code)]
 fn mv_parse(v: &Value) -> Result<(Mv, i64), OrganelleError> {
-    check_fields(v, &["n", "components"])?;
-    let n = v["n"]
+    mv_parse_named(v, "mv")
+}
+fn mv_parse_named(v: &Value, ctx: &str) -> Result<(Mv, i64), OrganelleError> {
+    check_fields_named(v, &["n", "components"], ctx)?;
+    let n_v = v
+        .get("n")
+        .ok_or_else(|| err(format!("{ctx}.n: missing required field")))?;
+    let n = n_v
         .as_i64()
         .filter(|n| (0..=64).contains(n))
-        .ok_or_else(|| err("mv.n must be an integer in [0, 64]"))?;
-    let comps = v["components"]
-        .as_array()
-        .ok_or_else(|| err("mv.components required"))?;
+        .ok_or_else(|| {
+            err(format!(
+                "{ctx}.n must be an integer in [0, 64], got {}",
+                shape(n_v)
+            ))
+        })?;
+    let comps_v = v
+        .get("components")
+        .ok_or_else(|| err(format!("{ctx}.components: missing required field")))?;
+    let comps = comps_v.as_array().ok_or_else(|| {
+        err(format!(
+            "{ctx}.components must be an array, got {}",
+            shape(comps_v)
+        ))
+    })?;
     if comps.len() > 4096 {
         return Err(err("mv.components exceeds 4096"));
     }
     let mut m = Mv::new();
     let mut terms: BTreeMap<Vec<i64>, Vec<f64>> = BTreeMap::new();
-    for pair in comps {
-        let pair = pair
+    for (ci, pair) in comps.iter().enumerate() {
+        let pair = pair.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+            err(format!(
+                "{ctx}.components[{ci}] must be [blade, coef], got {}",
+                shape(pair)
+            ))
+        })?;
+        let blade_arr = pair[0]
             .as_array()
-            .filter(|a| a.len() == 2)
-            .ok_or_else(|| err("component must be [blade, coef]"))?;
-        let blade_arr = pair[0].as_array().ok_or_else(|| err("blade array"))?;
+            .ok_or_else(|| err(format!("blade must be an array, got {}", shape(&pair[0]))))?;
         if blade_arr.len() > 64 {
             return Err(err("blade exceeds 64 indices"));
         }
@@ -226,7 +327,12 @@ fn mv_parse(v: &Value) -> Result<(Mv, i64), OrganelleError> {
         if blade.iter().any(|i| *i < 0 || *i >= n) || blade.windows(2).any(|w| w[0] >= w[1]) {
             return Err(err("blade indices must be strictly increasing in [0, n)"));
         }
-        let coef = exact_f64(&pair[1]).ok_or_else(|| err("coef finite number"))?;
+        let coef = exact_f64(&pair[1]).ok_or_else(|| {
+            err(format!(
+                "coef must be a finite number, got {}",
+                shape(&pair[1])
+            ))
+        })?;
         // Sum duplicates before the clean threshold: many tiny coefs
         // can total above it (single tiny still dropped by mv_clean).
         terms.entry(blade).or_default().push(coef);
@@ -376,8 +482,19 @@ fn mv_vec(m: &Mv, n: usize) -> Vec<f64> {
     out
 }
 fn apply_rotor(r: &Mv, x: &[f64]) -> Vec<f64> {
-    let x_mv = vec_mv(x, x.len() as i64);
-    mv_vec(&mv_mul(&mv_mul(r, &x_mv), &mv_reverse(r)), x.len())
+    // Wave152: mv_clean threshold dropped tiny vector/rotor
+    // components, silently zeroing e.g. identity-rotor [1e-16, 0].
+    // Scale x and rotor to unit-ish magnitude, rescale after.
+    let sx = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let sr = mv_max_coef(r);
+    if sx == 0.0 || sr == 0.0 {
+        return vec![0.0; x.len()];
+    }
+    let xs: Vec<f64> = x.iter().map(|v| v / sx).collect();
+    let rs = mv_scaled(r, sr);
+    let x_mv = vec_mv(&xs, x.len() as i64);
+    let rotated = mv_vec(&mv_mul(&mv_mul(&rs, &x_mv), &mv_reverse(&rs)), x.len());
+    rotated.iter().map(|v| v * sr * sx * sr).collect()
 }
 fn forward(w: &[Vec<f64>], r: &Mv, x: &[f64], eta_w: f64, eta_r: f64) -> (Vec<Vec<f64>>, Mv) {
     let x_rot = apply_rotor(r, x);
@@ -451,16 +568,18 @@ fn strict_bool(input: &Value, key: &str, default: bool) -> Result<bool, Organell
         None => Ok(default),
         Some(v) => v
             .as_bool()
-            .ok_or_else(|| err(format!("{key} must be a boolean"))),
+            .ok_or_else(|| err(format!("{key} must be a boolean, got {}", shape(v)))),
     }
 }
 fn gpu_total_mb(input: &Value) -> Result<i64, OrganelleError> {
     match input.get("gpu_total_mb") {
         None => Ok(4096),
-        Some(v) => v
-            .as_i64()
-            .filter(|n| *n >= 0)
-            .ok_or_else(|| err("gpu_total_mb must be an integer >= 0")),
+        Some(v) => v.as_i64().filter(|n| *n >= 0).ok_or_else(|| {
+            err(format!(
+                "gpu_total_mb must be an integer >= 0, got {}",
+                shape(v)
+            ))
+        }),
     }
 }
 fn check_w_x(w: &[Vec<f64>], x: &[f64]) -> Result<(), OrganelleError> {
@@ -479,8 +598,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "product" => {
             check_fields(input, &["a", "b"])?;
-            let (a, na) = mv_parse(&input["a"])?;
-            let (b, nb) = mv_parse(&input["b"])?;
+            let (a, na) = mv_parse_named(field(input, "a")?, "a")?;
+            let (b, nb) = mv_parse_named(field(input, "b")?, "b")?;
             if na != nb {
                 return Err(err("multivector dimensions must match"));
             }
@@ -494,8 +613,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "apply_rotor" => {
             check_fields(input, &["R", "x"])?;
-            let (r, rn) = mv_parse(&input["R"])?;
-            let x = f64_list(&input["x"])?;
+            let (r, rn) = mv_parse_named(field(input, "R")?, "R")?;
+            let x = f64_list_named(field(input, "x")?, "x")?;
             if x.is_empty() || x.len() as i64 != rn {
                 return Err(err("x length must equal rotor dimension n >= 1"));
             }
@@ -516,9 +635,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if eta_w < 0.0 || eta_r < 0.0 {
                 return Err(err("eta_w/eta_r must be >= 0"));
             }
-            let w = matrix(&input["W"])?;
-            let (r, rn) = mv_parse(&input["R"])?;
-            let x = f64_list(&input["x"])?;
+            let w = matrix_named(field(input, "W")?, "W")?;
+            let (r, rn) = mv_parse_named(field(input, "R")?, "R")?;
+            let x = f64_list_named(field(input, "x")?, "x")?;
             check_w_x(&w, &x)?;
             if rn != x.len() as i64 {
                 return Err(err("rotor dimension must equal len(x)"));
@@ -547,9 +666,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("eta_w/eta_r must be >= 0"));
             }
             let total_mb = gpu_total_mb(input)?;
-            let x_seq = matrix_capped(&input["x_seq"], 10_000, 512, "x_seq exceeds 10000 steps")?;
-            let mut w = matrix(&input["W0"])?;
-            let (mut r, rn) = mv_parse(&input["R0"])?;
+            let x_seq_v = field(input, "x_seq")?;
+            if !x_seq_v.is_array() {
+                return Err(err(format!(
+                    "x_seq must be an array, got {}",
+                    shape(x_seq_v)
+                )));
+            }
+            let x_seq = matrix_capped(x_seq_v, 10_000, 512, "x_seq exceeds 10000 steps")?;
+            let mut w = matrix_named(field(input, "W0")?, "W0")?;
+            let (mut r, rn) = mv_parse_named(field(input, "R0")?, "R0")?;
             if !rotor_nonzero(&r) {
                 return Err(err("rotor must be non-zero"));
             }
@@ -593,7 +719,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let (decision, headroom) = residency(total);
             Ok(serde_json::json!({"decision": decision, "headroom": headroom}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -603,41 +732,41 @@ pub fn manifest() -> OrganelleManifest {
         name: "ga-ttt".to_string(),
         codon: "gr".to_string(),
         version: "1.0.0".to_string(),
-        description: "Reference GA-TTT rotor organelle (ALGOS ga_ttt_rotor.py port)".to_string(),
+        description: "Reference GA-TTT rotor organelle (ALGOS ga_ttt_rotor.py port); mv.n integer in [0, 64]; blade indices strictly increasing in [0, n); eta_w/eta_r finite >= 0; gpu_total_mb integer >= 0".to_string(),
         contracts: vec![
             Contract {
                 op: "product".to_string(),
                 description: "Geometric/outer product + reverse".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a", "b"],"properties":{"a":{"type":"object","additionalProperties":false,"required":["n","components"],"properties":{"n":{"type":"integer","minimum":0,"maximum":64},"components":{"type":"array","maxItems":4096}}},"b":{"type":"object","additionalProperties":false,"required":["n","components"],"properties":{"n":{"type":"integer","minimum":0,"maximum":64},"components":{"type":"array","maxItems":4096}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "apply_rotor".to_string(),
                 description: "Rotor sandwich on vector".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["R", "x"],"properties":{"R":{"type":"object","additionalProperties":false,"required":["n","components"],"properties":{"n":{"type":"integer","minimum":0,"maximum":64},"components":{"type":"array","maxItems":4096}}},"x":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":64}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "forward".to_string(),
                 description: "One hybrid TTT-GA step".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["W", "R", "x"],"properties":{"W":{"type":"array","maxItems":512},"R":{"type":"object"},"x":{"type":"array","maxItems":512},"eta_w":{"type":"number","minimum":0,"default":0.01},"eta_r":{"type":"number","minimum":0,"default":0.001}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "hybrid".to_string(),
                 description: "Sequence hybrid with supplied W0/R0".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x_seq", "W0", "R0"],"properties":{"x_seq":{"type":"array","maxItems":10000},"W0":{"type":"array","maxItems":512},"R0":{"type":"object"},"eta_w":{"type":"number","minimum":0,"default":0.01},"eta_r":{"type":"number","minimum":0,"default":0.001},"gpu_total_mb":{"type":"integer","minimum":0,"default":4096}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "residency".to_string(),
                 description: "Dual-engine residency decision".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"gpu_total_mb":{"type":"integer","minimum":0,"default":4096},"include_gpu":{"type":"boolean","default":true}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

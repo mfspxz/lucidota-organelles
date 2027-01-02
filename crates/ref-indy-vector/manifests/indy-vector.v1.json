@@ -8,7 +8,7 @@
   "codon": "iv",
   "contracts": [
     {
-      "description": "Whitespace tokens with char spans",
+      "description": "Whitespace tokens with char spans; text <=1000000 chars; terms/chunk_id non-blank unpadded <=4096 no invisible/control; chunk_index defaults to position and is unique; max_tokens integer in [1, 1000000]",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -22,6 +22,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "tokenize"
     },
     {
@@ -52,6 +53,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "chunk"
     },
     {
@@ -78,6 +80,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "ontology_hits"
     },
     {
@@ -128,6 +131,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "learning_vector"
     },
     {
@@ -184,6 +188,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "lora_rows"
     }
   ],
