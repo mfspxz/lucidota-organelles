@@ -59,7 +59,7 @@ fn defect_echo_masked_and_extended_invisible_identity() {
     input[field] = json!(true);
     let e = call("chat", input).unwrap_err();
     assert!(!e.message.contains('\u{202e}'), "{:?}", e.message);
-    assert!(e.message.contains("..."), "{:?}", e.message);
+    assert!(e.message.contains('\u{2026}'), "{:?}", e.message);
     for bad in [
         "marta\u{fe0f}",
         "marta\u{e0041}",

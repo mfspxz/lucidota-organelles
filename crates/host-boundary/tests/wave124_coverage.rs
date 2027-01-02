@@ -55,7 +55,10 @@ fn defect_error_echo_masked_and_truncation_marked() {
     .unwrap_err()
     .to_string();
     assert!(!err.contains('\u{202e}'), "{err:?}");
-    assert!(err.contains("..."), "truncation must be marked: {err:?}");
+    assert!(
+        err.contains('\u{2026}'),
+        "truncation must be marked: {err:?}"
+    );
     assert!(err.chars().count() < 120, "{err:?}");
 }
 #[test]

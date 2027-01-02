@@ -58,7 +58,7 @@ fn organelle_roles_input_closed_and_op_echo_masked() {
     assert_eq!(e.code, "not_found");
     assert!(!e.message.contains('\u{202e}'), "{:?}", e.message);
     assert!(
-        e.message.contains("..."),
+        e.message.contains('\u{2026}'),
         "truncation unmarked: {:?}",
         e.message
     );

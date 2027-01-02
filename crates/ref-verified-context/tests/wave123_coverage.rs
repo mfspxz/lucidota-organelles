@@ -187,7 +187,7 @@ fn organelle_input_errors_rejected_echo_masked() {
     assert_eq!(e.code, "rejected", "{e:?}");
     assert!(!e.message.contains('\u{202e}'), "{:?}", e.message);
     assert!(
-        e.message.contains("..."),
+        e.message.contains('\u{2026}'),
         "truncation unmarked: {:?}",
         e.message
     );

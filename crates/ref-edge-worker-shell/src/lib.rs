@@ -65,8 +65,9 @@ use std::sync::Arc;
 fn is_invisible_format(c: char) -> bool {
     matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
         | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
-        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
         | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 /// Wave124: bounded, masked caller-string echo for errors/envelopes.
@@ -83,7 +84,7 @@ fn bounded(s: &str) -> String {
         })
         .collect();
     if s.chars().count() > 64 {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
 }
@@ -664,6 +665,13 @@ fn parse_pattern(pattern: &str) -> Result<Vec<Segment>, ShellError> {
 /// params.  Pure and allocation-light; also exposed as data
 /// through the organelle surface (`match_route`).
 fn match_segments(segments: &[Segment], path: &str) -> Option<BTreeMap<String, String>> {
+    // Wave159: empty segments collapsed, so "/v1//items" and
+    // "/v1/items/" matched the canonical "/v1/items" while gate
+    // exemptions (exact/prefix) saw a different path. Non-canonical
+    // paths match nothing.
+    if path != "/" && (!path.starts_with('/') || path.contains("//") || path.ends_with('/')) {
+        return None;
+    }
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let mut params = BTreeMap::new();
     let mut i = 0;
@@ -1199,7 +1207,7 @@ fn manifest() -> OrganelleManifest {
              segments; honest matched / method-not-allowed / not-found outcomes), \
              timing-safe secret comparison, and the estate's ok / error JSON envelope \
              builders; the runtime itself (router + fail-closed gate + fetch/scheduled \
-             dispatch + ref-cf-storage bindings) is the crate's Rust API"
+             dispatch + ref-cf-storage bindings) is the crate's Rust API; strict input, extended-invisible echoes masked, missing/null/mistyped named, caps count characters"
                 .to_string(),
         contracts: vec![
             Contract {
@@ -1307,21 +1315,43 @@ impl Organelle for EdgeWorkerShell {
         fn rejected(m: impl Into<String>) -> OrganelleError {
             OrganelleError::new("rejected", m)
         }
+        fn shape(v: &Value) -> &'static str {
+            match v {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            }
+        }
         fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
-            let obj = input
-                .as_object()
-                .ok_or_else(|| rejected("input must be an object"))?;
-            for k in obj.keys() {
+            let obj = input.as_object().ok_or_else(|| {
+                rejected(format!("input must be an object, got {}", shape(input)))
+            })?;
+            for (k, v) in obj {
                 if !allowed.contains(&k.as_str()) {
-                    return Err(rejected(format!("unknown field {}", bounded(k))));
+                    return Err(rejected(format!(
+                        "unknown field {} (got {})",
+                        bounded(k),
+                        shape(v)
+                    )));
                 }
             }
             Ok(())
         }
+        fn req_str<'a>(input: &'a Value, field: &str) -> Result<&'a str, OrganelleError> {
+            match input.get(field) {
+                None => Err(rejected(format!("{field} missing (required)"))),
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| rejected(format!("{field} must be a string, got {}", shape(v)))),
+            }
+        }
         fn status_of(input: &Value, required: bool) -> Result<u16, OrganelleError> {
             match input.get("status") {
                 None if !required => Ok(200),
-                None => Err(rejected("status required")),
+                None => Err(rejected("status missing (required)")),
                 Some(v) => {
                     let n = v
                         .as_u64()
@@ -1331,7 +1361,12 @@ impl Organelle for EdgeWorkerShell {
                                 .map(|f| f as u64)
                         })
                         .filter(|n| (100..=599).contains(n))
-                        .ok_or_else(|| rejected("status must be an integer 100..=599"))?;
+                        .ok_or_else(|| {
+                            rejected(format!(
+                                "status must be an integer 100..=599, got {}",
+                                shape(v)
+                            ))
+                        })?;
                     Ok(n as u16)
                 }
             }
@@ -1339,22 +1374,25 @@ impl Organelle for EdgeWorkerShell {
         match op {
             "match_route" => {
                 check_fields(&input, &["routes", "method", "path"])?;
-                let method = input["method"]
-                    .as_str()
+                let method = Some(req_str(&input, "method")?)
                     .filter(|m| valid_method(m))
                     .ok_or_else(|| rejected("method must be a canonical token"))?;
-                let path = input["path"]
-                    .as_str()
+                let path = Some(req_str(&input, "path")?)
                     .filter(|p| {
                         p.starts_with('/')
                             && p.chars().count() <= 4096
                             && !p.chars().any(|c| c.is_control() || is_invisible_format(c))
                     })
                     .ok_or_else(|| rejected("path must be a canonical path"))?;
-                let routes = input["routes"]
-                    .as_array()
-                    .filter(|r| r.len() <= 256)
-                    .ok_or_else(|| rejected("routes must be an array of <=256"))?;
+                let routes = match input.get("routes") {
+                    None => return Err(rejected("routes missing (required)")),
+                    Some(v) => v.as_array().filter(|r| r.len() <= 256).ok_or_else(|| {
+                        rejected(format!(
+                            "routes must be an array of <=256, got {}",
+                            shape(v)
+                        ))
+                    })?,
+                };
                 let mut allowed: Vec<String> = Vec::new();
                 let mut seen: Vec<(String, String)> = Vec::new();
                 // Validate the whole table first: a duplicate or
@@ -1362,13 +1400,10 @@ impl Organelle for EdgeWorkerShell {
                 let mut table: Vec<(String, String, Vec<Segment>)> = Vec::new();
                 for route in routes {
                     check_fields(route, &["method", "pattern"])?;
-                    let rmethod = route["method"]
-                        .as_str()
+                    let rmethod = Some(req_str(route, "method")?)
                         .filter(|m| valid_method(m))
                         .ok_or_else(|| rejected("route method must be a canonical token"))?;
-                    let pattern = route["pattern"]
-                        .as_str()
-                        .ok_or_else(|| rejected("route pattern must be a string"))?;
+                    let pattern = req_str(route, "pattern")?;
                     let segments = parse_pattern(pattern).map_err(|e| {
                         rejected(format!("pattern {}: {}", bounded(pattern), e.message))
                     })?;
@@ -1413,20 +1448,19 @@ impl Organelle for EdgeWorkerShell {
                         "secret_eq requires the edge.shell capability",
                     ));
                 }
-                let a = input["a"]
-                    .as_str()
-                    .filter(|s| s.len() <= 8192)
-                    .ok_or_else(|| rejected("a must be a string <=8192 bytes"))?;
-                let b = input["b"]
-                    .as_str()
-                    .filter(|s| s.len() <= 8192)
-                    .ok_or_else(|| rejected("b must be a string <=8192 bytes"))?;
+                // Wave159: schema maxLength counts characters.
+                let a = Some(req_str(&input, "a")?)
+                    .filter(|s| s.chars().count() <= 8192)
+                    .ok_or_else(|| rejected("a must be a string <=8192 characters"))?;
+                let b = Some(req_str(&input, "b")?)
+                    .filter(|s| s.chars().count() <= 8192)
+                    .ok_or_else(|| rejected("b must be a string <=8192 characters"))?;
                 Ok(serde_json::json!({"equal": timing_safe_eq(a.as_bytes(), b.as_bytes())}))
             }
             "ok_envelope" => {
                 check_fields(&input, &["value", "status"])?;
                 if input.get("value").is_none() {
-                    return Err(rejected("value required"));
+                    return Err(rejected("value missing (required)"));
                 }
                 let status = status_of(&input, false)?;
                 let resp = ShellResponse::ok_with_status(status, input["value"].clone());
@@ -1435,8 +1469,7 @@ impl Organelle for EdgeWorkerShell {
             "error_envelope" => {
                 check_fields(&input, &["status", "code", "message"])?;
                 let status = status_of(&input, true)?;
-                let code = input["code"]
-                    .as_str()
+                let code = Some(req_str(&input, "code")?)
                     .filter(|c| {
                         !c.is_empty()
                             && c.chars().count() <= 64
@@ -1456,7 +1489,12 @@ impl Organelle for EdgeWorkerShell {
                                         || is_invisible_format(c)
                                 })
                         })
-                        .ok_or_else(|| rejected("message must be a bounded string"))?,
+                        .ok_or_else(|| {
+                            rejected(format!(
+                                "message must be a bounded string, got {}",
+                                shape(v)
+                            ))
+                        })?,
                 };
                 let resp = ShellResponse::error(status, code, message);
                 Ok(serde_json::json!({"status": resp.status, "body": resp.body_json()}))

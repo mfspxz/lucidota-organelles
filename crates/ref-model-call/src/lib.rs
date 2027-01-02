@@ -23,10 +23,10 @@ fn manifest() -> OrganelleManifest {
         name: "model-call".to_string(),
         codon: "mc".to_string(),
         version: "1.0.0".to_string(),
-        description: "reference model-call organelle (stub unless MODEL_API_URL set)".to_string(),
+        description: "reference model-call organelle, Candidate (stub unless MODEL_API_URL set); strict input, extended-invisible identities refused and echoes masked, missing/null/mistyped named".to_string(),
         contracts: vec![Contract {
             op: "chat".to_string(),
-            description: "chat completion".to_string(),
+            description: "chat completion; messages required, missing/null/mistyped named by shape".to_string(),
             input_schema: serde_json::json!({
                 "type": "object", "required": ["messages"], "additionalProperties": false,
                 "properties": {
@@ -126,8 +126,9 @@ fn is_invisible_format(c: char) -> bool {
     // Wave124 extended set: variation selectors, tag chars, fillers.
     matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
         | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
-        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
         | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 fn bounded(s: &str) -> String {
@@ -143,13 +144,23 @@ fn bounded(s: &str) -> String {
         })
         .collect();
     if s.chars().count() > 64 {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
 }
 /// Wave124: caller input errors are `rejected`, not `failed`.
 fn rejected(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
+}
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 fn canonical(s: &str, max: usize) -> bool {
     !s.is_empty()
@@ -160,7 +171,7 @@ fn canonical(s: &str, max: usize) -> bool {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| rejected("input must be an object"))?;
+        .ok_or_else(|| rejected(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(rejected(format!("unknown field {:?}", bounded(k))));
@@ -174,7 +185,7 @@ fn opt_canonical(input: &Value, key: &str, max: usize) -> Result<Option<String>,
         Some(v) => {
             let s = v
                 .as_str()
-                .ok_or_else(|| rejected(format!("{key} must be a string")))?;
+                .ok_or_else(|| rejected(format!("{key} must be a string, got {}", shape(v))))?;
             if !canonical(s, max) {
                 return Err(rejected(format!("{key} must be canonical, <={max} chars")));
             }
@@ -194,7 +205,7 @@ fn opt_int(input: &Value, key: &str, lo: u64, hi: u64) -> Result<Option<u64>, Or
                         .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
                         .map(|f| f as u64)
                 })
-                .ok_or_else(|| rejected(format!("{key} must be an integer")))?;
+                .ok_or_else(|| rejected(format!("{key} must be an integer, got {}", shape(v))))?;
             if n < lo || n > hi {
                 return Err(rejected(format!("{key} must be {lo}..={hi}")));
             }
@@ -252,16 +263,16 @@ impl ModelCall {
                 "model",
             ],
         )?;
-        let npc_id =
-            opt_canonical(input, "npc_id", 256)?.ok_or_else(|| rejected("npc_id required"))?;
-        let topic =
-            opt_canonical(input, "topic", 256)?.ok_or_else(|| rejected("topic required"))?;
+        let npc_id = opt_canonical(input, "npc_id", 256)?
+            .ok_or_else(|| rejected("npc_id missing (required)"))?;
+        let topic = opt_canonical(input, "topic", 256)?
+            .ok_or_else(|| rejected("topic missing (required)"))?;
         let context = match input.get("context") {
             None => String::new(),
             Some(v) => {
-                let s = v
-                    .as_str()
-                    .ok_or_else(|| rejected("context must be a string"))?;
+                let s = v.as_str().ok_or_else(|| {
+                    rejected(format!("context must be a string, got {}", shape(v)))
+                })?;
                 if s.chars().count() > 100_000 {
                     return Err(rejected("context exceeds 100000 chars"));
                 }
@@ -273,9 +284,9 @@ impl ModelCall {
         let allowed: Vec<String> = match input.get("allowed_topics") {
             None => vec!["greeting".into(), "rumour".into(), "farewell".into()],
             Some(v) => {
-                let arr = v
-                    .as_array()
-                    .ok_or_else(|| rejected("allowed_topics must be an array"))?;
+                let arr = v.as_array().ok_or_else(|| {
+                    rejected(format!("allowed_topics must be an array, got {}", shape(v)))
+                })?;
                 if arr.is_empty() || arr.len() > 64 {
                     return Err(rejected("allowed_topics must be 1..=64 entries"));
                 }
@@ -388,20 +399,42 @@ impl Organelle for ModelCall {
             )));
         }
         check_fields(&input, &["messages", "model"])?;
-        let messages = input["messages"]
-            .as_array()
-            .filter(|a| !a.is_empty() && a.len() <= 128)
-            .ok_or_else(|| rejected("messages must be an array of 1..=128"))?;
+        let messages = match input.get("messages") {
+            None => return Err(rejected("messages missing (required)")),
+            Some(v) => v
+                .as_array()
+                .filter(|a| !a.is_empty() && a.len() <= 128)
+                .ok_or_else(|| {
+                    rejected(format!(
+                        "messages must be an array of 1..=128, got {}",
+                        shape(v)
+                    ))
+                })?,
+        };
         let mut total_chars = 0usize;
         for m in messages {
             check_fields(m, &["role", "content"])?;
-            match m["role"].as_str() {
-                Some("system" | "user" | "assistant") => {}
-                _ => return Err(rejected("message role must be system|user|assistant")),
+            match m.get("role") {
+                None => return Err(rejected("message role missing (required)")),
+                Some(v) => match v.as_str() {
+                    Some("system" | "user" | "assistant") => {}
+                    _ => {
+                        return Err(rejected(format!(
+                            "message role must be system|user|assistant, got {}",
+                            shape(v)
+                        )))
+                    }
+                },
             }
-            let content = m["content"]
-                .as_str()
-                .ok_or_else(|| rejected("message content must be a string"))?;
+            let content = match m.get("content") {
+                None => return Err(rejected("message content missing (required)")),
+                Some(v) => v.as_str().ok_or_else(|| {
+                    rejected(format!(
+                        "message content must be a string, got {}",
+                        shape(v)
+                    ))
+                })?,
+            };
             total_chars += content.chars().count();
             if content.chars().count() > 100_000 || total_chars > 1_000_000 {
                 return Err(rejected("message content too large"));

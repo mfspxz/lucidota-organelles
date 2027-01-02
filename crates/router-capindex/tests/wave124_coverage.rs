@@ -61,7 +61,7 @@ fn defect_type_parse_canonical_and_echo_bounded() {
     }
     let e = TypeExpr::parse(&format!("Nope\u{202e}{}", "x".repeat(300))).unwrap_err();
     assert!(!e.contains('\u{202e}'), "{e:?}");
-    assert!(e.contains("..."), "{e:?}");
+    assert!(e.contains('\u{2026}'), "{e:?}");
     assert!(e.chars().count() < 140, "{e:?}");
 }
 #[test]

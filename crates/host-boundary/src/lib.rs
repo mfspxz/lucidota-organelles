@@ -50,12 +50,13 @@ const MAX_CAPABILITIES: usize = 256;
 const MAX_DELEGATION_DEPTH: usize = 8;
 
 fn is_invisible_format(c: char) -> bool {
-    // Wave124: extended set (variation selectors, tag chars, Hangul
+    // Wave159: extended set (variation selectors, tag chars, Hangul
     // fillers, soft hyphen, word joiners) — lookalike identities.
     matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
         | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
-        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
         | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 /// Canonical identity: non-blank, unpadded, no control/invisible
@@ -81,7 +82,7 @@ fn bounded(s: &str) -> String {
         })
         .collect();
     if s.chars().count() > 64 {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
 }
@@ -215,7 +216,9 @@ impl std::fmt::Display for RegistryError {
                 write!(f, "principal already registered: {}", bounded(n))
             }
             RegistryError::InvalidPrincipalName => write!(f, "principal name must not be empty"),
-            RegistryError::InvalidRegistration(w) => write!(f, "invalid registration: {w}"),
+            RegistryError::InvalidRegistration(w) => {
+                write!(f, "invalid registration: {}", bounded(w))
+            }
             RegistryError::PrincipalRevoked(n) => write!(f, "principal revoked: {}", bounded(n)),
             RegistryError::CapabilityEscalation {
                 principal,
@@ -235,9 +238,11 @@ impl std::fmt::Display for RegistryError {
             RegistryError::GrantRevoked => write!(f, "grant revoked"),
             RegistryError::Grant(kind) => write!(f, "grant refused: {kind:?}"),
             RegistryError::MalformedToken => write!(f, "verified grant payload unreadable"),
-            RegistryError::DelegationWidening(w) => write!(f, "delegation widens authority: {w}"),
+            RegistryError::DelegationWidening(w) => {
+                write!(f, "delegation widens authority: {}", bounded(w))
+            }
             RegistryError::DelegationChainBroken(w) => {
-                write!(f, "delegation chain broken: {w}")
+                write!(f, "delegation chain broken: {}", bounded(w))
             }
         }
     }

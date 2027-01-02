@@ -242,11 +242,12 @@ fn validate_verdict(v: &GateVerdict) -> Result<(), ComposeError> {
                 || b.chars().any(|c| {
                     c.is_control()
                         || matches!(c,
-                            '\u{00ad}' | '\u{061c}' | '\u{180e}'
-                            | '\u{200b}'..='\u{200f}'
-                            | '\u{202a}'..='\u{202e}'
-                            | '\u{2060}'..='\u{206f}'
-                            | '\u{feff}')
+                            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                            | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
                 })
                 || !seen.insert(b.as_str())
         })
@@ -364,13 +365,12 @@ fn validate_binding(binding: &VerdictBinding) -> Result<(), ComposeError> {
             || value.chars().any(|c| {
                 c.is_control()
                     || matches!(c,
-                        '\u{00ad}' | '\u{061c}' | '\u{180e}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{2028}' | '\u{2029}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}'
-                        | '\u{2066}'..='\u{206f}'
-                        | '\u{feff}')
+                        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
             })
         {
             return Err(ComposeError::Serde(format!(

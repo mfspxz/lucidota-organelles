@@ -122,7 +122,7 @@ fn defect_organelle_strict_and_schema_closed() {
     let op = format!("bad\u{202e}{}", "x".repeat(300));
     let e = call(&op, json!({})).unwrap_err();
     assert!(
-        !e.message.contains('\u{202e}') && e.message.contains("..."),
+        !e.message.contains('\u{202e}') && e.message.contains('\u{2026}'),
         "{:?}",
         e.message
     );
@@ -236,7 +236,10 @@ fn defect_error_echo_bounded_masked() {
     assert_eq!(resp.status, 404);
     let msg = resp.body_json()["message"].as_str().unwrap().to_string();
     assert!(!msg.contains('\u{202e}') && !msg.contains('\n'), "{msg:?}");
-    assert!(msg.contains("...") && msg.chars().count() < 160, "{msg:?}");
+    assert!(
+        msg.contains('\u{2026}') && msg.chars().count() < 160,
+        "{msg:?}"
+    );
     let cron = format!("bad\u{202e}\n{}", "x".repeat(500));
     let err = block_on(shell.handle_scheduled(&cron, env)).unwrap_err();
     assert!(
@@ -244,7 +247,7 @@ fn defect_error_echo_bounded_masked() {
         "{:?}",
         err.message
     );
-    assert!(err.message.contains("..."), "{:?}", err.message);
+    assert!(err.message.contains('\u{2026}'), "{:?}", err.message);
 }
 #[test]
 fn defect_body_json_duplicate_keys_and_size_cap() {

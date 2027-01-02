@@ -55,7 +55,7 @@ mod organelle_impl {
             codon: "vc".to_string(),
             version: "1.0.0".to_string(),
             description:
-                "signed gate verdicts + signature-earned execution contexts (pt-compose harvest)"
+                "signed gate verdicts + signature-earned execution contexts (pt-compose harvest); strict input, extended-invisible echoes masked, missing/null/mistyped named"
                     .to_string(),
             contracts: vec![Contract {
                 op: "verify_signed_verdict_bound".to_string(),
@@ -91,7 +91,7 @@ mod organelle_impl {
                         }
                     }
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             }],
             authority: Authority {
@@ -115,7 +115,12 @@ mod organelle_impl {
             .take(64)
             .map(|c| {
                 if c.is_control()
-                    || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+                    || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
                 {
                     '?'
                 } else {
@@ -124,7 +129,7 @@ mod organelle_impl {
             })
             .collect();
         if s.chars().count() > 64 {
-            out.push_str("...");
+            out.push('\u{2026}');
         }
         out
     }
@@ -190,17 +195,52 @@ mod organelle_impl {
                     // Wave57: any other unknown field is refused too
                     // (schema is additionalProperties:false; direct
                     // handle must not silently ignore caller input).
+                    fn shape(v: &Value) -> &'static str {
+                        match v {
+                            Value::Null => "null",
+                            Value::Bool(_) => "boolean",
+                            Value::Number(_) => "number",
+                            Value::String(_) => "string",
+                            Value::Array(_) => "array",
+                            Value::Object(_) => "object",
+                        }
+                    }
                     if let Some(obj) = input.as_object() {
-                        for k in obj.keys() {
+                        for (k, v) in obj {
                             if k != "signed_verdict" {
                                 return Err(OrganelleError::new(
                                     "rejected",
-                                    format!("unknown field {:?}", bounded_echo(k)),
+                                    format!(
+                                        "unknown field {:?} (got {})",
+                                        bounded_echo(k),
+                                        shape(v)
+                                    ),
                                 ));
                             }
                         }
                     } else {
-                        return Err(OrganelleError::new("rejected", "input must be an object"));
+                        return Err(OrganelleError::new(
+                            "rejected",
+                            format!("input must be an object, got {}", shape(&input)),
+                        ));
+                    }
+                    // Wave159: missing/null/mistyped signed_verdict
+                    // were conflated (missing read as null) and hidden
+                    // behind the no-trust error.
+                    match input.get("signed_verdict") {
+                        None => {
+                            return Err(OrganelleError::new(
+                                "rejected",
+                                "signed_verdict missing (required)",
+                            ))
+                        }
+                        Some(v) if !v.is_object() => {
+                            return Err(OrganelleError::new(
+                                "rejected",
+                                format!("signed_verdict must be an object, got {}", shape(v)),
+                            ))
+                        }
+                        _ => {}
                     }
                     let trust = self.trust.as_ref().ok_or_else(|| {
                         OrganelleError::new(

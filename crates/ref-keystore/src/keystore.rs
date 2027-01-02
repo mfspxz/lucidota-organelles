@@ -180,6 +180,35 @@ fn entry_aad(role: KeyRole, pubkey_hex: &str) -> Vec<u8> {
     aad
 }
 
+/// Wave159: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank) — these leaked into load-error echoes.
+fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn bounded_echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible_format(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+
 fn rand_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     getrandom::getrandom(&mut b).expect("OS CSPRNG");
@@ -379,10 +408,16 @@ impl Keystore {
             let mut out: String = msg
                 .chars()
                 .take(192)
-                .map(|c| if c.is_control() { '?' } else { c })
+                .map(|c| {
+                    if c.is_control() || is_invisible_format(c) {
+                        '?'
+                    } else {
+                        c
+                    }
+                })
                 .collect();
             if msg.chars().count() > 192 {
-                out.push_str("...");
+                out.push('\u{2026}');
             }
             KeystoreError::Serde(out)
         })?;
@@ -392,7 +427,9 @@ impl Keystore {
         if file.version != 1 || file.kdf != "argon2id" || file.cipher != "xchacha20poly1305" {
             return Err(KeystoreError::BadKey(format!(
                 "unsupported keystore format v{} kdf={} cipher={}",
-                file.version, file.kdf, file.cipher
+                file.version,
+                bounded_echo(&file.kdf),
+                bounded_echo(&file.cipher)
             )));
         }
         for role in [KeyRole::Master, KeyRole::Personal, KeyRole::Void] {
@@ -411,12 +448,16 @@ impl Keystore {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         }
         let mut seen_pubkeys = std::collections::HashSet::new();
+        // Wave159: duplicate (salt, nonce) across roles reuses the
+        // same AEAD key+nonce under one passphrase.
+        let mut seen_salt_nonce = std::collections::HashSet::new();
         for k in &file.keys {
             if !canonical_hex(&k.pubkey, 64)
                 || !canonical_hex(&k.salt, 32)
                 || !canonical_hex(&k.nonce, 48)
                 || !canonical_hex(&k.ciphertext, 96)
                 || !seen_pubkeys.insert(k.pubkey.as_str())
+                || !seen_salt_nonce.insert((k.salt.as_str(), k.nonce.as_str()))
             {
                 return Err(KeystoreError::BadKey(format!(
                     "non-canonical key material for role {:?}",
@@ -451,14 +492,23 @@ impl Keystore {
     /// Verify the passphrase actually decrypts a key (call after from_json to fail fast
     /// on a wrong passphrase instead of at first sign).
     pub fn unlock_check(&self) -> Result<(), KeystoreError> {
-        let ek = self
-            .file
-            .keys
-            .first()
-            .ok_or(KeystoreError::BadKey("empty keystore".into()))?;
+        // Wave159: every slot must decrypt to the key it advertises;
+        // checking only the first slot let a tampered later role
+        // pass the fail-fast unlock.
+        if self.file.keys.is_empty() {
+            return Err(KeystoreError::BadKey("empty keystore".into()));
+        }
         let params = self.kdf.to_params()?;
-        let mut seed = decrypt_seed(ek, &self.passphrase, &params)?;
-        seed.zeroize();
+        for ek in &self.file.keys {
+            let mut seed = decrypt_seed(ek, &self.passphrase, &params)?;
+            let sk = SigningKey::from_bytes(&seed);
+            seed.zeroize();
+            if hex::encode(sk.verifying_key().to_bytes()) != ek.pubkey {
+                return Err(KeystoreError::BadKey(
+                    "decrypted seed does not match advertised pubkey for role".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -628,11 +678,16 @@ mod tests {
         keys[0]["salt"] = personal_enc.0;
         keys[0]["nonce"] = personal_enc.1;
         keys[0]["ciphertext"] = personal_enc.2;
-        let tampered = Keystore::from_json(&serde_json::to_string(&v).unwrap(), "pw").unwrap();
-        assert!(
-            tampered.sign(KeyRole::Master, b"x").is_err(),
-            "a transplanted entry must fail AEAD, not silently sign with the wrong key"
-        );
+        // Wave159: the transplant also duplicates (salt, nonce)
+        // across roles, so load itself now refuses it; either way
+        // it must never silently sign with the wrong key.
+        match Keystore::from_json(&serde_json::to_string(&v).unwrap(), "pw") {
+            Err(_) => {}
+            Ok(tampered) => assert!(
+                tampered.sign(KeyRole::Master, b"x").is_err(),
+                "a transplanted entry must fail AEAD, not silently sign with the wrong key"
+            ),
+        }
     }
 
     #[test]

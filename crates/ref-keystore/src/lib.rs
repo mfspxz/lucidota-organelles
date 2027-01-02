@@ -44,7 +44,7 @@ mod organelle_impl {
             name: "keystore".to_string(),
             codon: "ks".to_string(),
             version: "1.0.0".to_string(),
-            description: "encrypted Ed25519 key-at-rest: MASTER/PERSONAL/VOID hierarchy + Willow provenance (pt-keystore harvest)".to_string(),
+            description: "encrypted Ed25519 key-at-rest: MASTER/PERSONAL/VOID hierarchy + Willow provenance (pt-keystore harvest); strict empty object roles input, extended-invisible echoes masked, missing/null/mistyped named".to_string(),
             contracts: vec![Contract {
                 op: "roles".to_string(),
                 description: "list the keystore's key hierarchy roles and their markers".to_string(),
@@ -54,7 +54,7 @@ mod organelle_impl {
                     "additionalProperties": false,
                     "properties": {}
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             }],
             authority: Authority {
@@ -102,7 +102,12 @@ mod organelle_impl {
                     .take(64)
                     .map(|c| {
                         if c.is_control()
-                            || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+                            || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
                         {
                             '?'
                         } else {
@@ -111,9 +116,19 @@ mod organelle_impl {
                     })
                     .collect();
                 if s.chars().count() > 64 {
-                    out.push_str("...");
+                    out.push('\u{2026}');
                 }
                 out
+            }
+            fn shape(v: &Value) -> &'static str {
+                match v {
+                    Value::Null => "null",
+                    Value::Bool(_) => "boolean",
+                    Value::Number(_) => "number",
+                    Value::String(_) => "string",
+                    Value::Array(_) => "array",
+                    Value::Object(_) => "object",
+                }
             }
             match op {
                 // The stateless half of the keystore: signing and
@@ -123,16 +138,23 @@ mod organelle_impl {
                     match input.as_object() {
                         Some(obj) if obj.is_empty() => {}
                         Some(obj) => {
-                            let k = obj.keys().next().unwrap();
+                            let (k, v) = obj.iter().next().unwrap();
                             return Err(OrganelleError::new(
                                 "rejected",
-                                format!("unknown field \"{}\" for op roles", bounded_echo(k)),
+                                format!(
+                                    "unknown field \"{}\" (got {}) for op roles",
+                                    bounded_echo(k),
+                                    shape(v)
+                                ),
                             ));
                         }
                         None => {
                             return Err(OrganelleError::new(
                                 "rejected",
-                                "roles input must be an empty object",
+                                format!(
+                                    "roles input must be an empty object, got {}",
+                                    shape(&input)
+                                ),
                             ))
                         }
                     }

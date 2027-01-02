@@ -16,6 +16,16 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
@@ -33,7 +43,7 @@ fn bounded(s: &str) -> String {
         })
         .collect();
     if s.chars().count() > 64 {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
 }
@@ -41,10 +51,14 @@ fn bounded(s: &str) -> String {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
-    for k in obj.keys() {
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
+    for (k, v) in obj {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {}", bounded(k))));
+            return Err(err(format!(
+                "unknown field {} (got {})",
+                bounded(k),
+                shape(v)
+            )));
         }
     }
     Ok(())
@@ -89,9 +103,12 @@ fn compat_str(c: Compat) -> &'static str {
     }
 }
 fn parse_type(input: &Value, field: &str) -> Result<TypeExpr, OrganelleError> {
-    let s = input[field]
-        .as_str()
-        .ok_or_else(|| err(format!("{field} required")))?;
+    let s = match input.get(field) {
+        None => return Err(err(format!("{field} missing (required)"))),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| err(format!("{field} must be a string, got {}", shape(v))))?,
+    };
     TypeExpr::parse(s).map_err(err)
 }
 
@@ -101,16 +118,19 @@ fn with_index<T>(
     input: &Value,
     f: impl FnOnce(&Index, &std::path::Path) -> Result<T, OrganelleError>,
 ) -> Result<T, OrganelleError> {
-    let registry = input["registry_rows"]
-        .as_array()
-        .ok_or_else(|| err("registry_rows array required"))?;
+    let registry = match input.get("registry_rows") {
+        None => return Err(err("registry_rows missing (required)")),
+        Some(v) => v
+            .as_array()
+            .ok_or_else(|| err(format!("registry_rows must be an array, got {}", shape(v))))?,
+    };
     // Present-but-mistyped draft_rows silently became empty (wave32).
     let drafts: &[Value] = match input.get("draft_rows") {
         None => &[],
         Some(v) => v
             .as_array()
             .map(|a| a.as_slice())
-            .ok_or_else(|| err("draft_rows array required"))?,
+            .ok_or_else(|| err(format!("draft_rows must be an array, got {}", shape(v))))?,
     };
     if registry.len() > 4096 || drafts.len() > 4096 {
         return Err(err("rows capped at 4096 each"));
@@ -153,20 +173,24 @@ fn query_of(input: &Value) -> Result<Query, OrganelleError> {
     let mut available_inputs = Vec::new();
     let avail = match input.get("available_inputs") {
         None => Vec::new(),
-        Some(v) => v
-            .as_array()
-            .cloned()
-            .ok_or_else(|| err("available_inputs array required"))?,
+        Some(v) => v.as_array().cloned().ok_or_else(|| {
+            err(format!(
+                "available_inputs must be an array, got {}",
+                shape(v)
+            ))
+        })?,
     };
     if avail.len() > 64 {
         return Err(err("available_inputs capped at 64"));
     }
     for t in avail {
         available_inputs.push(
-            TypeExpr::parse(
-                t.as_str()
-                    .ok_or_else(|| err("available_inputs[] must be type strings"))?,
-            )
+            TypeExpr::parse(t.as_str().ok_or_else(|| {
+                err(format!(
+                    "available_inputs[] must be type strings, got {}",
+                    shape(&t)
+                ))
+            })?)
             .map_err(err)?,
         );
     }
@@ -175,8 +199,8 @@ fn query_of(input: &Value) -> Result<Query, OrganelleError> {
         None => None,
         Some(v) => Some(
             v.as_str()
-                .filter(|s| s.len() <= 128)
-                .ok_or_else(|| err("problem_class must be string <=128 bytes"))?
+                .filter(|s| s.chars().count() <= 128)
+                .ok_or_else(|| err("problem_class must be string <=128 characters"))?
                 .to_string(),
         ),
     };
@@ -208,9 +232,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "tokenize" => {
             check_fields(input, &["text"])?;
-            let text = input["text"].as_str().ok_or_else(|| err("text required"))?;
-            if text.len() > 262_144 {
-                return Err(err("text capped at 256KiB"));
+            let text = match input.get("text") {
+                None => return Err(err("text missing (required)")),
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| err(format!("text must be a string, got {}", shape(v))))?,
+            };
+            // Wave159: schema maxLength counts characters, not bytes.
+            if text.chars().count() > 262_144 {
+                return Err(err("text capped at 262144 characters"));
             }
             Ok(json!({"tokens": tokenize(text)}))
         }
@@ -242,8 +272,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => String::new(),
                 Some(v) => v
                     .as_str()
-                    .filter(|s| s.len() <= 128)
-                    .ok_or_else(|| err("tag must be string <=128 bytes"))?
+                    .filter(|s| s.chars().count() <= 128)
+                    .ok_or_else(|| err("tag must be string <=128 characters"))?
                     .to_string(),
             };
             with_index(input, |index, dir| {
@@ -278,7 +308,7 @@ fn contract(op: &str, d: &str, input_schema: Value) -> Contract {
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest { schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "router-capindex".to_string(), codon: "ci".to_string(), version: "0.1.0".to_string(),
-        description: "router-capindex typed capability index: can_feed compatibility, tokenize, index build+retrieve and SQLite round-trip over caller-supplied rows in temp dir (registry row 182)".to_string(),
+        description: "router-capindex typed capability index: can_feed compatibility, tokenize, index build+retrieve and SQLite round-trip over caller-supplied rows in temp dir (registry row 182); strict input, extended-invisible echoes masked, missing/null/mistyped named, caps count characters".to_string(),
         contracts: vec![
             contract("can_feed","typed compatibility: producer type -> consumer type (Exact/Compatible/NeedsCheck/Unknown/Incompatible)",
                 json!({"type":"object","additionalProperties":false,"required":["producer","consumer"],"properties":{"producer":{"type":"string","maxLength":1024},"consumer":{"type":"string","maxLength":1024}}})),
