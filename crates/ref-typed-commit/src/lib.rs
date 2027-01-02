@@ -117,25 +117,28 @@ where
     Value::deserialize(d).map(Some)
 }
 
-/// Canonical invisible/bidi lookalike set (wave121): error echo and
-/// identities must not carry these raw.
+/// Wave156: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 fn invisible(c: char) -> bool {
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
-fn bounded(s: &str) -> String {
-    // Wave121: truncation is marked, like sibling bounded() helpers.
+fn echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
-    if s.chars().nth(64).is_some() {
-        out.push_str("...");
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
     }
     out
 }
@@ -222,7 +225,7 @@ fn base_manifest() -> OrganelleManifest {
         name: "typed-commit".to_string(),
         codon: CODON.to_string(),
         version: VERSION.to_string(),
-        description: "reference typed attested-commit organelle (commit/get/verify, typed fabric)"
+        description: "reference typed attested-commit organelle (commit/get/verify, typed fabric); canonical number budget exact; key identity no invisible/control; missing/null/mistyped fields distinct"
             .to_string(),
         contracts: vec![
             Contract {
@@ -250,7 +253,7 @@ fn base_manifest() -> OrganelleManifest {
                     "additionalProperties": false,
                     "properties": {"commit_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -262,7 +265,7 @@ fn base_manifest() -> OrganelleManifest {
                     "additionalProperties": false,
                     "properties": {"commit_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
@@ -401,17 +404,23 @@ fn check_value_budget_str(value: &Value) -> Result<(), String> {
         if depth > 128 {
             return Err("value nesting exceeds 128".to_string());
         }
-        bytes += 8;
         match v {
-            Value::String(s) => bytes += esc(s) + 2,
-            Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            Value::String(s) => bytes += 8 + esc(s) + 2,
+            Value::Array(a) => {
+                bytes += 8;
+                stack.extend(a.iter().map(|x| (x, depth + 1)));
+            }
             Value::Object(m) => {
+                bytes += 8;
                 for (k, x) in m {
                     bytes += esc(k) + 4;
                     stack.push((x, depth + 1));
                 }
             }
-            _ => {}
+            // Wave156: a canonical i64::MIN is 20 bytes, not 8 — the
+            // flat per-node count let >1M canonical bytes through.
+            Value::Number(n) => bytes += n.to_string().len() + 1,
+            _ => bytes += 8,
         }
         if bytes > 1_000_000 {
             return Err("value exceeds 1000000 canonical bytes".to_string());
@@ -447,6 +456,14 @@ impl TypedOrganelle for TypedCommit {
         // locally from this invocation's input (commit/verify) or
         // retrieved from the store the input names (get). Separate
         // fields, separate facts.
+        if !matches!(op, "commit" | "get" | "verify") {
+            return Err(TypedError::not_found(format!("unknown op {}", echo(op))));
+        }
+        if op == "commit" {
+            if let Some(value) = &input.value {
+                check_value_budget(value)?;
+            }
+        }
         let input_json = input_value(&input)?;
         let provenance_computed =
             PayloadProvenance::computed_locally(&input_json, format!("{CODON}@{VERSION}"));
@@ -459,19 +476,19 @@ impl TypedOrganelle for TypedCommit {
         match op {
             "commit" => {
                 if input.commit_id.is_some() {
-                    return Err(TypedError::validation("commit does not take commit_id"));
+                    return Err(TypedError::validation("commit_id: not accepted for commit"));
                 }
-                let key = input
-                    .key
-                    .ok_or_else(|| TypedError::validation("commit requires key"))?;
+                let key = input.key.ok_or_else(|| {
+                    TypedError::validation("key: missing required field for commit")
+                })?;
                 if !valid_key(&key) {
                     return Err(TypedError::validation(
                         "key must be non-empty, unpadded, control-free, <=4096 bytes",
                     ));
                 }
-                let value = input
-                    .value
-                    .ok_or_else(|| TypedError::validation("commit requires value"))?;
+                let value = input.value.ok_or_else(|| {
+                    TypedError::validation("value: missing required field for commit")
+                })?;
                 check_value_budget(&value)?;
                 let value_hash = value_hash_for(&value)
                     .map_err(|e| TypedError::validation(format!("commit refused: {e}")))?;
@@ -481,7 +498,7 @@ impl TypedOrganelle for TypedCommit {
                         if !p.is_empty() && !store.by_id.contains_key(&p) {
                             return Err(TypedError::validation(format!(
                                 "unknown parent commit {}",
-                                bounded(&p)
+                                echo(&p)
                             )));
                         }
                         p
@@ -536,12 +553,20 @@ impl TypedOrganelle for TypedCommit {
                 })
             }
             "get" => {
-                if input.key.is_some() || input.value.is_some() || input.parent.is_some() {
-                    return Err(TypedError::validation("get takes only commit_id"));
+                for (present, name) in [
+                    (input.key.is_some(), "key"),
+                    (input.value.is_some(), "value"),
+                    (input.parent.is_some(), "parent"),
+                ] {
+                    if present {
+                        return Err(TypedError::validation(format!(
+                            "{name}: not accepted for get"
+                        )));
+                    }
                 }
-                let commit_id = input
-                    .commit_id
-                    .ok_or_else(|| TypedError::validation("get requires commit_id"))?;
+                let commit_id = input.commit_id.ok_or_else(|| {
+                    TypedError::validation("commit_id: missing required field for get")
+                })?;
                 if !valid_commit_id(&commit_id) {
                     return Err(TypedError::validation(
                         "commit_id must be 64 lowercase hex chars",
@@ -576,12 +601,20 @@ impl TypedOrganelle for TypedCommit {
                 }
             }
             "verify" => {
-                if input.key.is_some() || input.value.is_some() || input.parent.is_some() {
-                    return Err(TypedError::validation("verify takes only commit_id"));
+                for (present, name) in [
+                    (input.key.is_some(), "key"),
+                    (input.value.is_some(), "value"),
+                    (input.parent.is_some(), "parent"),
+                ] {
+                    if present {
+                        return Err(TypedError::validation(format!(
+                            "{name}: not accepted for verify"
+                        )));
+                    }
                 }
-                let commit_id = input
-                    .commit_id
-                    .ok_or_else(|| TypedError::validation("verify requires commit_id"))?;
+                let commit_id = input.commit_id.ok_or_else(|| {
+                    TypedError::validation("commit_id: missing required field for verify")
+                })?;
                 if !valid_commit_id(&commit_id) {
                     return Err(TypedError::validation(
                         "commit_id must be 64 lowercase hex chars",
@@ -624,7 +657,7 @@ impl TypedOrganelle for TypedCommit {
                     }),
                 }
             }
-            _ => Err(TypedError::not_found(format!("unknown op {}", bounded(op)))),
+            _ => Err(TypedError::not_found(format!("unknown op {}", echo(op)))),
         }
     }
 }

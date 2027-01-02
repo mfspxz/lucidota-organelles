@@ -36,27 +36,47 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Bounded caller-string echo for errors (wave87: unbounded echo).
-/// Canonical invisible/bidi lookalike set (wave121): error echo and
-/// identities must not carry these raw.
+/// Wave156: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 fn invisible(c: char) -> bool {
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
-fn bounded(s: &str) -> String {
+fn echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
-    if s.chars().nth(64).is_some() {
-        out.push_str("...");
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
     }
     out
+}
+/// Wave156: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| OrganelleError::new("rejected", format!("{key}: missing required field")))
 }
 
 /// Wave87 entry budget, checked iteratively before canonical
@@ -114,7 +134,7 @@ fn manifest() -> OrganelleManifest {
         name: "ledger-append".to_string(),
         codon: "la".to_string(),
         version: "1.0.0".to_string(),
-        description: "reference JSONL ledger-append organelle".to_string(),
+        description: "reference JSONL ledger-append organelle; duplicate JSON keys in existing ledger lines fail closed; identities no invisible/control; missing/null/mistyped fields distinct".to_string(),
         contracts: vec![Contract {
             op: "append".to_string(),
             description: "append entry as one canonical JSON line".to_string(),
@@ -158,13 +178,13 @@ fn cross_process_lock(path: &Path) -> Result<std::fs::File, OrganelleError> {
             OrganelleError::failed(format!(
                 // Wave121: bounded echo, not the full approved path.
                 "append refused: cannot open ledger lock {}: {e}",
-                bounded(&Path::new(&lock_path).to_string_lossy())
+                echo(&Path::new(&lock_path).to_string_lossy())
             ))
         })?;
     f.lock().map_err(|e| {
         OrganelleError::failed(format!(
             "append refused: cannot flock ledger lock {}: {e}",
-            bounded(&Path::new(&lock_path).to_string_lossy())
+            echo(&Path::new(&lock_path).to_string_lossy())
         ))
     })?;
     Ok(f)
@@ -307,11 +327,22 @@ fn find_idempotent(path: &Path, key: &str) -> Result<Option<String>, OrganelleEr
                 )
             })?;
             if !line.is_empty() {
-                let v: Value = serde_json::from_str(line).map_err(|_| {
-                    OrganelleError::failed(
-                        "idempotency check failed (refusing append): unparseable ledger line",
-                    )
-                })?;
+                // Wave156: duplicate JSON keys were parsed last-wins,
+                // hiding the first idempotency_key claim; a duplicate-
+                // key line is corrupt and fails closed like the rest.
+                let v: Value = match serde_json::from_str::<StrictValue>(line) {
+                    Ok(StrictValue(v)) => v,
+                    Err(e) if e.to_string().contains("duplicate") => {
+                        return Err(OrganelleError::failed(
+                            "idempotency check failed (refusing append): duplicate JSON object key in ledger line",
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(OrganelleError::failed(
+                            "idempotency check failed (refusing append): unparseable ledger line",
+                        ));
+                    }
+                };
                 // Wave121: a valid-JSON non-object line, or a mistyped
                 // idempotency_key, is a corrupt ledger (this organelle
                 // only writes entry objects): fail closed instead of
@@ -362,6 +393,70 @@ fn index_appended(path: &Path, key: Option<&str>, entry_hash: &str, line_len: u6
     }
 }
 
+/// Wave156 (CLI): duplicate object keys were silently last-wins in
+/// serde_json::Value parsing; reject them at any depth.
+struct StrictValue(serde_json::Value);
+impl<'de> serde::Deserialize<'de> for StrictValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = StrictValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value without duplicate object keys")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::Value::Bool(v)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::json!(v)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::json!(v)))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<StrictValue, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| StrictValue(serde_json::Value::Number(n)))
+                    .ok_or_else(|| E::custom("non-finite number"))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::Value::String(v.to_string())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::Value::String(v)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::Value::Null))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<StrictValue, A::Error> {
+                let mut out = Vec::new();
+                while let Some(StrictValue(v)) = seq.next_element()? {
+                    out.push(v);
+                }
+                Ok(StrictValue(serde_json::Value::Array(out)))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<StrictValue, A::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some((k, StrictValue(v))) = map.next_entry::<String, StrictValue>()? {
+                    if out.insert(k, v).is_some() {
+                        return Err(serde::de::Error::custom("duplicate JSON object key"));
+                    }
+                }
+                Ok(StrictValue(serde_json::Value::Object(out)))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 pub struct LedgerAppend {
     manifest: OrganelleManifest,
 }
@@ -387,28 +482,35 @@ impl Organelle for LedgerAppend {
         if op != "append" {
             return Err(OrganelleError::not_found(format!(
                 "unknown op {}",
-                bounded(op)
+                echo(op)
             )));
         }
         // Wave87: unknown fields were ignored, a missing/non-object
         // entry appended "null"/scalar lines, and a mistyped
         // idempotency_key silently dropped dedup. Validate shape,
         // key, and entry budget before touching the filesystem.
-        let obj = input
-            .as_object()
-            .ok_or_else(|| OrganelleError::new("rejected", "input must be an object"))?;
+        let obj = input.as_object().ok_or_else(|| {
+            OrganelleError::new(
+                "rejected",
+                format!("input must be an object, got {}", shape(&input)),
+            )
+        })?;
         for k in obj.keys() {
             if !matches!(k.as_str(), "entry" | "ledger_path") {
                 return Err(OrganelleError::new(
                     "rejected",
-                    format!("unknown field {}", bounded(k)),
+                    format!("unknown field {}", echo(k)),
                 ));
             }
         }
-        let entry = obj
-            .get("entry")
-            .filter(|e| e.is_object())
-            .ok_or_else(|| OrganelleError::new("rejected", "entry (object) required"))?;
+        let entry_v = field(&input, "entry")?;
+        let _entry_obj = entry_v.as_object().ok_or_else(|| {
+            OrganelleError::new(
+                "rejected",
+                format!("entry must be an object, got {}", shape(entry_v)),
+            )
+        })?;
+        let entry = &input["entry"];
         check_entry(entry)?;
         let idem_key = match entry.get("idempotency_key") {
             None => None,
@@ -418,21 +520,30 @@ impl Organelle for LedgerAppend {
             {
                 Some(k.clone())
             }
-            Some(_) => {
+            Some(v) => {
                 return Err(OrganelleError::new(
                     "rejected",
-                    "idempotency_key must be an unpadded string of at most 4096 chars without control characters",
+                    format!(
+                        "idempotency_key must be an unpadded string of at most 4096 chars without invisible/control characters, got {}",
+                        shape(v)
+                    ),
                 ));
             }
         };
-        let path = obj
-            .get("ledger_path")
-            .and_then(|v| v.as_str())
+        let path_v = field(&input, "ledger_path")?;
+        let path = path_v
+            .as_str()
             .filter(|p| {
-                !p.is_empty() && p.chars().count() <= 4096 && !p.chars().any(|c| c.is_control())
+                !p.is_empty() && p.chars().count() <= 4096 && !p.chars().any(invisible)
             })
             .ok_or_else(|| {
-                OrganelleError::new("rejected", "ledger_path (string 1..=4096 chars) required")
+                OrganelleError::new(
+                    "rejected",
+                    format!(
+                        "ledger_path must be a string 1..=4096 chars without invisible/control characters, got {}",
+                        shape(path_v)
+                    ),
+                )
             })?;
         // P1 lane 3: the host's approved write roots are the policy. The
         // returned canonical path is the one written — never re-derived.

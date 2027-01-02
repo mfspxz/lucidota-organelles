@@ -31,25 +31,28 @@ use serde_json::Value;
 
 pub const CODON: &str = "th";
 pub const VERSION: &str = "1.0.0";
-/// Bounded caller-string echo for errors (wave87: unbounded echo).
-/// Canonical invisible/bidi lookalike set (wave121): error echo and
-/// identities must not carry these raw.
+/// Wave156: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 fn invisible(c: char) -> bool {
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
-fn bounded(s: &str) -> String {
+fn echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
-    if s.chars().nth(64).is_some() {
-        out.push_str("...");
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
     }
     out
 }
@@ -89,7 +92,7 @@ fn base_manifest() -> OrganelleManifest {
         name: "typed-hash".to_string(),
         codon: CODON.to_string(),
         version: VERSION.to_string(),
-        description: "reference typed hash organelle (sha256, typed fabric)".to_string(),
+        description: "reference typed hash organelle (sha256, typed fabric); canonical number budget exact; error echoes no invisible/control; missing/null/mistyped fields distinct".to_string(),
         contracts: vec![
             Contract {
                 op: "sha256".to_string(),
@@ -98,7 +101,7 @@ fn base_manifest() -> OrganelleManifest {
                     "type": "object", "required": ["text"], "additionalProperties": false,
                     "properties": {"text": {"type": "string", "maxLength": 1000000}}
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -111,7 +114,7 @@ fn base_manifest() -> OrganelleManifest {
                         "expected_hex": {"type": "string", "maxLength": 4096}
                     }
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
@@ -221,7 +224,7 @@ impl TypedOrganelle for TypedHash {
         // sha256 was silently ignored. Non-canonical expected_hex
         // stays a Proven false (pinned by nim296_row34_mutation).
         if !matches!(op, "sha256" | "verify") {
-            return Err(TypedError::not_found(format!("unknown op {}", bounded(op))));
+            return Err(TypedError::not_found(format!("unknown op {}", echo(op))));
         }
         if input.text.len() > 1_000_000 {
             return Err(TypedError::validation("text exceeds 1000000 bytes"));
@@ -239,11 +242,13 @@ impl TypedOrganelle for TypedHash {
         match op {
             "sha256" if input.expected_hex.is_some() => {
                 return Err(TypedError::validation(
-                    "sha256 does not accept expected_hex",
+                    "expected_hex: not accepted for sha256",
                 ));
             }
             "verify" if input.expected_hex.is_none() => {
-                return Err(TypedError::validation("verify requires expected_hex"));
+                return Err(TypedError::validation(
+                    "expected_hex: missing required field for verify",
+                ));
             }
             _ => {}
         }
@@ -268,9 +273,9 @@ impl TypedOrganelle for TypedHash {
                 })
             }
             "verify" => {
-                let expected = input
-                    .expected_hex
-                    .ok_or_else(|| TypedError::validation("verify requires expected_hex"))?;
+                let expected = input.expected_hex.ok_or_else(|| {
+                    TypedError::validation("expected_hex: missing required field for verify")
+                })?;
                 let hex = sha256_hex(input.text.as_bytes());
                 Ok(TypedOutcome {
                     output: HashOutput::Verify {
@@ -281,7 +286,7 @@ impl TypedOrganelle for TypedHash {
                     provenance,
                 })
             }
-            _ => Err(TypedError::not_found(format!("unknown op {}", bounded(op)))),
+            _ => Err(TypedError::not_found(format!("unknown op {}", echo(op)))),
         }
     }
 }
@@ -307,17 +312,23 @@ pub fn seal_value(v: &Value) -> Result<String, String> {
         if depth > 128 {
             return Err("value nesting exceeds 128".to_string());
         }
-        bytes += 8;
         match cur {
-            Value::String(s) => bytes += esc(s) + 2,
-            Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            Value::String(s) => bytes += 8 + esc(s) + 2,
+            Value::Array(a) => {
+                bytes += 8;
+                stack.extend(a.iter().map(|x| (x, depth + 1)));
+            }
             Value::Object(m) => {
+                bytes += 8;
                 for (k, x) in m {
                     bytes += esc(k) + 4;
                     stack.push((x, depth + 1));
                 }
             }
-            _ => {}
+            // Wave156: a canonical i64::MIN is 20 bytes, not 8 — the
+            // flat per-node count let >1M canonical bytes through.
+            Value::Number(n) => bytes += n.to_string().len() + 1,
+            _ => bytes += 8,
         }
         if bytes > 1_000_000 {
             return Err("value exceeds 1000000 canonical bytes".to_string());

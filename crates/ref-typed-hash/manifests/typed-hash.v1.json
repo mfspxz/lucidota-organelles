@@ -1,1 +1,133 @@
-{"base":{"authority":{"declared_valence":"proven","granted_capabilities":[],"mutation_class":"read_only","required_capability":null},"codon":"th","contracts":[{"description":"SHA-256 hex digest of text","input_schema":{"additionalProperties":false,"properties":{"text":{"maxLength":1000000,"type":"string"}},"required":["text"],"type":"object"},"op":"sha256"},{"description":"verify text against an expected hex digest","input_schema":{"additionalProperties":false,"properties":{"expected_hex":{"maxLength":4096,"type":"string"},"text":{"maxLength":1000000,"type":"string"}},"required":["text","expected_hex"],"type":"object"},"op":"verify"}],"description":"reference typed hash organelle (sha256, typed fabric)","name":"typed-hash","receipt_policy":{"algorithm":"sha256","chain":true,"content_addressed":true},"schema_version":"1","transports":["native","unix_socket","mcp","rest"],"version":"1.0.0"},"ontology":{"client":[],"domain":[],"go":["TOOL","PROCESS","EVIDENCE","IDENTITY"]},"schema_version":"typed-1","typed_contracts":[{"input_type":"HashInput","op":"sha256","output_schema":{"additionalProperties":false,"properties":{"algorithm":{"const":"sha256","type":"string"},"hex":{"pattern":"^[0-9a-f]{64}$","type":"string"},"input_bytes":{"maximum":1000000,"minimum":0,"type":"integer"}},"required":["algorithm","hex","input_bytes"],"type":"object"},"output_type":"HashOutput::Sha256"},{"input_type":"HashInput","op":"verify","output_schema":{"additionalProperties":false,"properties":{"hex":{"pattern":"^[0-9a-f]{64}$","type":"string"},"matches":{"type":"boolean"}},"required":["matches","hex"],"type":"object"},"output_type":"HashOutput::Verify"}]}
+{
+  "base": {
+    "authority": {
+      "declared_valence": "proven",
+      "granted_capabilities": [],
+      "mutation_class": "read_only",
+      "required_capability": null
+    },
+    "codon": "th",
+    "contracts": [
+      {
+        "description": "SHA-256 hex digest of text",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "text": {
+              "maxLength": 1000000,
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
+        "mutation_class": "read_only",
+        "op": "sha256"
+      },
+      {
+        "description": "verify text against an expected hex digest",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "expected_hex": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "text": {
+              "maxLength": 1000000,
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "expected_hex"
+          ],
+          "type": "object"
+        },
+        "mutation_class": "read_only",
+        "op": "verify"
+      }
+    ],
+    "description": "reference typed hash organelle (sha256, typed fabric); canonical number budget exact; error echoes no invisible/control; missing/null/mistyped fields distinct",
+    "name": "typed-hash",
+    "receipt_policy": {
+      "algorithm": "sha256",
+      "chain": true,
+      "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+      "native",
+      "unix_socket",
+      "mcp",
+      "rest"
+    ],
+    "version": "1.0.0"
+  },
+  "ontology": {
+    "client": [],
+    "domain": [],
+    "go": [
+      "TOOL",
+      "PROCESS",
+      "EVIDENCE",
+      "IDENTITY"
+    ]
+  },
+  "schema_version": "typed-1",
+  "typed_contracts": [
+    {
+      "input_type": "HashInput",
+      "op": "sha256",
+      "output_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "algorithm": {
+            "const": "sha256",
+            "type": "string"
+          },
+          "hex": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "input_bytes": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "algorithm",
+          "hex",
+          "input_bytes"
+        ],
+        "type": "object"
+      },
+      "output_type": "HashOutput::Sha256"
+    },
+    {
+      "input_type": "HashInput",
+      "op": "verify",
+      "output_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "hex": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "matches": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "matches",
+          "hex"
+        ],
+        "type": "object"
+      },
+      "output_type": "HashOutput::Verify"
+    }
+  ]
+}

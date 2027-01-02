@@ -15,15 +15,25 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let arr = v.as_array().ok_or_else(|| err("number array required"))?;
+    f64_list_named(v, "scores")
+}
+fn f64_list_named(v: &Value, key: &str) -> Result<Vec<f64>, OrganelleError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err(format!("{key} must be an array, got {}", shape(v))))?;
     if arr.len() > 100_000 {
-        return Err(err("number array too long (max 100000)"));
+        return Err(err(format!("{key} too long (max 100000)")));
     }
+    // Wave156: name the element index + actual shape.
     arr.iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+        .enumerate()
+        .map(|(i, x)| {
+            x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{key}[{i}] must be a finite number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
@@ -73,44 +83,65 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    let t = input[key]
+    let v = field(input, key)?;
+    let t = v
         .as_str()
-        .ok_or_else(|| err(format!("{key} required (string)")))?;
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))?;
     if t.chars().count() > 100_000 {
         return Err(err(format!("{key} too long (max 100000 chars)")));
     }
     Ok(String::from(t))
 }
 
-/// Bounded caller-string echo for errors (wave87: unbounded echo).
-/// Canonical invisible/bidi lookalike set (wave121): error echo and
-/// identities must not carry these raw.
+/// Wave156: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 fn invisible(c: char) -> bool {
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
-fn bounded(s: &str) -> String {
+fn echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
-    if s.chars().nth(64).is_some() {
-        out.push_str("...");
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
     }
     out
+}
+/// Wave156: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {}", bounded(k))));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -380,7 +411,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             _ => {
                 return Err(OrganelleError::not_found(format!(
                     "unknown op {}",
-                    bounded(op)
+                    echo(op)
                 )))
             }
         },
@@ -395,12 +426,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"vector": Value::Object(map)}))
         }
         "lsm_score" => {
-            let a = input["a"]
+            let a_v = field(input, "a")?;
+            let a = a_v
                 .as_object()
-                .ok_or_else(|| err("a (category object) required"))?;
-            let b = input["b"]
+                .ok_or_else(|| err(format!("a must be a category object, got {}", shape(a_v))))?;
+            let b_v = field(input, "b")?;
+            let b = b_v
                 .as_object()
-                .ok_or_else(|| err("b (category object) required"))?;
+                .ok_or_else(|| err(format!("b must be a category object, got {}", shape(b_v))))?;
             let cats: Vec<&str> = CATS.iter().map(|(c, _)| *c).collect();
             if a.is_empty()
                 || a.len() != b.len()
@@ -448,7 +481,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_u64()
                     .filter(|d| (1..=100_000).contains(d))
                     .map(|d| d as usize)
-                    .ok_or_else(|| err("dim must be an integer in 1..=100000"))?,
+                    .ok_or_else(|| {
+                        err(format!(
+                            "dim must be an integer in 1..=100000, got {}",
+                            shape(v)
+                        ))
+                    })?,
             };
             Ok(serde_json::json!({"features": stylometry(
                 &text_of(input, "text")?, dim)?}))
@@ -477,9 +515,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )
         }
         "train_hinge" => {
-            let samples = input["samples"]
-                .as_array()
-                .ok_or_else(|| err("samples required"))?;
+            let samples_v = field(input, "samples")?;
+            let samples = samples_v.as_array().ok_or_else(|| {
+                err(format!(
+                    "samples must be an array, got {}",
+                    shape(samples_v)
+                ))
+            })?;
             if samples.is_empty() || samples.len() > 10_000 {
                 return Err(err("samples must contain 1..=10000 entries"));
             }
@@ -489,7 +531,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_u64()
                     .filter(|e| *e <= 100_000)
                     .map(|e| e as usize)
-                    .ok_or_else(|| err("epochs must be an integer in 0..=100000"))?,
+                    .ok_or_else(|| {
+                        err(format!(
+                            "epochs must be an integer in 0..=100000, got {}",
+                            shape(v)
+                        ))
+                    })?,
             };
             if epochs.saturating_mul(samples.len()) > 2_000_000 {
                 return Err(err("epochs*samples work cap exceeded (max 2000000)"));
@@ -497,15 +544,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for s in samples {
                 check_fields(s, &["text", "label"])?;
                 text_of(s, "text")?;
-                let label = s["label"]
-                    .as_str()
-                    .ok_or_else(|| err("sample label required (string)"))?;
+                let label_v = field(s, "label")?;
+                let label = label_v.as_str().ok_or_else(|| {
+                    err(format!("label must be a string, got {}", shape(label_v)))
+                })?;
                 if label.is_empty()
                     || label.trim() != label
                     || label.chars().count() > 4096
                     || label.chars().any(invisible)
                 {
-                    return Err(err("sample label must be non-empty and unpadded"));
+                    return Err(err("label must be non-empty, unpadded, and without invisible/control characters"));
                 }
             }
             let mut labels: Vec<String> = samples
@@ -575,7 +623,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "mu_sigma": ([mu, sigma].concat()) }))
         }
         "softmax" => {
-            let scores = f64_list(&input["scores"])?;
+            let scores = f64_list_named(field(input, "scores")?, "scores")?;
             if scores.is_empty() {
                 return Ok(serde_json::json!({"probabilities": []}));
             }
@@ -615,6 +663,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             } else {
                 s
             };
+            // Wave156: the empty list literal is a vector, not garbage.
+            if s.trim().is_empty() && text.trim().starts_with('[') {
+                return Ok(serde_json::json!({"vector": []}));
+            }
             // Wave121: Python float() accepts digit-group underscores
             // (between digits only); Rust parse rejects them whole.
             let parse_py_float = |p: &str| -> Option<f64> {
@@ -773,7 +825,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         _ => Err(OrganelleError::not_found(format!(
             "unknown op {}",
-            bounded(op)
+            echo(op)
         ))),
     }
 }
@@ -784,77 +836,76 @@ pub fn manifest() -> OrganelleManifest {
         name: "hard-truth".to_string(),
         codon: "hu".to_string(),
         version: "1.0.0".to_string(),
-        description: "Reference hard-truth math organelle (ALGOS hard_truth_math.py port)"
-            .to_string(),
+        description: "Reference hard-truth math organelle (ALGOS hard_truth_math.py port); parse_vector empty list literal is []; error echoes no invisible/control; missing/null/mistyped fields distinct".to_string(),
         contracts: vec![
             Contract {
                 op: "words".to_string(),
                 description: "Word tokens".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":100000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "lsm_vector".to_string(),
                 description: "LSM function-word vector".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":100000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "lsm_score".to_string(),
                 description: "LSM score between vectors".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a", "b"],"properties":{"a":{"type":"object","additionalProperties":{"type":"number","minimum":0,"maximum":1}},"b":{"type":"object","additionalProperties":{"type":"number","minimum":0,"maximum":1}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "stable_hash".to_string(),
                 description: "SHA256 prefix hash".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":100000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "stylometry".to_string(),
                 description: "Stylometry feature vector".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":100000},"dim":{"type":"integer","minimum":1,"maximum":100000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "persona_label".to_string(),
                 description: "Persona pattern label".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":100000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "train_hinge".to_string(),
                 description: "Hinge classifier training".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["samples"],"properties":{"samples":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"object","additionalProperties":false,"required":["text","label"],"properties":{"text":{"type":"string","maxLength":100000},"label":{"type":"string","minLength":1,"maxLength":4096}}}},"epochs":{"type":"integer","minimum":0,"maximum":100000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "softmax".to_string(),
                 description: "Softmax".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["scores"],"properties":{"scores":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "parse_vector".to_string(),
                 description: "Parse vector text".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":100000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "parse_iso".to_string(),
                 description: "Parse ISO datetime to epoch".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":100000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

@@ -22,6 +22,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "words"
     },
     {
@@ -39,6 +40,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "lsm_vector"
     },
     {
@@ -69,6 +71,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "lsm_score"
     },
     {
@@ -86,6 +89,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "stable_hash"
     },
     {
@@ -108,6 +112,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "stylometry"
     },
     {
@@ -125,6 +130,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "persona_label"
     },
     {
@@ -167,6 +173,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "train_hinge"
     },
     {
@@ -187,6 +194,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "softmax"
     },
     {
@@ -204,6 +212,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "parse_vector"
     },
     {
@@ -221,10 +230,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "parse_iso"
     }
   ],
-  "description": "Reference hard-truth math organelle (ALGOS hard_truth_math.py port)",
+  "description": "Reference hard-truth math organelle (ALGOS hard_truth_math.py port); parse_vector empty list literal is []; error echoes no invisible/control; missing/null/mistyped fields distinct",
   "name": "hard-truth",
   "receipt_policy": {
     "algorithm": "sha256",

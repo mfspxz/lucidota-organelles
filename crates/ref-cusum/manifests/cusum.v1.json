@@ -45,10 +45,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "cusum"
     }
   ],
-  "description": "Reference two-sided CUSUM change detection organelle (inventory A30)",
+  "description": "Reference two-sided CUSUM change detection organelle (inventory A30); series[i] element shape distinct from range; error echoes no invisible/control; missing/null/mistyped fields distinct",
   "name": "cusum",
   "receipt_policy": {
     "algorithm": "sha256",

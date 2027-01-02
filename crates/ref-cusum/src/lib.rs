@@ -14,35 +14,55 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Bounded caller-string echo for errors (wave87: unbounded echo).
-/// Canonical invisible/bidi lookalike set (wave121): error echo and
-/// identities must not carry these raw.
+/// Wave156: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 fn invisible(c: char) -> bool {
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
-fn bounded(s: &str) -> String {
+fn echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
-    if s.chars().nth(64).is_some() {
-        out.push_str("...");
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
     }
     out
+}
+/// Wave156: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {}", bounded(k))));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -281,10 +301,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let opt_f64 = |key: &str, default: f64| -> Result<f64, OrganelleError> {
                 match input.get(key) {
                     None => Ok(default),
-                    Some(v) => v
-                        .as_f64()
-                        .filter(|x| x.is_finite())
-                        .ok_or_else(|| err(format!("{key} must be a finite number"))),
+                    Some(v) => v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                        err(format!("{key} must be a finite number, got {}", shape(v)))
+                    }),
                 }
             };
             let opt_usize = |key: &str, default: usize| -> Result<usize, OrganelleError> {
@@ -294,7 +313,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .as_u64()
                         .filter(|x| *x <= 1_000_000)
                         .map(|x| x as usize)
-                        .ok_or_else(|| err(format!("{key} must be an integer 0..=1000000"))),
+                        .ok_or_else(|| {
+                            err(format!(
+                                "{key} must be an integer 0..=1000000, got {}",
+                                shape(v)
+                            ))
+                        }),
                 }
             };
             let cfg = CusumConfig {
@@ -312,18 +336,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if (1..=2).contains(&cfg.rebaseline_window) {
                 return Err(err("rebaseline_window must be 0 (disabled) or >= 3"));
             }
-            let raw_series = input["series"]
+            let series_v = field(input, "series")?;
+            let raw_series = series_v
                 .as_array()
-                .ok_or_else(|| err("series required"))?;
+                .ok_or_else(|| err(format!("series must be an array, got {}", shape(series_v))))?;
             if raw_series.len() > 100_000 {
                 return Err(err("series too long (max 100000)"));
             }
+            // Wave156: name the element index + actual shape; a
+            // mistyped element was masked as a generic range error.
             let y: Vec<f64> = raw_series
                 .iter()
-                .map(|v| {
-                    v.as_f64()
-                        .filter(|x| x.is_finite())
-                        .ok_or_else(|| err("series must be finite numbers"))
+                .enumerate()
+                .map(|(i, v)| {
+                    v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                        err(format!(
+                            "series[{i}] must be a finite number, got {}",
+                            shape(v)
+                        ))
+                    })
                 })
                 .collect::<Result<_, _>>()?;
             let alarms = cusum(&y, &cfg);
@@ -335,7 +366,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         _ => Err(OrganelleError::not_found(format!(
             "unknown op {}",
-            bounded(op)
+            echo(op)
         ))),
     }
 }
@@ -346,13 +377,13 @@ pub fn manifest() -> OrganelleManifest {
         name: "cusum".to_string(),
         codon: "cu".to_string(),
         version: "1.0.0".to_string(),
-        description: "Reference two-sided CUSUM change detection organelle (inventory A30)"
+        description: "Reference two-sided CUSUM change detection organelle (inventory A30); series[i] element shape distinct from range; error echoes no invisible/control; missing/null/mistyped fields distinct"
             .to_string(),
         contracts: vec![Contract {
             op: "cusum".to_string(),
             description: "two-sided CUSUM alarms with re-baselining".to_string(),
             input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","maxItems":100000,"items":{"type":"number"}},"k_sigma":{"type":"number","minimum":0,"maximum":1000000},"h_sigma":{"type":"number","minimum":0,"maximum":1000000},"min_gap":{"type":"integer","minimum":0,"maximum":1000000},"rebaseline_window":{"type":"integer","minimum":0,"maximum":1000000}}}),
-            mutation_class: None,
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }],
         authority: Authority {
