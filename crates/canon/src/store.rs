@@ -232,6 +232,41 @@ pub fn kind_value(kind: &str) -> &'static str {
 /// Fail-closed validation of a new record before it enters the chain.
 /// Missing required field, empty required field, wrong kind tag, or any
 /// field outside the allowlist → StoreError::Semantic (exit 4).
+fn is_invisible_format(c: char) -> bool {
+    // Wave160: full extended set; lookalike ids are not distinct records.
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible_format(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
 pub fn validate_new(kind: &str, e: &Map<String, Value>) -> Result<(), StoreError> {
     let kv = kind_value(kind);
     match e.get("kind").and_then(|v| v.as_str()) {
@@ -244,26 +279,62 @@ pub fn validate_new(kind: &str, e: &Map<String, Value>) -> Result<(), StoreError
         }
     }
     let allowed = allowed_fields(kind);
-    for k in e.keys() {
+    for (k, v) in e {
         if !allowed.contains(&k.as_str()) {
             return Err(StoreError::Semantic(format!(
-                "{}: unknown field {:?} — not in schema-2 allowlist",
-                kind, k
+                "{}: unknown field {:?} (value: {}) — not in schema-2 allowlist",
+                kind,
+                bounded(k),
+                shape(v)
             )));
         }
     }
+    // Wave160: required fields are typed — a number/object/bool is not
+    // a statement, and array fields hold non-blank strings only.
+    const ARRAY_FIELDS: &[&str] = &[
+        "alternatives",
+        "evidence",
+        "inputs",
+        "outputs",
+        "errors",
+        "evidence_requirements",
+    ];
     for f in required_fields(kind) {
         let ok = match e.get(*f) {
-            Some(Value::String(s)) => !s.trim().is_empty(),
-            Some(Value::Array(a)) => !a.is_empty(),
-            Some(_) => true,
-            None => false,
+            Some(Value::String(s)) if !ARRAY_FIELDS.contains(f) => {
+                !s.trim().is_empty()
+                    && !(*f == "id"
+                        && (s.trim() != s
+                            || s.chars().count() > 256
+                            || s.chars().any(|c| c.is_control() || is_invisible_format(c))))
+            }
+            Some(Value::Array(a)) if ARRAY_FIELDS.contains(f) => {
+                !a.is_empty()
+                    && a.iter()
+                        .all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty()))
+            }
+            _ => false,
         };
         if !ok {
             return Err(StoreError::Semantic(format!(
-                "{}: required field {:?} missing or empty (§56 freeze)",
+                "{}: required field {:?} missing, empty, or mistyped (§56 freeze)",
                 kind, f
             )));
+        }
+    }
+    // Optional array fields, when present, are typed the same way.
+    for f in ARRAY_FIELDS {
+        if let Some(v) = e.get(*f) {
+            let ok = v.as_array().is_some_and(|a| {
+                a.iter()
+                    .all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty()))
+            });
+            if !ok {
+                return Err(StoreError::Semantic(format!(
+                    "{}: field {:?} must be an array of non-blank strings",
+                    kind, f
+                )));
+            }
         }
     }
     // severity is an enum, not free prose

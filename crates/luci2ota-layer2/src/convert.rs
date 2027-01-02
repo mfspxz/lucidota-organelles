@@ -48,13 +48,26 @@ pub struct ConversionReport {
 }
 
 fn bounded(s: &str) -> String {
+    // Wave160: extended invisibles masked, U+2026 truncation marker.
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                    | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                    | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect();
     if s.chars().nth(64).is_some() {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
 }

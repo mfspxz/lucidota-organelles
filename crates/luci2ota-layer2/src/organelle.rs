@@ -25,11 +25,11 @@ fn bounded(s: &str) -> String {
         .chars()
         .take(64)
         .map(|c| {
-            if c.is_control() || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
+            if c.is_control() || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
                     | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}') {
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}') {
                 '?'
             } else {
                 c
@@ -37,19 +37,33 @@ fn bounded(s: &str) -> String {
         })
         .collect();
     if s.chars().nth(64).is_some() {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
 }
 /// wave86: unknown top-level fields were silently ignored on every op;
 /// total input size was unbudgeted and cloned whole before any cap.
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
 fn check_input(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
-    for k in obj.keys() {
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
+    for (k, v) in obj {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {}", bounded(k))));
+            return Err(err(format!(
+                "unknown field {} (value: {})",
+                bounded(k),
+                shape(v)
+            )));
         }
     }
     fn size(v: &Value, budget: &mut usize, depth: usize) -> bool {
@@ -103,16 +117,26 @@ fn count_nodes(nodes: &[crate::workflow2::Node], budget: &mut usize) -> bool {
     true
 }
 fn de<T: serde::de::DeserializeOwned>(v: &Value, k: &str) -> Result<T, OrganelleError> {
-    serde_json::from_value(
-        v.get(k)
-            .cloned()
-            .ok_or_else(|| err(format!("{k} required")))?,
-    )
-    .map_err(|e| err(format!("{k}: {e}")))
+    // Wave160: missing/null/mistyped named distinctly.
+    let raw = match v.get(k) {
+        None => return Err(err(format!("{k} missing (required)"))),
+        Some(Value::Null) => return Err(err(format!("{k} must not be null"))),
+        Some(x) => x.clone(),
+    };
+    let raw_shape = shape(&raw);
+    serde_json::from_value(raw)
+        .map_err(|e| err(format!("{k} ({raw_shape}): {}", bounded(&e.to_string()))))
 }
 fn preset(input: &Value) -> Result<OntologyPreset, OrganelleError> {
     match input.get("preset") {
-        Some(p) => serde_json::from_value(p.clone()).map_err(|e| err(format!("preset: {e}"))),
+        Some(Value::Null) => Err(err("preset must not be null")),
+        Some(p) => serde_json::from_value(p.clone()).map_err(|e| {
+            err(format!(
+                "preset ({}): {}",
+                shape(p),
+                bounded(&e.to_string())
+            ))
+        }),
         None => Ok(OntologyPreset::Basic10),
     }
 }
@@ -143,18 +167,34 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         // Row 172: v1 (+x-louisiana extension) -> v2 conversion.
         "workflow_convert" => {
             check_input(input, &["spec", "proposal_token_budget"])?;
-            let spec = input.get("spec").ok_or_else(|| err("spec required"))?;
+            let spec = match input.get("spec") {
+                None => return Err(err("spec missing (required)")),
+                Some(Value::Null) => return Err(err("spec must not be null")),
+                Some(v) => v,
+            };
             // Wave125: schema integer admits integral floats (5000.0).
             let budget = match input.get("proposal_token_budget") {
                 None => 0,
+                Some(Value::Null) => return Err(err("proposal_token_budget must not be null")),
                 Some(v) => v
                     .as_u64()
                     .or_else(|| {
                         v.as_f64()
-                            .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
+                            .filter(|f| {
+                                f.is_finite()
+                                    && f.fract() == 0.0
+                                    && *f >= 0.0
+                                    && *f <= 1_000_000_000.0
+                            })
                             .map(|f| f as u64)
                     })
-                    .ok_or_else(|| err("proposal_token_budget must be u64"))?,
+                    .filter(|n| *n <= 1_000_000_000)
+                    .ok_or_else(|| {
+                        err(format!(
+                            "proposal_token_budget must be an integer 0..=1000000000, got {}",
+                            shape(v)
+                        ))
+                    })?,
             };
             let (v2, report) =
                 crate::convert::convert_v1(spec, budget).map_err(|e| err(e.to_string()))?;
@@ -178,21 +218,47 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // silently truncated (wave32).
             let checks: Vec<Value> = match input.get("check_terms") {
                 None => Vec::new(),
+                Some(Value::Null) => return Err(err("check_terms must not be null")),
                 Some(v) => {
-                    let a = v
-                        .as_array()
-                        .ok_or_else(|| err("check_terms array required"))?;
+                    let a = v.as_array().ok_or_else(|| {
+                        err(format!("check_terms must be an array, got {}", shape(v)))
+                    })?;
                     if a.len() > 256 {
                         return Err(err("check_terms capped at 256"));
                     }
+                    let mut seen: Vec<&str> = Vec::new();
                     a.iter()
                         .map(|t| {
-                            // Wave125: term echo bounded (ontology terms
-                            // are <=128 chars; longer can never be a member).
-                            t.as_str()
-                                .filter(|t| t.chars().count() <= 256)
-                                .map(|t| json!({"term": t, "member": compiled.contains_exact(t)}))
-                                .ok_or_else(|| err("check_terms must be strings of <=256 chars"))
+                            // Wave160: invisible/duplicate terms refused
+                            // rather than echoed whole / answered twice.
+                            let t = t.as_str().ok_or_else(|| {
+                                err(format!(
+                                    "check_terms entries must be strings, got {}",
+                                    shape(t)
+                                ))
+                            })?;
+                            if t.chars().count() > 256
+                                || t.chars().any(|c| {
+                                    c.is_control()
+                                        || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}'
+                                            | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+                                            | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'
+                                            | '\u{2029}' | '\u{202a}'..='\u{202e}'
+                                            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                                            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                                            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                                            | '\u{e0100}'..='\u{e01ef}')
+                                })
+                            {
+                                return Err(err(
+                                    "check_terms must be strings of <=256 chars, no invisible/control",
+                                ));
+                            }
+                            if seen.contains(&t) {
+                                return Err(err("check_terms entries must be unique"));
+                            }
+                            seen.push(t);
+                            Ok(json!({"term": t, "member": compiled.contains_exact(t)}))
                         })
                         .collect::<Result<_, _>>()?
                 }
@@ -250,7 +316,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 fn contract(op: &str, description: &str, input_schema: Value) -> Contract {
     Contract {
         op: op.to_string(),
-        description: description.to_string(),
+        description: format!("{description}; strict invisible/missing-null-mistyped handling"),
         input_schema,
         mutation_class: Some(MutationClass::ReadOnly),
         required_capability: None,

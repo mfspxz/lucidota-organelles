@@ -42,11 +42,85 @@ fn strf(e: &Map<String, Value>, k: &str) -> String {
     e.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
 }
 
+fn is_invisible_format(c: char) -> bool {
+    // Wave160: full extended set masked in echoes, refused in identities.
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible_format(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn rejected(m: String) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
+/// Wave160: unknown fields refused per op; non-object input names its
+/// shape; validation runs before any store is opened.
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input.as_object().ok_or_else(|| {
+        rejected(format!(
+            "{what} input must be an object, got {}",
+            shape(input)
+        ))
+    })?;
+    for (k, v) in obj {
+        if !allowed.contains(&k.as_str()) {
+            return Err(rejected(format!(
+                "unknown field {:?} in {what} input (value: {})",
+                bounded(k),
+                shape(v)
+            )));
+        }
+    }
+    Ok(())
+}
 fn str_in(v: &Value, key: &str) -> Result<String, OrganelleError> {
-    v.get(key)
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| OrganelleError::failed(format!("missing string field {key:?}")))
+    // Wave160: missing/null/mistyped distinct; identities canonical.
+    match v.get(key) {
+        None => Err(rejected(format!("{key} missing (required)"))),
+        Some(Value::Null) => Err(rejected(format!("{key} must not be null"))),
+        Some(x) => {
+            let s = x
+                .as_str()
+                .ok_or_else(|| rejected(format!("{key} must be a string, got {}", shape(x))))?;
+            if s.trim().is_empty()
+                || s.trim() != s
+                || s.chars().count() > 100_000
+                || s.chars().any(|c| c.is_control() || is_invisible_format(c))
+            {
+                return Err(rejected(format!(
+                    "{key} must be canonical, non-blank, no invisible/control"
+                )));
+            }
+            Ok(s.to_string())
+        }
+    }
 }
 
 fn store_err(e: StoreError) -> OrganelleError {
@@ -60,9 +134,9 @@ fn open_canon() -> Result<Canon, OrganelleError> {
 fn contract(op: &str, description: &str, schema: Value) -> Contract {
     Contract {
         op: op.to_string(),
-        description: description.to_string(),
+        description: format!("{description}; strict invisible/missing-null-mistyped handling"),
         input_schema: schema,
-        mutation_class: None,
+        mutation_class: Some(MutationClass::ReadOnly),
         required_capability: None,
     }
 }
@@ -70,7 +144,7 @@ fn contract(op: &str, description: &str, schema: Value) -> Contract {
 fn contract_gated(op: &str, description: &str, schema: Value, cap: &str) -> Contract {
     Contract {
         op: op.to_string(),
-        description: description.to_string(),
+        description: format!("{description}; strict invisible/missing-null-mistyped handling"),
         input_schema: schema,
         mutation_class: Some(MutationClass::Write),
         required_capability: Some(cap.to_string()),
@@ -78,7 +152,7 @@ fn contract_gated(op: &str, description: &str, schema: Value, cap: &str) -> Cont
 }
 
 fn obj_schema(props: Value, required: &[&str]) -> Value {
-    serde_json::json!({ "type": "object", "properties": props, "required": required })
+    serde_json::json!({ "type": "object", "additionalProperties": false, "properties": props, "required": required })
 }
 
 fn kind_schema() -> Value {
@@ -98,7 +172,7 @@ fn manifest() -> OrganelleManifest {
             contract("get", "find a record by id across all four stores",
                 obj_schema(serde_json::json!({"id": {"type": "string"}}), &["id"])),
             contract("search", "BM25 search across all stores",
-                obj_schema(serde_json::json!({"query": {"type": "string"}, "top_n": {"type": "integer"}}), &["query"])),
+                obj_schema(serde_json::json!({"query": {"type": "string"}, "top_n": {"type": "integer", "minimum": 1, "maximum": 1000}}), &["query"])),
             contract("active", "id-sorted active (non-superseded) records of one kind",
                 obj_schema(serde_json::json!({"kind": kind_schema()}), &["kind"])),
             contract_gated("add", "fail-closed append: validate_new + dup-id guard + chain + file lock",
@@ -150,6 +224,7 @@ impl Organelle for CanonOrganelle {
     ) -> Result<Value, OrganelleError> {
         match op {
             "verify" => {
+                check_fields(&input, &[], "verify")?;
                 let c = open_canon()?;
                 let mut counts = serde_json::Map::new();
                 for (kind, _) in store::KINDS {
@@ -159,8 +234,9 @@ impl Organelle for CanonOrganelle {
                 Ok(serde_json::json!({"verified": true, "heads": c.heads(), "counts": counts}))
             }
             "get" => {
-                let c = open_canon()?;
+                check_fields(&input, &["id"], "get")?;
                 let id = str_in(&input, "id")?;
+                let c = open_canon()?;
                 match c.by_id(&id) {
                     Some((kind, rec)) => {
                         Ok(serde_json::json!({"found": true, "kind": kind, "record": rec}))
@@ -169,8 +245,29 @@ impl Organelle for CanonOrganelle {
                 }
             }
             "search" => {
+                check_fields(&input, &["query", "top_n"], "search")?;
                 let query = str_in(&input, "query")?;
-                let top_n = input.get("top_n").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+                // Wave160: mistyped/out-of-range top_n refused, not 10.
+                let top_n = match input.get("top_n") {
+                    None => 10usize,
+                    Some(Value::Null) => return Err(rejected("top_n must not be null".into())),
+                    Some(v) => {
+                        let n = v
+                            .as_u64()
+                            .or_else(|| {
+                                v.as_f64()
+                                    .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
+                                    .map(|f| f as u64)
+                            })
+                            .ok_or_else(|| {
+                                rejected(format!("top_n must be an integer, got {}", shape(v)))
+                            })?;
+                        if !(1..=1000).contains(&n) {
+                            return Err(rejected("top_n must be 1..=1000".into()));
+                        }
+                        n as usize
+                    }
+                };
                 let mut docs: Vec<(String, Map<String, Value>, Vec<String>)> = Vec::new();
                 for (kind, _) in store::KINDS {
                     for e in store::read_strict(kind).map_err(store_err)? {
@@ -191,11 +288,12 @@ impl Organelle for CanonOrganelle {
                 Ok(serde_json::json!({"query": query, "hits": hits}))
             }
             "active" => {
-                let c = open_canon()?;
+                check_fields(&input, &["kind"], "active")?;
                 let kind = str_in(&input, "kind")?;
                 if !store::KINDS.iter().any(|(k, _)| *k == kind) {
-                    return Err(OrganelleError::failed(format!("unknown kind {kind:?}")));
+                    return Err(rejected(format!("unknown kind {:?}", bounded(&kind))));
                 }
+                let c = open_canon()?;
                 let recs: Vec<&Map<String, Value>> = c.active(&kind);
                 Ok(
                     serde_json::to_value(recs)
@@ -203,25 +301,31 @@ impl Organelle for CanonOrganelle {
                 )
             }
             "add" => {
+                check_fields(&input, &["kind", "entry"], "add")?;
                 let kind = str_in(&input, "kind")?;
-                let entry = input
-                    .get("entry")
-                    .and_then(|v| v.as_object())
-                    .cloned()
-                    .ok_or_else(|| OrganelleError::failed("entry must be an object"))?;
+                let entry = match input.get("entry") {
+                    None => return Err(rejected("entry missing (required)".into())),
+                    Some(Value::Null) => return Err(rejected("entry must not be null".into())),
+                    Some(v) => v.as_object().cloned().ok_or_else(|| {
+                        rejected(format!("entry must be an object, got {}", shape(v)))
+                    })?,
+                };
                 store::append(&kind, entry).map_err(store_err)?;
                 Ok(serde_json::json!({"appended": true, "kind": kind}))
             }
             "snapshot" => {
+                check_fields(&input, &[], "snapshot")?;
                 let c = open_canon()?;
                 c.snapshot().map_err(store_err)
             }
             "context_receipt" => {
+                check_fields(&input, &["project"], "context_receipt")?;
                 let project = str_in(&input, "project")?;
                 let r = context::build(&project).map_err(store_err)?;
                 Ok(serde_json::json!({"project": project, "context_hash": r.hash, "body": r.body}))
             }
             "deploy_issue" => {
+                check_fields(&input, &["operator_name", "key_path"], "deploy_issue")?;
                 let operator_name = str_in(&input, "operator_name")?;
                 let key_path = str_in(&input, "key_path")?;
                 let key = deploy::load_signing_key(&key_path)
@@ -231,7 +335,18 @@ impl Organelle for CanonOrganelle {
                 Ok(serde_json::json!({"manifest": manifest, "key_class": deploy::KEY_CLASS_TEST}))
             }
             "deploy_verify" => {
-                let manifest = str_in(&input, "manifest")?;
+                check_fields(&input, &["manifest"], "deploy_verify")?;
+                // Manifest text is data: only missing/null/mistyped gate.
+                let manifest = match input.get("manifest") {
+                    None => return Err(rejected("manifest missing (required)".into())),
+                    Some(Value::Null) => return Err(rejected("manifest must not be null".into())),
+                    Some(v) => v
+                        .as_str()
+                        .ok_or_else(|| {
+                            rejected(format!("manifest must be a string, got {}", shape(v)))
+                        })?
+                        .to_string(),
+                };
                 let report = deploy::verify_manifest(&manifest);
                 let verdict = match report.verdict {
                     deploy::Verdict::Match => "MATCH",
@@ -240,7 +355,10 @@ impl Organelle for CanonOrganelle {
                 };
                 Ok(serde_json::json!({"verdict": verdict, "detail": report.detail}))
             }
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            ))),
         }
     }
 }

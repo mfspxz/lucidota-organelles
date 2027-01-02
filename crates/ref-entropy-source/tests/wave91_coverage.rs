@@ -46,11 +46,10 @@ fn len_error_classes_are_distinct() {
     // floats included), masking which contract was violated.
     let e = call("fill", json!({})).unwrap_err();
     assert!(e.message.contains("missing"), "{}", e.message);
-    for input in [
-        json!({"len": "32"}),
-        json!({"len": true}),
-        json!({"len": null}),
-    ] {
+    // Wave160: null is its own class, not "integer".
+    let e = call("fill", json!({"len": null})).unwrap_err();
+    assert!(e.message.contains("null"), "{}", e.message);
+    for input in [json!({"len": "32"}), json!({"len": true})] {
         let e = call("fill", input.clone()).unwrap_err();
         assert!(e.message.contains("integer"), "{input} -> {}", e.message);
     }

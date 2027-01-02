@@ -78,11 +78,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const MAX_GRANT_TTL_MS: u64 = 86_400_000;
 const MAX_RECEIPTS: usize = 10_000;
 fn is_invisible_format(c: char) -> bool {
+    // Wave160: full extended set (U+2028/2029, U+2065, U+2800, U+E0001).
     matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
         | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
-        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn shape(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
 }
 fn canonical_id(s: &str) -> bool {
     !s.is_empty()
@@ -104,7 +115,7 @@ fn bounded(s: &str) -> String {
         })
         .collect();
     if s.chars().count() > 64 {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
 }
@@ -724,8 +735,9 @@ fn validate_request(req: &HttpsRequest) -> Result<(), BrokerError> {
                 k.to_ascii_lowercase().as_str(),
                 "host" | "content-length" | "transfer-encoding" | "connection"
             )
-            || v.len() > 8192
-            || v.chars().any(|c| c.is_control() || c == '\u{7f}')
+            || v.chars().count() > 8192
+            || v.chars()
+                .any(|c| c.is_control() || c == '\u{7f}' || is_invisible_format(c))
         {
             return Err(bad("request header is not a safe header"));
         }
@@ -1115,9 +1127,10 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
     ) -> Result<(bool, BrokerReceipt), BrokerError> {
         Self::check_caller(caller)?;
         reference.validate()?;
-        if presented.len() > 8192 {
+        if presented.len() > 32_768 {
+            // Wave160: 8192 chars worst-case bytes
             return Err(BrokerError::InvalidRequest(
-                "presented value exceeds 8192 bytes".into(),
+                "presented value exceeds 8192 chars".into(),
             ));
         }
         let resolved = self.backend.resolve(reference).inspect_err(|_e| {
@@ -1258,7 +1271,7 @@ fn manifest() -> OrganelleManifest {
             Contract {
                 op: "execute".to_string(),
                 description:
-                    "perform one HTTP request authenticated by the named credential ref; returns status/body and the broker receipt, never the value"
+                    "perform one HTTP request authenticated by the named credential ref; returns status/body and the broker receipt, never the value; strict invisible/missing-null-mistyped handling"
                         .to_string(),
                 input_schema: request_props(execute_props),
                 mutation_class: Some(MutationClass::ExternalEffect),
@@ -1267,7 +1280,7 @@ fn manifest() -> OrganelleManifest {
             Contract {
                 op: "grant".to_string(),
                 description:
-                    "mint a scoped short-lived capability handle for a credential ref (scope_hosts + ttl_secs, optional max_uses)"
+                    "mint a scoped short-lived capability handle for a credential ref (scope_hosts + ttl_secs, optional max_uses); strict invisible/missing-null-mistyped handling"
                         .to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "additionalProperties": false,
@@ -1285,7 +1298,7 @@ fn manifest() -> OrganelleManifest {
             Contract {
                 op: "redeem".to_string(),
                 description:
-                    "perform one HTTP request under a grant handle (handle scope/expiry/uses enforced)"
+                    "perform one HTTP request under a grant handle (handle scope/expiry/uses enforced); strict invisible/missing-null-mistyped handling"
                         .to_string(),
                 input_schema: request_props({
                     let mut m = serde_json::Map::new();
@@ -1297,7 +1310,7 @@ fn manifest() -> OrganelleManifest {
             },
             Contract {
                 op: "revoke".to_string(),
-                description: "kill a grant handle before its expiry".to_string(),
+                description: "kill a grant handle before its expiry; strict invisible/missing-null-mistyped handling".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "additionalProperties": false,
                     "required": ["handle"],
@@ -1311,7 +1324,7 @@ fn manifest() -> OrganelleManifest {
             Contract {
                 op: "verify".to_string(),
                 description:
-                    "check a presented value against the stored credential for a ref; answers match/no_match, never returns the stored value"
+                    "check a presented value against the stored credential for a ref; answers match/no_match, never returns the stored value; strict invisible/missing-null-mistyped handling"
                         .to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "additionalProperties": false,
@@ -1327,7 +1340,7 @@ fn manifest() -> OrganelleManifest {
             Contract {
                 op: "receipts".to_string(),
                 description:
-                    "recent broker receipts (caller, ref, operation, outcome, time — never values)"
+                    "recent broker receipts (caller, ref, operation, outcome, time — never values); strict invisible/missing-null-mistyped handling"
                         .to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "additionalProperties": false,
@@ -1335,7 +1348,7 @@ fn manifest() -> OrganelleManifest {
                         "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
                     }
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
@@ -1383,14 +1396,17 @@ pub fn organelle() -> std::sync::Arc<dyn Organelle> {
 
 #[cfg(feature = "organelle")]
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
-    let obj = input
-        .as_object()
-        .ok_or_else(|| OrganelleError::new("rejected", "input must be an object"))?;
-    for k in obj.keys() {
+    let obj = input.as_object().ok_or_else(|| {
+        OrganelleError::new(
+            "rejected",
+            format!("input must be an object, got {}", shape(input)),
+        )
+    })?;
+    for (k, v) in obj {
         if !allowed.contains(&k.as_str()) {
             return Err(OrganelleError::new(
                 "rejected",
-                format!("unknown field {:?}", bounded(k)),
+                format!("unknown field {:?} (value: {})", bounded(k), shape(v)),
             ));
         }
     }
@@ -1400,18 +1416,43 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
 #[cfg(feature = "organelle")]
 fn parse_ref(input: &Value) -> Result<CredentialRef, OrganelleError> {
     // Wave90: mistyped/unknown ref fields were silently defaulted.
-    let r = input
-        .get("ref")
-        .ok_or_else(|| OrganelleError::new("rejected", "ref required"))?;
+    let r = match input.get("ref") {
+        None => return Err(OrganelleError::new("rejected", "ref missing (required)")),
+        Some(Value::Null) => return Err(OrganelleError::new("rejected", "ref must not be null")),
+        Some(v) => v,
+    };
     check_fields(r, &["name", "scope"])?;
-    let name = r["name"]
-        .as_str()
-        .ok_or_else(|| OrganelleError::new("rejected", "ref.name required string"))?;
+    let name = match r.get("name") {
+        None => {
+            return Err(OrganelleError::new(
+                "rejected",
+                "ref.name missing (required)",
+            ))
+        }
+        Some(Value::Null) => {
+            return Err(OrganelleError::new("rejected", "ref.name must not be null"))
+        }
+        Some(v) => v.as_str().ok_or_else(|| {
+            OrganelleError::new(
+                "rejected",
+                format!("ref.name must be a string, got {}", shape(v)),
+            )
+        })?,
+    };
     let scope = match r.get("scope") {
         None => "default",
-        Some(v) => v
-            .as_str()
-            .ok_or_else(|| OrganelleError::new("rejected", "ref.scope must be a string"))?,
+        Some(Value::Null) => {
+            return Err(OrganelleError::new(
+                "rejected",
+                "ref.scope must not be null",
+            ))
+        }
+        Some(v) => v.as_str().ok_or_else(|| {
+            OrganelleError::new(
+                "rejected",
+                format!("ref.scope must be a string, got {}", shape(v)),
+            )
+        })?,
     };
     CredentialRef::new(name, scope).map_err(|e| OrganelleError::new("rejected", e.to_string()))
 }
@@ -1420,6 +1461,10 @@ fn parse_ref(input: &Value) -> Result<CredentialRef, OrganelleError> {
 fn opt_int(input: &Value, key: &str, lo: u64, hi: u64) -> Result<Option<u64>, OrganelleError> {
     match input.get(key) {
         None => Ok(None),
+        Some(Value::Null) => Err(OrganelleError::new(
+            "rejected",
+            format!("{key} must not be null"),
+        )),
         Some(v) => {
             // Wave124: JSON-schema integer accepts integral floats.
             let n = v
@@ -1430,7 +1475,10 @@ fn opt_int(input: &Value, key: &str, lo: u64, hi: u64) -> Result<Option<u64>, Or
                         .map(|f| f as u64)
                 })
                 .ok_or_else(|| {
-                    OrganelleError::new("rejected", format!("{key} must be an integer"))
+                    OrganelleError::new(
+                        "rejected",
+                        format!("{key} must be an integer, got {}", shape(v)),
+                    )
                 })?;
             if n < lo || n > hi {
                 return Err(OrganelleError::new(
@@ -1446,14 +1494,28 @@ fn opt_int(input: &Value, key: &str, lo: u64, hi: u64) -> Result<Option<u64>, Or
 #[cfg(feature = "organelle")]
 fn parse_request(input: &Value) -> Result<HttpsRequest, OrganelleError> {
     use ref_https_transport::Method;
-    let url = input["url"]
-        .as_str()
-        .filter(|u| {
-            u.len() >= 8
-                && u.len() <= 8192
-                && !u.chars().any(|c| c.is_control() || c == ' ' || c == '\\')
-        })
-        .ok_or_else(|| OrganelleError::new("rejected", "url required, canonical, <=8192"))?;
+    let url = match input.get("url") {
+        None => return Err(OrganelleError::new("rejected", "url missing (required)")),
+        Some(Value::Null) => return Err(OrganelleError::new("rejected", "url must not be null")),
+        Some(v) => v
+            .as_str()
+            .filter(|u| {
+                u.chars().count() >= 8
+                    && u.chars().count() <= 8192
+                    && !u
+                        .chars()
+                        .any(|c| c.is_control() || c == ' ' || c == '\\' || is_invisible_format(c))
+            })
+            .ok_or_else(|| {
+                OrganelleError::new(
+                    "rejected",
+                    format!(
+                        "url must be canonical string <=8192 chars, got {}",
+                        shape(v)
+                    ),
+                )
+            })?,
+    };
     let method = match input.get("method") {
         None => Method::Get,
         Some(v) => match v.as_str() {
@@ -1485,7 +1547,12 @@ fn parse_request(input: &Value) -> Result<HttpsRequest, OrganelleError> {
         for (k, v) in obj {
             let v = v
                 .as_str()
-                .filter(|v| v.len() <= 8192 && !v.chars().any(|c| c.is_control() || c == '\u{7f}'))
+                .filter(|v| {
+                    v.chars().count() <= 8192
+                        && !v
+                            .chars()
+                            .any(|c| c.is_control() || c == '\u{7f}' || is_invisible_format(c))
+                })
                 .ok_or_else(|| {
                     OrganelleError::new("rejected", "header values must be bounded strings")
                 })?;
@@ -1496,10 +1563,13 @@ fn parse_request(input: &Value) -> Result<HttpsRequest, OrganelleError> {
         }
     }
     if let Some(b) = input.get("body_text") {
+        // Wave160: schema maxLength counts characters, not bytes.
         let text = b
             .as_str()
-            .filter(|t| t.len() <= 1_000_000)
-            .ok_or_else(|| OrganelleError::new("rejected", "body_text must be a string <=1MB"))?;
+            .filter(|t| t.chars().count() <= 1_000_000)
+            .ok_or_else(|| {
+                OrganelleError::new("rejected", "body_text must be a string <=1000000 chars")
+            })?;
         req.body = Some(text.as_bytes().to_vec());
     }
     if let Some(ms) = opt_int(input, "timeout_ms", 1, 300_000)? {
@@ -1575,9 +1645,26 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
             "grant" => {
                 check_fields(&input, &["ref", "scope_hosts", "ttl_secs", "max_uses"])?;
                 let reference = parse_ref(&input)?;
-                let scope_arr = input["scope_hosts"]
-                    .as_array()
-                    .ok_or_else(|| OrganelleError::new("rejected", "scope_hosts array required"))?;
+                let scope_arr = match input.get("scope_hosts") {
+                    None => {
+                        return Err(OrganelleError::new(
+                            "rejected",
+                            "scope_hosts missing (required)",
+                        ))
+                    }
+                    Some(Value::Null) => {
+                        return Err(OrganelleError::new(
+                            "rejected",
+                            "scope_hosts must not be null",
+                        ))
+                    }
+                    Some(v) => v.as_array().ok_or_else(|| {
+                        OrganelleError::new(
+                            "rejected",
+                            format!("scope_hosts must be an array, got {}", shape(v)),
+                        )
+                    })?,
+                };
                 let mut scope_hosts: Vec<String> = Vec::new();
                 for v in scope_arr {
                     scope_hosts.push(
@@ -1585,14 +1672,18 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
                             .ok_or_else(|| {
                                 OrganelleError::new(
                                     "rejected",
-                                    "scope_hosts entries must be strings",
+                                    format!(
+                                        "scope_hosts entries must be strings, got {}",
+                                        shape(v)
+                                    ),
                                 )
                             })?
                             .to_string(),
                     );
                 }
-                let ttl_secs = opt_int(&input, "ttl_secs", 1, 86_400)?
-                    .ok_or_else(|| OrganelleError::new("rejected", "ttl_secs required"))?;
+                let ttl_secs = opt_int(&input, "ttl_secs", 1, 86_400)?.ok_or_else(|| {
+                    OrganelleError::new("rejected", "ttl_secs missing (required)")
+                })?;
                 let max_uses = opt_int(&input, "max_uses", 1, u32::MAX as u64)?.map(|n| n as u32);
                 let (handle, receipt) = self
                     .broker
@@ -1623,12 +1714,23 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
                         "allow_http",
                     ],
                 )?;
-                let handle = input["handle"]
-                    .as_str()
-                    .filter(|h| (8..=256).contains(&h.len()))
-                    .ok_or_else(|| {
-                        OrganelleError::new("rejected", "handle required string 8..=256")
-                    })?;
+                let handle = match input.get("handle") {
+                    None => {
+                        return Err(OrganelleError::new("rejected", "handle missing (required)"))
+                    }
+                    Some(Value::Null) => {
+                        return Err(OrganelleError::new("rejected", "handle must not be null"))
+                    }
+                    Some(v) => v
+                        .as_str()
+                        .filter(|h| (8..=256).contains(&h.chars().count()))
+                        .ok_or_else(|| {
+                            OrganelleError::new(
+                                "rejected",
+                                format!("handle must be a string 8..=256 chars, got {}", shape(v)),
+                            )
+                        })?,
+                };
                 let req = parse_request(&input)?;
                 host.approve_egress(&req.url)?;
                 let (resp, receipt) = self.broker.redeem_http(caller, handle, req).map_err(fail)?;
@@ -1636,12 +1738,23 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
             }
             "revoke" => {
                 check_fields(&input, &["handle"])?;
-                let handle = input["handle"]
-                    .as_str()
-                    .filter(|h| (8..=256).contains(&h.len()))
-                    .ok_or_else(|| {
-                        OrganelleError::new("rejected", "handle required string 8..=256")
-                    })?;
+                let handle = match input.get("handle") {
+                    None => {
+                        return Err(OrganelleError::new("rejected", "handle missing (required)"))
+                    }
+                    Some(Value::Null) => {
+                        return Err(OrganelleError::new("rejected", "handle must not be null"))
+                    }
+                    Some(v) => v
+                        .as_str()
+                        .filter(|h| (8..=256).contains(&h.chars().count()))
+                        .ok_or_else(|| {
+                            OrganelleError::new(
+                                "rejected",
+                                format!("handle must be a string 8..=256 chars, got {}", shape(v)),
+                            )
+                        })?,
+                };
                 let receipt = self.broker.revoke_grant(caller, handle).map_err(fail)?;
                 Ok(serde_json::json!({
                     "revoked": true,
@@ -1651,12 +1764,32 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
             "verify" => {
                 check_fields(&input, &["ref", "presented"])?;
                 let reference = parse_ref(&input)?;
-                let presented = input["presented"]
-                    .as_str()
-                    .filter(|p| p.len() <= 8192)
-                    .ok_or_else(|| {
-                        OrganelleError::new("rejected", "presented required string <=8192")
-                    })?;
+                let presented = match input.get("presented") {
+                    None => {
+                        return Err(OrganelleError::new(
+                            "rejected",
+                            "presented missing (required)",
+                        ))
+                    }
+                    Some(Value::Null) => {
+                        return Err(OrganelleError::new(
+                            "rejected",
+                            "presented must not be null",
+                        ))
+                    }
+                    Some(v) => v
+                        .as_str()
+                        .filter(|p| p.chars().count() <= 8192)
+                        .ok_or_else(|| {
+                            OrganelleError::new(
+                                "rejected",
+                                format!(
+                                    "presented must be a string <=8192 chars, got {}",
+                                    shape(v)
+                                ),
+                            )
+                        })?,
+                };
                 let (matched, receipt) = self
                     .broker
                     .verify_presentation(caller, &reference, presented.as_bytes())

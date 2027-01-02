@@ -8,7 +8,7 @@
   "codon": "ag",
   "contracts": [
     {
-      "description": "V_day = rides*fare - costs",
+      "description": "V_day = rides*fare - costs; strict invisible/missing-null-mistyped handling",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -57,10 +57,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "base_viability"
     },
     {
-      "description": "Score = sum(w_i*x_i)",
+      "description": "Score = sum(w_i*x_i); strict invisible/missing-null-mistyped handling",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -123,10 +124,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "tour_score"
     },
     {
-      "description": "R = L*S*E, R_mitigated, band",
+      "description": "R = L*S*E, R_mitigated, band; strict invisible/missing-null-mistyped handling",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -177,10 +179,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "risk"
     },
     {
-      "description": "EV capped accumulation + cap check",
+      "description": "EV capped accumulation + cap check; strict invisible/missing-null-mistyped handling",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -232,10 +235,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "accumulation"
     },
     {
-      "description": "Val arithmetic with unknown propagation",
+      "description": "Val arithmetic with unknown propagation; strict invisible/missing-null-mistyped handling",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -263,16 +267,18 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "val_op"
     },
     {
-      "description": "Machine-readable formula contracts",
+      "description": "Machine-readable formula contracts; strict invisible/missing-null-mistyped handling",
       "input_schema": {
         "additionalProperties": false,
         "properties": {},
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "contracts"
     }
   ],

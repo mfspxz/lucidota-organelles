@@ -41,11 +41,13 @@ fn bounded(s: &str) -> String {
         .chars()
         .take(64)
         .map(|c| {
-            if c.is_control() || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
-                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}') {
+            if c.is_control()
+                || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                    | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                    | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+            {
                 '?'
             } else {
                 c
@@ -53,7 +55,7 @@ fn bounded(s: &str) -> String {
         })
         .collect();
     if s.chars().nth(64).is_some() {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
 }
@@ -89,11 +91,11 @@ fn manifest() -> OrganelleManifest {
         name: "entropy-source".to_string(),
         codon: "es".to_string(),
         version: "1.0.0".to_string(),
-        description: "reference host-entropy organelle (WebCrypto on WASM; /dev/urandom on Unix)"
+        description: "reference host-entropy organelle (WebCrypto on WASM; /dev/urandom on Unix); strict invisible/missing-null-mistyped handling"
             .to_string(),
         contracts: vec![Contract {
             op: "fill".to_string(),
-            description: "fill a caller-sized buffer from the host CSPRNG; returns hex".to_string(),
+            description: "fill a caller-sized buffer from the host CSPRNG; returns hex; strict invisible/missing-null-mistyped handling".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["len"],
@@ -220,20 +222,36 @@ impl Organelle for EntropySource {
                 // Wave91: non-object input fell through to a misleading
                 // len error; missing/mistyped/out-of-range len all
                 // collapsed into one message.
+                fn shape(v: &Value) -> &'static str {
+                    match v {
+                        Value::Null => "null",
+                        Value::Bool(_) => "boolean",
+                        Value::Number(_) => "number",
+                        Value::String(_) => "string",
+                        Value::Array(_) => "array",
+                        Value::Object(_) => "object",
+                    }
+                }
                 let Some(obj) = input.as_object() else {
-                    return Err(OrganelleError::new("rejected", "input must be an object"));
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("input must be an object, got {}", shape(&input)),
+                    ));
                 };
-                for k in obj.keys() {
+                for (k, v) in obj {
                     if k != "len" {
                         return Err(OrganelleError::new(
                             "rejected",
-                            format!("unknown field \"{}\"", bounded(k)),
+                            format!("unknown field \"{}\" (value: {})", bounded(k), shape(v)),
                         ));
                     }
                 }
                 let Some(len_value) = obj.get("len") else {
-                    return Err(OrganelleError::new("rejected", "missing field \"len\""));
+                    return Err(OrganelleError::new("rejected", "len missing (required)"));
                 };
+                if len_value.is_null() {
+                    return Err(OrganelleError::new("rejected", "len must not be null"));
+                }
                 let len = match len_value {
                     v if v.as_u64().is_some() => v.as_u64().unwrap(),
                     v => match v.as_f64() {
@@ -255,7 +273,10 @@ impl Organelle for EntropySource {
                             ));
                         }
                         None => {
-                            return Err(OrganelleError::new("rejected", "len must be an integer"));
+                            return Err(OrganelleError::new(
+                                "rejected",
+                                format!("len must be an integer, got {}", shape(len_value)),
+                            ));
                         }
                     },
                 };

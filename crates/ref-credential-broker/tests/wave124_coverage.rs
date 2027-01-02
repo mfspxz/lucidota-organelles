@@ -205,7 +205,7 @@ fn defect_organelle_schema_handler_parity() {
     input[format!("admin\u{202e}{}", "x".repeat(200))] = json!(true);
     let e = call("receipts", input).unwrap_err();
     assert!(
-        !e.message.contains('\u{202e}') && e.message.contains("..."),
+        !e.message.contains('\u{202e}') && e.message.contains('\u{2026}'),
         "{:?}",
         e.message
     );

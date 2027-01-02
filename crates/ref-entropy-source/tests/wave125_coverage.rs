@@ -59,7 +59,7 @@ fn defect_echo_extended_invisible_and_marker() {
         e.message
     );
     assert!(
-        e.message.contains("..."),
+        e.message.contains('\u{2026}'),
         "truncation unmarked: {:?}",
         e.message
     );
@@ -68,7 +68,7 @@ fn defect_echo_extended_invisible_and_marker() {
     input.insert(format!("seed\u{e0001}{}", "y".repeat(5000)), json!(2));
     let e = call("fill", Value::Object(input)).unwrap_err();
     assert!(
-        !e.message.contains('\u{e0001}') && e.message.contains("..."),
+        !e.message.contains('\u{e0001}') && e.message.contains('\u{2026}'),
         "{:?}",
         e.message
     );

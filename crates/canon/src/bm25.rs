@@ -14,9 +14,29 @@ use std::collections::HashMap;
 pub const K1: f64 = 1.2;
 pub const B: f64 = 0.75;
 
-/// Lowercase alphanumeric tokenization.
+/// Lowercase alphanumeric tokenization. Wave160: extended invisibles
+/// are deleted (not separators — dig<U+2800>est is one rendered word)
+/// and fullwidth ASCII folds, so lookalike spellings match the term.
 pub fn tokenize(s: &str) -> Vec<String> {
-    s.to_lowercase()
+    let cleaned: String = s
+        .chars()
+        .filter_map(|c| {
+            if matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+            {
+                None
+            } else if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+                char::from_u32(c as u32 - 0xfee0)
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+    cleaned
+        .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .map(|t| t.to_string())

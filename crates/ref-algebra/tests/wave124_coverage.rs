@@ -97,7 +97,7 @@ fn defect_provenance_detail_chars_and_controls() {
     input[format!("admin\u{202e}{}", "x".repeat(200))] = json!(true);
     let e = handle_op("val_op", &input).unwrap_err();
     assert!(
-        !e.message.contains('\u{202e}') && e.message.contains("..."),
+        !e.message.contains('\u{202e}') && e.message.contains('\u{2026}'),
         "{:?}",
         e.message
     );
