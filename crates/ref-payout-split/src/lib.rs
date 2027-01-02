@@ -45,25 +45,29 @@ use std::marker::PhantomData;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PartyId(String);
 
+/// Wave157: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 pub(crate) fn invisible(c: char) -> bool {
-    // Wave122: canonical invisible/bidi lookalike set (wave121 set
-    // plus bidi isolates U+2066..=U+2069).
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-                | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
-pub(crate) fn bounded(s: &str) -> String {
+pub(crate) fn echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
-    if s.chars().nth(64).is_some() {
-        out.push_str("...");
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
     }
     out
 }
@@ -231,14 +235,14 @@ impl fmt::Display for SplitError {
             }
             SplitError::EmptyTable => write!(f, "split table must not be empty"),
             SplitError::DuplicateParty(p) => {
-                write!(f, "duplicate party in table: {}", bounded(p.as_str()))
+                write!(f, "duplicate party in table: {}", echo(p.as_str()))
             }
             SplitError::ZeroTotalWeight => write!(f, "split table total weight is zero"),
             SplitError::RemainderPartyNotInTable(p) => {
                 write!(
                     f,
                     "remainder party not in split table: {}",
-                    bounded(p.as_str())
+                    echo(p.as_str())
                 )
             }
             SplitError::RealEntryRefused => write!(
@@ -541,6 +545,70 @@ impl<M: PayoutMode> SplitLedger<M> {
 pub mod jsonl {
     use super::*;
     use serde::{Deserialize, Serialize};
+    use serde_json::Value;
+    /// Wave157 (jsonl): duplicate object keys were silently last-wins in
+    /// serde_json::Value parsing; reject them at any depth.
+    struct StrictValue(serde_json::Value);
+    impl<'de> serde::Deserialize<'de> for StrictValue {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = StrictValue;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("any JSON value without duplicate object keys")
+                }
+                fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<StrictValue, E> {
+                    Ok(StrictValue(serde_json::Value::Bool(v)))
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<StrictValue, E> {
+                    Ok(StrictValue(serde_json::json!(v)))
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<StrictValue, E> {
+                    Ok(StrictValue(serde_json::json!(v)))
+                }
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<StrictValue, E> {
+                    serde_json::Number::from_f64(v)
+                        .map(|n| StrictValue(serde_json::Value::Number(n)))
+                        .ok_or_else(|| E::custom("non-finite number"))
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<StrictValue, E> {
+                    Ok(StrictValue(serde_json::Value::String(v.to_string())))
+                }
+                fn visit_string<E: serde::de::Error>(self, v: String) -> Result<StrictValue, E> {
+                    Ok(StrictValue(serde_json::Value::String(v)))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<StrictValue, E> {
+                    Ok(StrictValue(serde_json::Value::Null))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<StrictValue, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(StrictValue(v)) = seq.next_element()? {
+                        out.push(v);
+                    }
+                    Ok(StrictValue(serde_json::Value::Array(out)))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<StrictValue, A::Error> {
+                    let mut out = serde_json::Map::new();
+                    while let Some((k, StrictValue(v))) = map.next_entry::<String, StrictValue>()? {
+                        if out.insert(k, v).is_some() {
+                            return Err(serde::de::Error::custom("duplicate JSON object key"));
+                        }
+                    }
+                    Ok(StrictValue(serde_json::Value::Object(out)))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
 
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -595,7 +663,7 @@ pub mod jsonl {
                     other => {
                         return Err(SplitError::BadRecord(format!(
                             "unknown tie_break: {}",
-                            bounded(other.unwrap_or("<missing>"))
+                            echo(other.unwrap_or("<missing>"))
                         )))
                     }
                 };
@@ -617,7 +685,7 @@ pub mod jsonl {
             }
             other => Err(SplitError::BadRecord(format!(
                 "unknown rule kind: {}",
-                bounded(other)
+                echo(other)
             ))),
         }
     }
@@ -713,8 +781,42 @@ pub mod jsonl {
         pub fn from_json(line: &str) -> Result<SplitEntry<M>, SplitError> {
             // Wave122: bound the serde echo (unknown field names
             // are reflected whole by serde error messages).
-            let rec: EntryRecord = serde_json::from_str(line)
-                .map_err(|e| SplitError::BadRecord(bounded(&e.to_string())))?;
+            // Wave157: duplicate keys refused at any depth, and
+            // missing memo / rule tie_break+party fields refused —
+            // serde Option fields silently defaulted a truncated
+            // record into a verifying entry.
+            let value: Value = serde_json::from_str::<StrictValue>(line)
+                .map(|StrictValue(v)| v)
+                .map_err(|e| SplitError::BadRecord(echo(&e.to_string())))?;
+            let obj = value
+                .as_object()
+                .ok_or_else(|| SplitError::BadRecord("entry must be an object".into()))?;
+            for key in [
+                "seq",
+                "gross_cents",
+                "table",
+                "rule",
+                "parts",
+                "memo",
+                "is_simulated",
+            ] {
+                if !obj.contains_key(key) {
+                    return Err(SplitError::BadRecord(format!(
+                        "entry: missing required field {key}"
+                    )));
+                }
+            }
+            if let Some(rule) = obj.get("rule").and_then(|r| r.as_object()) {
+                for key in ["kind", "tie_break", "party"] {
+                    if !rule.contains_key(key) {
+                        return Err(SplitError::BadRecord(format!(
+                            "rule: missing required field {key}"
+                        )));
+                    }
+                }
+            }
+            let rec: EntryRecord = serde_json::from_value(value)
+                .map_err(|e| SplitError::BadRecord(echo(&e.to_string())))?;
             Self::from_record(rec)
         }
     }
@@ -807,11 +909,11 @@ mod surface {
                     "type": "object", "required": ["kind"], "additionalProperties": false,
                     "properties": {
                         "kind": {"enum": ["largest_remainder", "entire_remainder_to"]},
-                        "tie_break": {"enum": ["earliest_in_table", "lowest_party_id", null]},
-                        "party": {"maxLength": 4096}
+                        "tie_break": {"enum": ["earliest_in_table", "lowest_party_id"]},
+                        "party": {"type": "string", "maxLength": 4096}
                     }
                 },
-                "memo": {"maxLength": 100000}
+                "memo": {"type": "string", "maxLength": 100000}
             }
         });
         OrganelleManifest {
@@ -819,7 +921,7 @@ mod surface {
             name: "payout-split".to_string(),
             codon: "ps".to_string(),
             version: "1.0.0".to_string(),
-            description: "integer-cent payout split + append-only split ledger; simulated mode only (real payouts refused by construction)".to_string(),
+            description: "integer-cent payout split + append-only split ledger; simulated mode only (real payouts refused by construction); strict input: missing/null/mistyped fields named by shape, extended invisible characters rejected in party identities and masked in error echoes".to_string(),
             contracts: vec![
                 Contract {
                     op: "split".to_string(),
@@ -888,15 +990,33 @@ mod surface {
         OrganelleError::new("rejected", e.to_string())
     }
 
+    fn shape(v: &Value) -> &'static str {
+        match v {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        }
+    }
+    fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+        input.get(key).ok_or_else(|| {
+            OrganelleError::new("rejected", format!("{key}: missing required field"))
+        })
+    }
     fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
-        let obj = input
-            .as_object()
-            .ok_or_else(|| OrganelleError::new("rejected", "input must be an object"))?;
+        let obj = input.as_object().ok_or_else(|| {
+            OrganelleError::new(
+                "rejected",
+                format!("input must be an object, got {}", shape(input)),
+            )
+        })?;
         for k in obj.keys() {
             if !allowed.contains(&k.as_str()) {
                 return Err(OrganelleError::new(
                     "rejected",
-                    format!("unknown field \"{}\"", bounded(k)),
+                    format!("unknown field \"{}\"", echo(k)),
                 ));
             }
         }
@@ -904,9 +1024,15 @@ mod surface {
     }
 
     fn parse_table(input: &Value) -> Result<SplitTable, OrganelleError> {
-        let arr = input["table"]
-            .as_array()
-            .ok_or_else(|| OrganelleError::new("rejected", "table must be an array"))?;
+        // Wave157: missing vs null vs mistyped named distinctly,
+        // with the table index.
+        let table = field(input, "table")?;
+        let arr = table.as_array().ok_or_else(|| {
+            OrganelleError::new(
+                "rejected",
+                format!("table must be an array, got {}", shape(table)),
+            )
+        })?;
         if arr.len() > MAX_TABLE_ENTRIES {
             return Err(OrganelleError::new(
                 "rejected",
@@ -914,13 +1040,30 @@ mod surface {
             ));
         }
         let mut entries = Vec::with_capacity(arr.len());
-        for item in arr {
+        for (i, item) in arr.iter().enumerate() {
+            if !item.is_object() {
+                return Err(OrganelleError::new(
+                    "rejected",
+                    format!("table[{i}] must be an object, got {}", shape(item)),
+                ));
+            }
             check_fields(item, &["party", "weight"])?;
-            let party = item["party"].as_str().ok_or_else(|| {
-                OrganelleError::new("rejected", "table entry party must be a string")
+            let party_v = field(item, "party")?;
+            let party = party_v.as_str().ok_or_else(|| {
+                OrganelleError::new(
+                    "rejected",
+                    format!("table[{i}] party must be a string, got {}", shape(party_v)),
+                )
             })?;
-            let weight = item["weight"].as_u64().ok_or_else(|| {
-                OrganelleError::new("rejected", "table entry weight must be a u64")
+            let weight_v = field(item, "weight")?;
+            let weight = weight_v.as_u64().ok_or_else(|| {
+                OrganelleError::new(
+                    "rejected",
+                    format!(
+                        "table[{i}] weight must be a non-negative integer, got {}",
+                        shape(weight_v)
+                    ),
+                )
             })?;
             entries.push((PartyId::new(party).map_err(rejected)?, weight));
         }
@@ -928,10 +1071,52 @@ mod surface {
     }
 
     fn parse_rule(input: &Value) -> Result<RemainderRule, OrganelleError> {
+        // Wave157: missing vs null vs mistyped rule fields named
+        // distinctly before serde (present-null tie_break/party
+        // refused on the split surface; the recorded-entry form
+        // keeps its canonical nulls).
+        let rule = field(input, "rule")?;
+        let obj = rule.as_object().ok_or_else(|| {
+            OrganelleError::new(
+                "rejected",
+                format!("rule must be an object, got {}", shape(rule)),
+            )
+        })?;
+        for k in obj.keys() {
+            if !matches!(k.as_str(), "kind" | "tie_break" | "party") {
+                return Err(OrganelleError::new(
+                    "rejected",
+                    format!("unknown field \"{}\" in rule", echo(k)),
+                ));
+            }
+        }
+        let kind = field(rule, "kind")?;
+        if !kind.is_string() {
+            return Err(OrganelleError::new(
+                "rejected",
+                format!("rule kind must be a string, got {}", shape(kind)),
+            ));
+        }
+        for key in ["tie_break", "party"] {
+            if let Some(v) = rule.get(key) {
+                if !v.is_string() {
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("rule {key} must be a string, got {}", shape(v)),
+                    ));
+                }
+            }
+        }
         // Wave122: serde errors echo unknown field names whole;
-        // bound the echo like every other error path here.
-        let rec: RuleRecord = serde_json::from_value(input["rule"].clone()).map_err(|e| {
-            OrganelleError::new("rejected", format!("rule: {}", bounded(&e.to_string())))
+        // bound the echo like every other error path here. The
+        // record form carries both optional fields explicitly.
+        let mut rec_value = rule.clone();
+        if let Some(o) = rec_value.as_object_mut() {
+            o.entry("tie_break".to_string()).or_insert(Value::Null);
+            o.entry("party".to_string()).or_insert(Value::Null);
+        }
+        let rec: RuleRecord = serde_json::from_value(rec_value).map_err(|e| {
+            OrganelleError::new("rejected", format!("rule: {}", echo(&e.to_string())))
         })?;
         rule_from_record(&rec).map_err(rejected)
     }
@@ -951,17 +1136,28 @@ mod surface {
             match op {
                 "split" => {
                     check_fields(&input, &["gross_cents", "table", "rule", "memo"])?;
-                    let gross = input["gross_cents"].as_u64().ok_or_else(|| {
-                        OrganelleError::new("rejected", "gross_cents must be a u64")
+                    let gross_v = field(&input, "gross_cents")?;
+                    let gross = gross_v.as_u64().ok_or_else(|| {
+                        OrganelleError::new(
+                            "rejected",
+                            format!(
+                                "gross_cents must be a non-negative integer, got {}",
+                                shape(gross_v)
+                            ),
+                        )
                     })?;
                     let table = parse_table(&input)?;
                     let rule = parse_rule(&input)?;
                     // Wave88: mistyped memo was silently dropped.
+                    // Wave157: present-null memo named, not dropped.
                     let memo = match input.get("memo") {
-                        None | Some(Value::Null) => None,
+                        None => None,
                         Some(Value::String(s)) => Some(s.clone()),
-                        Some(_) => {
-                            return Err(OrganelleError::new("rejected", "memo must be a string"))
+                        Some(v) => {
+                            return Err(OrganelleError::new(
+                                "rejected",
+                                format!("memo must be a string, got {}", shape(v)),
+                            ))
                         }
                     };
                     let mut ledger = SplitLedger::<Simulated>::new();
@@ -977,11 +1173,18 @@ mod surface {
                 }
                 "verify_entry" => {
                     check_fields(&input, &["entry"])?;
-                    let rec: super::EntryRecord = serde_json::from_value(input["entry"].clone())
-                        .map_err(|e| {
+                    let entry_v = field(&input, "entry")?;
+                    if !entry_v.is_object() {
+                        return Err(OrganelleError::new(
+                            "rejected",
+                            format!("entry must be an object, got {}", shape(entry_v)),
+                        ));
+                    }
+                    let rec: super::EntryRecord =
+                        serde_json::from_value(entry_v.clone()).map_err(|e| {
                             OrganelleError::new(
                                 "rejected",
-                                format!("entry: {}", bounded(&e.to_string())),
+                                format!("entry: {}", echo(&e.to_string())),
                             )
                         })?;
                     let entry = SplitEntry::<Simulated>::from_record(rec).map_err(rejected)?;
@@ -995,7 +1198,7 @@ mod surface {
                 }
                 other => Err(OrganelleError::not_found(format!(
                     "unknown op {}",
-                    bounded(other)
+                    echo(other)
                 ))),
             }
         }

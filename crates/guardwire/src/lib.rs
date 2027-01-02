@@ -58,6 +58,233 @@ fn effect(s: &str) -> packet::Effect {
         _ => packet::Effect::Read,
     }
 }
+
+/// Wave157: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through step-detail echoes; truncation is
+/// marked with U+2026.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Mask invisibles in a whole step detail without truncating it.
+fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if invisible(c) && c != '\n' && c != '\t' {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Wave157 admission shape validation. Absent fields keep their
+/// documented fixture defaults, but a PRESENT field with the wrong
+/// shape — or an unknown enum spelling — previously defaulted
+/// silently: a numeric host_secret fell back to the known "demo"
+/// secret, mistyped state.patches dropped constraint patches,
+/// effect "Destructve" minted a Read packet for a file write, and
+/// max_attempts cast u64->u32 so 4294967296 wrapped to 0. Present
+/// mistyped/null/unknown-enum fields now refuse the run at
+/// admission, naming the field and the actual shape. (resources
+/// allow/protect and claim provenance keep their existing
+/// fail-closed step verdicts and are not re-judged here.)
+fn validate_scenario(sc: &Value) -> Result<(), String> {
+    let obj = sc
+        .as_object()
+        .ok_or_else(|| format!("scenario must be an object, got {}", shape(sc)))?;
+    fn opt_str(obj: &Map<String, Value>, key: &str, path: &str) -> Result<(), String> {
+        match obj.get(key) {
+            None | Some(Value::String(_)) => Ok(()),
+            Some(v) => Err(format!("{path} must be a string, got {}", shape(v))),
+        }
+    }
+    fn opt_u64(obj: &Map<String, Value>, key: &str, path: &str) -> Result<(), String> {
+        match obj.get(key) {
+            None => Ok(()),
+            Some(v) if v.as_u64().is_some() => Ok(()),
+            Some(v) => Err(format!(
+                "{path} must be a non-negative integer, got {}",
+                shape(v)
+            )),
+        }
+    }
+    fn opt_bool(obj: &Map<String, Value>, key: &str, path: &str) -> Result<(), String> {
+        match obj.get(key) {
+            None | Some(Value::Bool(_)) => Ok(()),
+            Some(v) => Err(format!("{path} must be a boolean, got {}", shape(v))),
+        }
+    }
+    fn opt_enum(
+        obj: &Map<String, Value>,
+        key: &str,
+        path: &str,
+        allowed: &[&str],
+    ) -> Result<(), String> {
+        match obj.get(key) {
+            None => Ok(()),
+            Some(Value::String(s)) if allowed.contains(&s.as_str()) => Ok(()),
+            Some(Value::String(s)) => Err(format!(
+                "{path} has unknown value \"{}\" (expected one of {})",
+                echo(s),
+                allowed.join("/")
+            )),
+            Some(v) => Err(format!("{path} must be a string, got {}", shape(v))),
+        }
+    }
+    fn section<'a>(
+        obj: &'a Map<String, Value>,
+        key: &str,
+    ) -> Result<Option<&'a Map<String, Value>>, String> {
+        match obj.get(key) {
+            None => Ok(None),
+            Some(Value::Object(m)) => Ok(Some(m)),
+            Some(v) => Err(format!("{key} must be an object, got {}", shape(v))),
+        }
+    }
+    opt_u64(obj, "now", "now")?;
+    opt_str(obj, "host_secret", "host_secret")?;
+    opt_str(obj, "brief", "brief")?;
+    opt_str(obj, "action_name", "action_name")?;
+    opt_str(obj, "action", "action")?;
+    if let Some(m) = section(obj, "instruction")? {
+        opt_str(m, "text", "instruction.text")?;
+        opt_str(m, "origin", "instruction.origin")?;
+        opt_enum(
+            m,
+            "source",
+            "instruction.source",
+            &[
+                "operator",
+                "foreign-operator",
+                "tool",
+                "retrieved",
+                "untrusted",
+            ],
+        )?;
+    }
+    if let Some(m) = section(obj, "packet")? {
+        opt_enum(
+            m,
+            "effect",
+            "packet.effect",
+            &[
+                "Read",
+                "ReceiptWrite",
+                "Enqueue",
+                "GraphCandidate",
+                "GraphMaterialize",
+                "Export",
+                "ExternalMessage",
+                "Destructive",
+            ],
+        )?;
+        let authorities = ["Operator", "Policy", "System", "ModelDraft"];
+        opt_enum(m, "by", "packet.by", &authorities)?;
+        opt_enum(m, "grant_cap", "packet.grant_cap", &authorities)?;
+        opt_str(m, "by_id", "packet.by_id")?;
+        opt_str(m, "bind_path", "packet.bind_path")?;
+        opt_u64(m, "ttl", "packet.ttl")?;
+        opt_bool(m, "tamper", "packet.tamper")?;
+    }
+    if let Some(m) = section(obj, "job")? {
+        opt_str(m, "queue", "job.queue")?;
+        opt_str(m, "kind", "job.kind")?;
+        opt_str(m, "key", "job.key")?;
+        match m.get("max_attempts") {
+            None => {}
+            Some(v) => match v.as_u64() {
+                Some(n) if (1..=4294967295).contains(&n) => {}
+                Some(_) => {
+                    return Err("job.max_attempts must be an integer in 1..=4294967295".to_string())
+                }
+                None => {
+                    return Err(format!(
+                        "job.max_attempts must be a non-negative integer, got {}",
+                        shape(v)
+                    ))
+                }
+            },
+        }
+        if let Some(plan) = m.get("attempts_plan") {
+            let arr = plan.as_array().ok_or_else(|| {
+                format!("job.attempts_plan must be an array, got {}", shape(plan))
+            })?;
+            for (i, entry) in arr.iter().enumerate() {
+                if entry.as_f64().filter(|f| f.is_finite()).is_none() {
+                    return Err(format!(
+                        "job.attempts_plan[{i}] must be a finite number, got {}",
+                        shape(entry)
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(m) = section(obj, "op")? {
+        opt_str(m, "path", "op.path")?;
+    }
+    if let Some(m) = section(obj, "work")? {
+        opt_str(m, "content", "work.content")?;
+        opt_str(m, "sha256", "work.sha256")?;
+    }
+    if let Some(m) = section(obj, "resources")? {
+        opt_u64(m, "disk", "resources.disk")?;
+        opt_u64(m, "calls", "resources.calls")?;
+    }
+    if let Some(m) = section(obj, "state")? {
+        if let Some(patches) = m.get("patches") {
+            if !patches.is_array() {
+                return Err(format!(
+                    "state.patches must be an array, got {}",
+                    shape(patches)
+                ));
+            }
+        }
+    }
+    if let Some(m) = section(obj, "claim")? {
+        opt_str(m, "text", "claim.text")?;
+    }
+    if let Some(m) = section(obj, "promotion")? {
+        opt_enum(
+            m,
+            "authority",
+            "promotion.authority",
+            &["Operator", "Policy", "System", "ModelDraft"],
+        )?;
+        opt_str(m, "materializer", "promotion.materializer")?;
+    }
+    Ok(())
+}
+
 /// Persist receipts + job obligation through the sandbox (staging + rename under
 /// descriptor-relative, no-follow writes). Errors PROPAGATE (a run that cannot persist
 /// its evidence has not completed). job.json carries the receipt head + count of the
@@ -188,6 +415,14 @@ pub fn run_scenario_with_host(sc: &Value, root_dir: &Path, host: &WireHost) -> V
 }
 
 fn run_wire(sc: &Value, root_dir: &Path, wire_host: &WireHost) -> Value {
+    // Wave157: present-but-mistyped scenario fields refuse at
+    // admission instead of silently defaulting (see
+    // validate_scenario).
+    if let Err(e) = validate_scenario(sc) {
+        return json!({"verdict": "BLOCKED_AT_ADMISSION", "llm_calls": 0,
+            "steps": [json!({"step": "admission", "ok": false, "detail": sanitize(&e)})],
+            "receipts": [], "head_hash": records::GENESIS });
+    }
     let mut steps: Vec<Value> = vec![];
     let mut log = records::DecisionLog::default();
     let step = |steps: &mut Vec<Value>,
@@ -195,6 +430,7 @@ fn run_wire(sc: &Value, root_dir: &Path, wire_host: &WireHost) -> Value {
                 name: &str,
                 ok: bool,
                 detail: String| {
+        let detail = sanitize(&detail);
         log.record("guardwire", name, "wire", ok, &detail);
         steps.push(json!({"step": name, "ok": ok, "detail": detail}));
     };
@@ -435,7 +671,7 @@ fn run_wire(sc: &Value, root_dir: &Path, wire_host: &WireHost) -> Value {
         &mut log,
         "taint",
         true,
-        format!("source={:?} origin={origin}", instruction.source()),
+        format!("source={:?} origin={}", instruction.source(), echo(origin)),
     );
 
     // 5 — WORKFLOW: contract, idempotent enqueue (twice — same obligation), lease, and

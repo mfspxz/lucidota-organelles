@@ -13,25 +13,65 @@ use organelle_manifest::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::{bounded, AllowlistedMcpTool, DefaultDenyPolicy};
+use crate::{echo, AllowlistedMcpTool, DefaultDenyPolicy};
 use luci2ota_core::PrincipalKind;
 
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field \"{}\"", bounded(k))));
+            return Err(err(format!("unknown field \"{}\"", echo(k))));
         }
     }
     Ok(())
 }
 fn policy(input: &Value) -> Result<DefaultDenyPolicy, OrganelleError> {
-    let raw = input.get("policy").ok_or_else(|| err("policy required"))?;
+    // Wave157: missing vs null vs mistyped named distinctly, incl.
+    // present-null policy fields serde would mask.
+    let raw = field(input, "policy")?;
+    let raw_obj = raw
+        .as_object()
+        .ok_or_else(|| err(format!("policy must be an object, got {}", shape(raw))))?;
+    for key in [
+        "subject",
+        "principal",
+        "allow_raw_shell",
+        "allow_raw_credentials",
+        "allow_operator_key_access",
+        "allow_cas_mutation",
+        "allow_network_egress",
+        "readable_partitions",
+        "allowlisted_tools",
+        "wasmi_fuel_limit",
+    ] {
+        match raw_obj.get(key) {
+            None => return Err(err(format!("policy {key}: missing required field"))),
+            Some(v) if v.is_null() => {
+                return Err(err(format!("policy {key} must not be null, got null")))
+            }
+            _ => {}
+        }
+    }
     // Shape-cap before cloning the whole policy value.
     if let Some(parts) = raw.get("readable_partitions").and_then(|v| v.as_array()) {
         if parts.len() > 1024 {
@@ -46,7 +86,7 @@ fn policy(input: &Value) -> Result<DefaultDenyPolicy, OrganelleError> {
     }
     // Wave122: serde errors echo unknown fields/variants whole.
     serde_json::from_value(raw.clone())
-        .map_err(|e| err(format!("policy: {}", bounded(&e.to_string()))))
+        .map_err(|e| err(format!("policy: {}", echo(&e.to_string()))))
 }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -61,7 +101,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Ok(()) => Ok(json!({"valid": true, "subject": p.subject})),
                 Err(e) => Ok(json!({
                     "valid": false,
-                    "subject": bounded(&p.subject),
+                    "subject": echo(&p.subject),
                     "reason": e.to_string()
                 })),
             }
@@ -71,9 +111,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let p = policy(input)?;
             p.validate().map_err(|e| err(e.to_string()))?;
             let tool: Option<AllowlistedMcpTool> = match input.get("tool") {
+                Some(t) if !t.is_string() => {
+                    return Err(err(format!("tool must be a string, got {}", shape(t))))
+                }
                 Some(t) => Some(
                     serde_json::from_value(t.clone())
-                        .map_err(|e| err(format!("tool: {}", bounded(&e.to_string()))))?,
+                        .map_err(|e| err(format!("tool: {}", echo(&e.to_string()))))?,
                 ),
                 None => None,
             };
@@ -81,7 +124,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let partition = match input.get("partition") {
                 None => None,
                 Some(Value::String(s)) => Some(p.permits_partition(s)),
-                Some(_) => return Err(err("partition must be a string")),
+                Some(v) => {
+                    return Err(err(format!("partition must be a string, got {}", shape(v))))
+                }
             };
             Ok(json!({
                 "permits_tool": tool.map(|t| p.permits_tool(t)),
@@ -95,11 +140,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let subject = match input.get("subject") {
                 None => "unassigned-agent",
                 Some(Value::String(s)) => s.as_str(),
-                Some(_) => return Err(err("subject must be a string")),
+                Some(v) => return Err(err(format!("subject must be a string, got {}", shape(v)))),
             };
             let principal: PrincipalKind = match input.get("principal") {
+                Some(v) if !v.is_string() => {
+                    return Err(err(format!("principal must be a string, got {}", shape(v))))
+                }
                 Some(v) => serde_json::from_value(v.clone())
-                    .map_err(|e| err(format!("principal: {}", bounded(&e.to_string()))))?,
+                    .map_err(|e| err(format!("principal: {}", echo(&e.to_string()))))?,
                 None => PrincipalKind::DelegatedAgent,
             };
             let p = DefaultDenyPolicy::deny_all(subject, principal);
@@ -108,7 +156,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         _ => Err(OrganelleError::not_found(format!(
             "unknown op {}",
-            bounded(op)
+            echo(op)
         ))),
     }
 }
@@ -167,7 +215,7 @@ pub fn manifest() -> OrganelleManifest {
         name: "luci2ota-layer3".to_string(),
         codon: "l3".to_string(),
         version: "0.1.0".to_string(),
-        description: "luci2ota layer3 default-deny policy validation + permit checks; lease broker not exposed pending secret custody (registry row 193 partial)".to_string(),
+        description: "luci2ota layer3 default-deny policy validation + permit checks; lease broker not exposed pending secret custody (registry row 193 partial); strict input: missing/null/mistyped fields named by shape, extended invisible characters rejected in identities and masked in error echoes".to_string(),
         contracts: vec![
             contract("policy_validate", "fail-closed default-deny policy invariant validation"),
             contract("policy_permits", "tool/partition permit checks under a validated policy"),

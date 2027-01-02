@@ -622,58 +622,142 @@ const MAX_ELEMENTS: usize = 100_000;
 const MAX_STEPS: usize = 10_000;
 const MAX_FORECAST_CELLS: usize = 200_000;
 
-/// Canonical invisible/bidi lookalike set (wave121): error echo and
-/// identities must not carry these raw.
+/// Wave157: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 fn invisible(c: char) -> bool {
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
-fn bounded(s: &str) -> String {
-    s.chars()
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| if invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave157: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
+fn num_list(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
+    if arr.len() > 100_000 {
+        return Err(err(format!("{name} too long (max 100000)")));
+    }
+    arr.iter()
+        .enumerate()
+        .map(|(i, x)| {
+            x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}] must be a finite number element, got {}",
+                    shape(x)
+                ))
+            })
+        })
         .collect()
 }
 fn check_fields(input: &Value, op: &str, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field \"{}\" for op {op}", bounded(k))));
+            return Err(err(format!("unknown field \"{}\" for op {op}", echo(k))));
         }
     }
     Ok(())
 }
 
 fn checked_matrix(v: &Value, name: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let m = matrix(v)?;
-    if m.is_empty() || m.iter().any(|r| r.is_empty()) {
+    // Wave157: caps are decided from the declared shape before any
+    // row is materialized (an oversized matrix was cloned whole
+    // first, and rows*width could overflow), and mistyped elements
+    // name their index and actual shape.
+    let rows = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
+    if rows.is_empty() {
         return Err(err(format!("{name} must be a non-empty matrix")));
     }
-    let width = m[0].len();
-    if m.iter().any(|r| r.len() != width) {
-        return Err(err(format!("{name} rows must all have the same length")));
-    }
-    if m.len() > MAX_ROWS || m.len() * width > MAX_ELEMENTS {
+    if rows.len() > MAX_ROWS {
         return Err(err(format!("{name} exceeds size caps")));
     }
-    Ok(m)
+    let mut width: Option<usize> = None;
+    for (i, row) in rows.iter().enumerate() {
+        let r = row
+            .as_array()
+            .ok_or_else(|| err(format!("{name}[{i}] must be an array, got {}", shape(row))))?;
+        if r.is_empty() {
+            return Err(err(format!("{name} must be a non-empty matrix")));
+        }
+        match width {
+            None => width = Some(r.len()),
+            Some(w) if w != r.len() => {
+                return Err(err(format!("{name} rows must all have the same length")))
+            }
+            _ => {}
+        }
+    }
+    let width = width.unwrap_or(0);
+    if rows
+        .len()
+        .checked_mul(width)
+        .is_none_or(|n| n > MAX_ELEMENTS)
+    {
+        return Err(err(format!("{name} exceeds size caps")));
+    }
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| num_list(row, &format!("{name}[{i}]")))
+        .collect()
 }
 
 fn opt_usize(input: &Value, key: &str, default: Option<usize>) -> Result<usize, OrganelleError> {
     match input.get(key) {
-        None => default.ok_or_else(|| err(format!("{key} required (non-negative integer)"))),
+        None => default.ok_or_else(|| {
+            err(format!(
+                "{key}: missing required field (non-negative integer)"
+            ))
+        }),
         // Wave121: bound in u64 before casting (32-bit truncation).
+        // Wave157: missing vs null vs mistyped named distinctly.
         Some(v) => v
             .as_u64()
             .filter(|n| *n <= 1_000_000)
             .map(|n| n as usize)
-            .ok_or_else(|| err(format!("{key} must be an integer in 0..=1000000"))),
+            .ok_or_else(|| {
+                err(format!(
+                    "{key} must be an integer in 0..=1000000, got {}",
+                    shape(v)
+                ))
+            }),
     }
 }
 
@@ -695,9 +779,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(v) => v
                     .as_i64()
                     .filter(|d| (1..=1_000_000).contains(d))
-                    .ok_or_else(|| err("degree must be an integer in 1..=1000000"))?,
+                    .ok_or_else(|| {
+                        err(format!(
+                            "degree must be an integer in 1..=1000000, got {}",
+                            shape(v)
+                        ))
+                    })?,
             };
-            let x = f64_list(&input["x"])?;
+            let x = num_list(field(input, "x")?, "x")?;
             if x.is_empty() || x.len() > MAX_LIFT_DIM {
                 return Err(err("x must have 1..=512 entries"));
             }
@@ -726,8 +815,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let (x, xp, rank) = if op == "dmd" {
                 check_fields(input, op, &["X", "X_prime", "rank"])?;
-                let x = checked_matrix(&input["X"], "X")?;
-                let xp = checked_matrix(&input["X_prime"], "X_prime")?;
+                let x = checked_matrix(field(input, "X")?, "X")?;
+                let xp = checked_matrix(field(input, "X_prime")?, "X_prime")?;
                 if x.len() != xp.len() || x[0].len() != xp[0].len() {
                     return Err(err("X/X_prime shape mismatch"));
                 }
@@ -737,7 +826,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 (x, xp, rank)
             } else {
                 check_fields(input, op, &["trajectory", "rank"])?;
-                let traj = checked_matrix(&input["trajectory"], "trajectory")?;
+                let traj = checked_matrix(field(input, "trajectory")?, "trajectory")?;
                 if traj.len() < 2 {
                     return Err(err("trajectory must have at least 2 time steps"));
                 }
@@ -786,7 +875,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             } else {
                 None
             };
-            let k = checked_matrix(&input["K"], "K")?;
+            let k = checked_matrix(field(input, "K")?, "K")?;
             let dim = k.len();
             if dim > MAX_DIM || k.iter().any(|r| r.len() != dim) {
                 return Err(err("K must be a square matrix of dimension 1..=64"));
@@ -806,13 +895,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if steps * dim > MAX_FORECAST_CELLS {
                     return Err(err("steps exceeds forecast work caps"));
                 }
-                let x0 = f64_list(&input["x0"])?;
+                let x0 = num_list(field(input, "x0")?, "x0")?;
                 if x0.len() != dim {
                     return Err(err("x0 length must match K dimension"));
                 }
                 Ok(serde_json::json!({"forecast": forecast(&x0, steps)?}))
             } else {
-                let traj = checked_matrix(&input["trajectory"], "trajectory")?;
+                let traj = checked_matrix(field(input, "trajectory")?, "trajectory")?;
                 if traj.len() < 2 {
                     return Err(err("trajectory too short"));
                 }
@@ -854,7 +943,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         _ => Err(OrganelleError::not_found(format!(
             "unknown op {}",
-            bounded(op)
+            echo(op)
         ))),
     }
 }
@@ -865,41 +954,41 @@ pub fn manifest() -> OrganelleManifest {
         name: "koopman".to_string(),
         codon: "ko".to_string(),
         version: "1.0.0".to_string(),
-        description: "Reference Koopman/DMD organelle (ALGOS koopman_operator.py port)".to_string(),
+        description: "Reference Koopman/DMD organelle (ALGOS koopman_operator.py port); strict input: missing/null/mistyped fields and mistyped elements named by shape, extended invisible characters masked in error echoes".to_string(),
         contracts: vec![
             Contract {
                 op: "lift".to_string(),
                 description: "Polynomial observable lift degree 1/2".to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["x"],"additionalProperties":false,"properties":{"x":{"type":"array","minItems":1,"maxItems":512,"items":{"type":"number"}},"degree":{"type":"integer","minimum":1,"maximum":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "dmd".to_string(),
                 description: "DMD eigenvalues/modes/K approx (complex as [re,im])".to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["X","X_prime"],"additionalProperties":false,"properties":{"X":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"X_prime":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"rank":{"type":"integer","minimum":1,"maximum":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "fit".to_string(),
                 description: "Fit Koopman from trajectory".to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["trajectory"],"additionalProperties":false,"properties":{"trajectory":{"type":"array","minItems":2,"maxItems":10000,"items":{"type":"array","maxItems":64,"items":{"type":"number"}}},"rank":{"type":"integer","minimum":1,"maximum":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "forecast".to_string(),
                 description: "Forecast with supplied real K".to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["x0","K","steps"],"additionalProperties":false,"properties":{"K":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"array","maxItems":64,"items":{"type":"number"}}},"x0":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"number"}},"steps":{"type":"integer","minimum":0,"maximum":10000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "reconstruction".to_string(),
                 description: "Reconstruction MSE with supplied real K".to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["trajectory","K"],"additionalProperties":false,"properties":{"K":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"array","maxItems":64,"items":{"type":"number"}}},"trajectory":{"type":"array","minItems":2,"maxItems":10000,"items":{"type":"array","maxItems":64,"items":{"type":"number"}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

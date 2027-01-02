@@ -19,6 +19,9 @@ organelle-host = { workspace = true, optional = true }
 organelle-manifest = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Wave157: tests must exercise the membrane organelle surface,
+# not only the library fallback branches.
+luci2ota-layer3 = { path = ".", features = ["membrane"] }
 proptest = "1.11"
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 serde_json = { workspace = true }

@@ -29,25 +29,29 @@ impl std::fmt::Display for HttpError {
     }
 }
 
+/// Wave157: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 pub(crate) fn invisible(c: char) -> bool {
-    // Wave122: canonical invisible/bidi lookalike set (wave121 set
-    // plus bidi isolates U+2066..=U+2069).
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-                | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
-fn bounded(s: &str) -> String {
+fn echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
-    if s.chars().nth(64).is_some() {
-        out.push_str("...");
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
     }
     out
 }
@@ -62,11 +66,20 @@ fn parse_url(url: &str) -> Result<(String, u16, String, String), HttpError> {
         ));
     }
     let url = url.split('#').next().unwrap_or("");
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| HttpError("only http:// URLs supported in reference build".to_string()))?;
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], rest[i..].to_string()),
+    // Wave157: scheme is case-insensitive, and a query with no path
+    // (http://host?q=1) is canonical — the authority previously
+    // swallowed the query and the host check refused the URL.
+    let rest = match url.get(..7) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("http://") => &url[7..],
+        _ => {
+            return Err(HttpError(
+                "only http:// URLs supported in reference build".to_string(),
+            ))
+        }
+    };
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(i) if rest.as_bytes()[i] == b'/' => (&rest[..i], rest[i..].to_string()),
+        Some(i) => (&rest[..i], format!("/{}", &rest[i..])),
         None => (rest, "/".to_string()),
     };
     if authority.is_empty() || authority.contains('@') {
@@ -212,10 +225,7 @@ fn do_request(
         let mut parts = status_line.split_whitespace();
         let proto = parts.next().unwrap_or("");
         if proto != "HTTP/1.0" && proto != "HTTP/1.1" {
-            return Err(HttpError(format!(
-                "bad status line: {}",
-                bounded(status_line)
-            )));
+            return Err(HttpError(format!("bad status line: {}", echo(status_line))));
         }
         let status_str = parts.next().unwrap_or("");
         let status: u16 = status_str
@@ -223,7 +233,7 @@ fn do_request(
             .ok()
             .filter(|_| status_str.len() == 3)
             .filter(|s| (100..=599).contains(s))
-            .ok_or_else(|| HttpError(format!("bad status line: {}", bounded(status_line))))?;
+            .ok_or_else(|| HttpError(format!("bad status line: {}", echo(status_line))))?;
         let mut headers = Vec::new();
         let mut content_length: Option<usize> = None;
         let mut chunked = false;
@@ -238,7 +248,7 @@ fn do_request(
             // conflicting/invalid Content-Length was last-wins/ignored.
             let (k, v) = line
                 .split_once(':')
-                .ok_or_else(|| HttpError(format!("malformed header line: {}", bounded(line))))?;
+                .ok_or_else(|| HttpError(format!("malformed header line: {}", echo(line))))?;
             let k = k.trim().to_string();
             let v = v.trim().to_string();
             if k.is_empty()
@@ -246,7 +256,7 @@ fn do_request(
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
             {
-                return Err(HttpError(format!("malformed header name: {}", bounded(&k))));
+                return Err(HttpError(format!("malformed header name: {}", echo(&k))));
             }
             // Wave122: header values carried C0/DEL controls
             // (ESC terminal sequences) through to callers; HTAB
@@ -254,7 +264,7 @@ fn do_request(
             if v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
                 return Err(HttpError(format!(
                     "malformed header value for: {}",
-                    bounded(&k)
+                    echo(&k)
                 )));
             }
             if k.eq_ignore_ascii_case("content-length") {
@@ -274,7 +284,7 @@ fn do_request(
                 } else {
                     return Err(HttpError(format!(
                         "unsupported transfer-encoding: {}",
-                        bounded(&v)
+                        echo(&v)
                     )));
                 }
             }
@@ -360,6 +370,23 @@ fn do_request(
                     if trailers > 512 {
                         truncated = true;
                         break;
+                    }
+                    // Wave157: trailer lines were swallowed
+                    // unvalidated (control bytes, malformed lines).
+                    let line = String::from_utf8_lossy(&t);
+                    let valid = line.split_once(':').is_some_and(|(k, v)| {
+                        let k = k.trim();
+                        !k.is_empty()
+                            && k.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+                            && !v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+                            && !v.chars().any(invisible)
+                    });
+                    if !valid {
+                        return Err(HttpError(format!(
+                            "malformed trailer line: {}",
+                            echo(&line)
+                        )));
                     }
                 }
                 break;
@@ -454,6 +481,14 @@ pub fn http_post_json(
 ) -> Result<(u16, serde_json::Value), HttpError> {
     let bytes = serde_json::to_vec(body).map_err(|e| HttpError(format!("encode: {e}")))?;
     let r = do_request("POST", url, Some(&bytes), timeout_ms, max_bytes)?;
+    // Wave157: a truncated body that still parsed (complete JSON
+    // plus padding inside the cap) was returned as a whole response.
+    if r.truncated {
+        return Err(HttpError(format!(
+            "response body truncated at {} bytes; refusing to parse as complete",
+            r.body.len()
+        )));
+    }
     let v: serde_json::Value =
         serde_json::from_slice(&r.body).map_err(|e| HttpError(format!("decode: {e}")))?;
     Ok((r.status, v))
@@ -488,10 +523,12 @@ fn decode_entities(s: &str) -> String {
         };
         let entity = &tail[1..semi];
         let decoded: Option<String> = match entity {
-            "amp" => Some("&".into()),
-            "lt" => Some("<".into()),
-            "gt" => Some(">".into()),
-            "quot" => Some("\"".into()),
+            "amp" | "AMP" => Some("&".into()),
+            "lt" | "LT" => Some("<".into()),
+            "gt" | "GT" => Some(">".into()),
+            "quot" | "QUOT" => Some("\"".into()),
+            "Tab" => Some("\t".into()),
+            "NewLine" => Some("\n".into()),
             "apos" => Some("'".into()),
             "nbsp" => Some(" ".into()),
             "copy" => Some("\u{a9}".into()),
@@ -591,11 +628,13 @@ fn strip_tags(html: &str) -> (String, Option<String>, Vec<String>) {
                     .next()
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if tag_name == "script" || tag_name == "style" {
-                    let name: &'static str = if tag_name == "script" {
-                        "script"
-                    } else {
-                        "style"
+                if tag_name == "script" || tag_name == "style" || tag_name == "template" {
+                    // Wave157: <template> content is inert, not
+                    // rendered text/links.
+                    let name: &'static str = match tag_name.as_str() {
+                        "script" => "script",
+                        "style" => "style",
+                        _ => "template",
                     };
                     if closing {
                         if skip_stack.last() == Some(&name) {

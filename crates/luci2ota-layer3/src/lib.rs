@@ -54,24 +54,28 @@ pub enum PolicyError {
 /// `DefaultDenyPolicy::default()` grants ZERO permissions. Hard security invariants
 /// (no operator private key access, no raw credentials, no raw shell, no Cold CAS
 /// mutation) fail closed in `validate()`.
+/// Wave157: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 pub(crate) fn invisible(c: char) -> bool {
-    // Wave122: canonical invisible/bidi lookalike set (wave121 set
-    // plus bidi isolates U+2066..=U+2069).
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-                | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
-pub(crate) fn bounded(s: &str) -> String {
+pub(crate) fn echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
-    if s.chars().nth(64).is_some() {
-        out.push_str("...");
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
     }
     out
 }
@@ -171,24 +175,25 @@ impl DefaultDenyPolicy {
         let canonical = canonical_id;
         if self.readable_partitions.len() > 1024 {
             return Err(PolicyError::ForbiddenPrivilege {
-                subject: bounded(&self.subject),
+                subject: echo(&self.subject),
                 reason: "readable_partitions exceeds 1024 entries".into(),
             });
         }
         if !canonical(&self.subject) {
             return Err(PolicyError::ForbiddenPrivilege {
-                subject: bounded(&self.subject),
-                reason: "subject must be a non-empty canonical identity (<=256 bytes, unpadded)"
-                    .into(),
+                subject: echo(&self.subject),
+                reason:
+                    "subject must be a non-empty canonical identity (<=256 bytes, unpadded, invisible-free)"
+                        .into(),
             });
         }
         for partition in &self.readable_partitions {
             if !canonical(partition) || partition == "*" {
                 return Err(PolicyError::ForbiddenPrivilege {
-                    subject: bounded(&self.subject),
+                    subject: echo(&self.subject),
                     reason: format!(
                         "readable partition {:?} is not a canonical partition name",
-                        bounded(partition)
+                        echo(partition)
                     ),
                 });
             }
@@ -196,26 +201,26 @@ impl DefaultDenyPolicy {
         // Wave56: unbounded fuel defeats fuel metering.
         if self.wasmi_fuel_limit > 1_000_000_000_000 {
             return Err(PolicyError::ForbiddenPrivilege {
-                subject: bounded(&self.subject),
+                subject: echo(&self.subject),
                 reason: "wasmi_fuel_limit exceeds the metering cap".into(),
             });
         }
         if self.allow_cas_mutation {
             return Err(PolicyError::ForbiddenPrivilege {
-                subject: bounded(&self.subject),
+                subject: echo(&self.subject),
                 reason: "Cold CAS is strictly immutable".into(),
             });
         }
         if self.allow_raw_credentials {
             return Err(PolicyError::ForbiddenPrivilege {
-                subject: bounded(&self.subject),
+                subject: echo(&self.subject),
                 reason: "Principals must use scoped CapabilityLease tokens, never raw credentials"
                     .into(),
             });
         }
         if self.allow_raw_shell {
             return Err(PolicyError::ForbiddenPrivilege {
-                subject: bounded(&self.subject),
+                subject: echo(&self.subject),
                 reason: "Direct shell access is denied; expose allowlisted MCP tools or fuel-metered WASMI plugins".into(),
             });
         }
@@ -223,7 +228,7 @@ impl DefaultDenyPolicy {
         // service is not the operator either.
         if self.principal != PrincipalKind::Operator && self.allow_operator_key_access {
             return Err(PolicyError::ForbiddenPrivilege {
-                subject: bounded(&self.subject),
+                subject: echo(&self.subject),
                 reason: "Only the operator principal may hold Operator signing keys".into(),
             });
         }
@@ -297,7 +302,16 @@ impl CapabilityLeaseBroker {
     pub fn revoke(&mut self, lease_id: &str) {
         // Wave56: a padded id silently revoked nothing; trim so
         // revocation fails closed.
-        self.revoked.insert(lease_id.trim().to_string());
+        // Wave157: invisible padding likewise revoked nothing, and
+        // arbitrary oversized ids grew the revoked set unboundedly
+        // (a canonical lease id is <=256 bytes, so an oversized id
+        // can never match and is not stored).
+        let normalized: String = lease_id
+            .trim_matches(|c: char| c.is_whitespace() || invisible(c))
+            .to_string();
+        if normalized.len() <= 256 {
+            self.revoked.insert(normalized);
+        }
     }
 
     pub fn verify(
@@ -316,7 +330,7 @@ impl CapabilityLeaseBroker {
             || self.revoked.contains(&lease.lease_id)
             || now_ms >= lease.expires_at_ms
         {
-            return Err(PolicyError::InvalidLease(bounded(&lease.lease_id)));
+            return Err(PolicyError::InvalidLease(echo(&lease.lease_id)));
         }
         let expected = self.compute_mac(
             &lease.lease_id,
@@ -325,12 +339,12 @@ impl CapabilityLeaseBroker {
             lease.expires_at_ms,
         );
         if !expected.ct_eq(&lease.mac) {
-            return Err(PolicyError::InvalidLease(bounded(&lease.lease_id)));
+            return Err(PolicyError::InvalidLease(echo(&lease.lease_id)));
         }
         if lease.scope != required_scope {
             return Err(PolicyError::ScopeDenied {
-                lease_id: bounded(&lease.lease_id),
-                scope: bounded(required_scope),
+                lease_id: echo(&lease.lease_id),
+                scope: echo(required_scope),
             });
         }
         Ok(())
@@ -396,7 +410,7 @@ pub fn approve_mutation(
             match gate.verify_done_against(state, obligations) {
                 Ok(()) => Ok(TernaryVerdict::Proven),
                 Err(_) => Err(PolicyError::MutationDenied {
-                    target: bounded(workflow_id),
+                    target: echo(workflow_id),
                     verdict: TernaryVerdict::Unknown,
                 }),
             }
@@ -405,12 +419,12 @@ pub fn approve_mutation(
             // Wave122: this arm cloned the target whole while the
             // Done/other arms bounded it.
             Err(PolicyError::MutationDenied {
-                target: bounded(workflow_id),
+                target: echo(workflow_id),
                 verdict: TernaryVerdict::Unknown,
             })
         }
         other => Err(PolicyError::MutationDenied {
-            target: bounded(&format!("{other:?}")),
+            target: echo(&format!("{other:?}")),
             verdict: TernaryVerdict::Unknown,
         }),
     }

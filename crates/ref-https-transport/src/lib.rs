@@ -56,34 +56,36 @@ use std::sync::Arc;
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_MAX_BYTES: usize = 1_048_576;
 
+/// Wave157: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 pub(crate) fn invisible(c: char) -> bool {
-    // Wave122: canonical invisible/bidi lookalike set (wave121 set
-    // plus bidi isolates U+2066..=U+2069).
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-                | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
-/// Bounded, masked echo for error messages: at most 64 chars,
-/// invisible/control chars masked, truncation marked.
-pub(crate) fn bounded(s: &str) -> String {
+pub(crate) fn echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
-    if s.chars().nth(64).is_some() {
-        out.push_str("...");
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
     }
     out
 }
 
 /// Bounded URL echo with any userinfo redacted: an error must
 /// never carry a URL password into logs/receipts.
-pub(crate) fn bounded_url(url: &str) -> String {
+pub(crate) fn echo_url(url: &str) -> String {
     let redacted = match url.split_once("://") {
         Some((scheme, rest)) => {
             let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -99,7 +101,7 @@ pub(crate) fn bounded_url(url: &str) -> String {
         }
         None => url.to_string(),
     };
-    bounded(&redacted)
+    echo(&redacted)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +136,7 @@ impl Method {
             "DELETE" => Ok(Method::Delete),
             other => Err(TransportError::InvalidRequest(format!(
                 "unsupported method {}",
-                bounded(other)
+                echo(other)
             ))),
         }
     }
@@ -300,24 +302,32 @@ pub fn validate(req: &HttpsRequest) -> Result<String, TransportError> {
     if req
         .url
         .chars()
-        .any(|c| c.is_control() || c == ' ' || c == '\\')
+        .any(|c| c.is_control() || c == ' ' || c == '\\' || invisible(c))
     {
         return Err(TransportError::InvalidRequest(
-            "url contains whitespace/control/backslash".to_string(),
+            "url contains whitespace/control/backslash/invisible".to_string(),
         ));
     }
+    // Wave157: dispatch ignored req.body for GET/HEAD/DELETE — a
+    // body the caller set was silently never sent.
+    if req.body.is_some() && matches!(req.method, Method::Get | Method::Head | Method::Delete) {
+        return Err(TransportError::InvalidRequest(format!(
+            "body must not be set for {} requests (it would not be sent)",
+            req.method.as_str()
+        )));
+    }
     let (scheme, rest) = req.url.split_once("://").ok_or_else(|| {
-        TransportError::InvalidRequest(format!("url has no scheme: {}", bounded_url(&req.url)))
+        TransportError::InvalidRequest(format!("url has no scheme: {}", echo_url(&req.url)))
     })?;
     let scheme = scheme.to_ascii_lowercase();
     match scheme.as_str() {
         "https" => {}
         "http" if req.allow_http => {}
-        "http" => return Err(TransportError::InsecureScheme(bounded_url(&req.url))),
+        "http" => return Err(TransportError::InsecureScheme(echo_url(&req.url))),
         other => {
             return Err(TransportError::InvalidRequest(format!(
                 "unsupported scheme {}",
-                bounded(other)
+                echo(other)
             )))
         }
     }
@@ -336,14 +346,14 @@ pub fn validate(req: &HttpsRequest) -> Result<String, TransportError> {
         {
             return Err(TransportError::InvalidRequest(format!(
                 "bad port in url: {}",
-                bounded_url(&req.url)
+                echo_url(&req.url)
             )));
         }
         match s.parse::<u32>() {
             Ok(1..=65535) => Ok(()),
             _ => Err(TransportError::InvalidRequest(format!(
                 "bad port in url: {}",
-                bounded_url(&req.url)
+                echo_url(&req.url)
             ))),
         }
     };
@@ -351,14 +361,14 @@ pub fn validate(req: &HttpsRequest) -> Result<String, TransportError> {
         let close = after_bracket.find(']').ok_or_else(|| {
             TransportError::InvalidRequest(format!(
                 "unterminated IPv6 host in url: {}",
-                bounded_url(&req.url)
+                echo_url(&req.url)
             ))
         })?;
         let host = &after_bracket[..close];
         if host.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(TransportError::InvalidRequest(format!(
                 "bad IPv6 host in url: {}",
-                bounded_url(&req.url)
+                echo_url(&req.url)
             )));
         }
         let tail = &after_bracket[close + 1..];
@@ -368,7 +378,7 @@ pub fn validate(req: &HttpsRequest) -> Result<String, TransportError> {
                 None => {
                     return Err(TransportError::InvalidRequest(format!(
                         "bad authority in url: {}",
-                        bounded_url(&req.url)
+                        echo_url(&req.url)
                     )))
                 }
             }
@@ -385,13 +395,23 @@ pub fn validate(req: &HttpsRequest) -> Result<String, TransportError> {
         // Empty labels (example..com, leading dot) are not hosts;
         // one trailing root dot is canonical.
         let labels_host = host.strip_suffix('.').unwrap_or(host);
+        // Wave157: percent-encoded / non-ASCII / underscore /
+        // hyphen-edge labels are decoded or mapped by WHATWG URL
+        // parsers (wasm fetch), so validate classified a different
+        // host than the backend connects to.
         if labels_host.is_empty()
-            || labels_host.split('.').any(|l| l.is_empty() || l.len() > 63)
+            || labels_host.split('.').any(|l| {
+                l.is_empty()
+                    || l.len() > 63
+                    || l.starts_with('-')
+                    || l.ends_with('-')
+                    || !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
             || host.len() > 253
         {
             return Err(TransportError::InvalidRequest(format!(
                 "bad host in url: {}",
-                bounded_url(&req.url)
+                echo_url(&req.url)
             )));
         }
         host
@@ -399,7 +419,7 @@ pub fn validate(req: &HttpsRequest) -> Result<String, TransportError> {
     if host.is_empty() {
         return Err(TransportError::InvalidRequest(format!(
             "url has no host: {}",
-            bounded_url(&req.url)
+            echo_url(&req.url)
         )));
     }
     // SSRF guard (row 24): literal private/loopback/link-local/
@@ -408,7 +428,7 @@ pub fn validate(req: &HttpsRequest) -> Result<String, TransportError> {
     if !req.allow_private_hosts && !req.allow_http && is_private_host(host) {
         return Err(TransportError::InvalidRequest(format!(
             "refusing private/loopback/metadata host {} (allow_private_hosts not set)",
-            bounded(host)
+            echo(host)
         )));
     }
     // Header injection: CRLF in a name or value is request
@@ -447,10 +467,11 @@ pub fn validate(req: &HttpsRequest) -> Result<String, TransportError> {
         if !token
             || value.len() > 65_536
             || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+            || value.chars().any(|c| c != '\t' && invisible(c))
         {
             return Err(TransportError::InvalidRequest(format!(
                 "invalid header {}",
-                bounded(name)
+                echo(name)
             )));
         }
     }
@@ -541,17 +562,30 @@ pub fn is_private_host(host: &str) -> bool {
         // (::a.b.c.d) and NAT64 well-known-prefix (64:ff9b::a.b.c.d)
         // forms classify by their embedded IPv4 address; they were
         // classified public regardless of the embedded host.
+        // Wave157: local-use NAT64 (64:ff9b:1::/48) embeds the IPv4
+        // in the last 32 bits like the well-known prefix; 6to4
+        // (2002::/16) embeds it in segments 1-2.
         let has_embedded = (seg[..5] == [0, 0, 0, 0, 0] && seg[5] == 0xffff)
             || (seg[..6] == [0, 0, 0, 0, 0, 0] && seg[6] != 0)
-            || seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
-        let embedded = has_embedded.then(|| {
-            std::net::Ipv4Addr::new(
-                (seg[6] >> 8) as u8,
-                seg[6] as u8,
-                (seg[7] >> 8) as u8,
-                seg[7] as u8,
-            )
-        });
+            || seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
+            || seg[..3] == [0x64, 0xff9b, 0x1];
+        let embedded = if seg[0] == 0x2002 {
+            Some(std::net::Ipv4Addr::new(
+                (seg[1] >> 8) as u8,
+                seg[1] as u8,
+                (seg[2] >> 8) as u8,
+                seg[2] as u8,
+            ))
+        } else {
+            has_embedded.then(|| {
+                std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    seg[6] as u8,
+                    (seg[7] >> 8) as u8,
+                    seg[7] as u8,
+                )
+            })
+        };
         if let Some(v4) = embedded {
             let o = v4.octets();
             return v4.is_loopback()
@@ -1354,7 +1388,7 @@ fn manifest() -> OrganelleManifest {
         codon: "ht".to_string(),
         version: "1.0.0".to_string(),
         description:
-            "production HTTPS transport organelle (ureq/rustls native; host fetch on wasm)"
+            "production HTTPS transport organelle (ureq/rustls native; host fetch on wasm); strict input: missing/null/mistyped fields named by shape, extended invisible characters rejected in url/headers and masked in error echoes, body refused for GET/HEAD/DELETE"
                 .to_string(),
         contracts: vec![Contract {
             op: "request".to_string(),
@@ -1424,7 +1458,7 @@ impl Organelle for HttpsTransportOrganelle {
         if op != "request" {
             return Err(OrganelleError::not_found(format!(
                 "unknown op {}",
-                bounded(op)
+                echo(op)
             )));
         }
         // Wave122: direct handle must enforce the declared
@@ -1434,9 +1468,20 @@ impl Organelle for HttpsTransportOrganelle {
         // mistyped headers/body/timeout/max_bytes were dropped),
         // and the schema bounds applied before egress approval.
         let rejected = |m: String| OrganelleError::new("rejected", m);
+        // Wave157: missing vs null vs mistyped named distinctly.
+        fn shape(v: &Value) -> &'static str {
+            match v {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            }
+        }
         let obj = input
             .as_object()
-            .ok_or_else(|| rejected("input must be an object".to_string()))?;
+            .ok_or_else(|| rejected(format!("input must be an object, got {}", shape(&input))))?;
         for k in obj.keys() {
             if !matches!(
                 k.as_str(),
@@ -1448,18 +1493,24 @@ impl Organelle for HttpsTransportOrganelle {
                     | "max_bytes"
                     | "allow_http"
             ) {
-                return Err(rejected(format!("unknown field {}", bounded(k))));
+                return Err(rejected(format!("unknown field {}", echo(k))));
             }
         }
         let url = match input.get("url") {
+            None => return Err(rejected("url: missing required field".to_string())),
             Some(Value::String(s)) if s.len() <= 8192 => s.as_str(),
             Some(Value::String(_)) => return Err(rejected("url exceeds 8192 bytes".to_string())),
-            _ => return Err(rejected("url must be a string".to_string())),
+            Some(v) => return Err(rejected(format!("url must be a string, got {}", shape(v)))),
         };
         let method = match input.get("method") {
             None => Method::Get,
             Some(Value::String(s)) => Method::parse(s).map_err(|e| rejected(e.to_string()))?,
-            Some(_) => return Err(rejected("method must be a string".to_string())),
+            Some(v) => {
+                return Err(rejected(format!(
+                    "method must be a string, got {}",
+                    shape(v)
+                )))
+            }
         };
         let mut req = HttpsRequest::new(method, url);
         match input.get("headers") {
@@ -1474,13 +1525,18 @@ impl Organelle for HttpsTransportOrganelle {
                         _ => {
                             return Err(rejected(format!(
                                 "headers value for {} must be a string",
-                                bounded(k)
+                                echo(k)
                             )))
                         }
                     }
                 }
             }
-            Some(_) => return Err(rejected("headers must be an object".to_string())),
+            Some(v) => {
+                return Err(rejected(format!(
+                    "headers must be an object, got {}",
+                    shape(v)
+                )))
+            }
         }
         match input.get("body_text") {
             None => {}
@@ -1490,16 +1546,22 @@ impl Organelle for HttpsTransportOrganelle {
             Some(Value::String(_)) => {
                 return Err(rejected("body_text exceeds 16777216 bytes".to_string()))
             }
-            Some(_) => return Err(rejected("body_text must be a string".to_string())),
+            Some(v) => {
+                return Err(rejected(format!(
+                    "body_text must be a string, got {}",
+                    shape(v)
+                )))
+            }
         }
         match input.get("timeout_ms") {
             None => {}
             Some(v) => match v.as_u64() {
                 Some(ms) if (1..=300_000).contains(&ms) => req.timeout_ms = ms,
                 _ => {
-                    return Err(rejected(
-                        "timeout_ms must be an integer in 1..=300000".to_string(),
-                    ))
+                    return Err(rejected(format!(
+                        "timeout_ms must be an integer in 1..=300000, got {}",
+                        shape(v)
+                    )))
                 }
             },
         }
@@ -1508,17 +1570,26 @@ impl Organelle for HttpsTransportOrganelle {
             Some(v) => match v.as_u64() {
                 Some(n) if (1..=67_108_864).contains(&n) => req.max_bytes = n as usize,
                 _ => {
-                    return Err(rejected(
-                        "max_bytes must be an integer in 1..=67108864".to_string(),
-                    ))
+                    return Err(rejected(format!(
+                        "max_bytes must be an integer in 1..=67108864, got {}",
+                        shape(v)
+                    )))
                 }
             },
         }
         match input.get("allow_http") {
             None => {}
             Some(Value::Bool(yes)) => req.allow_http = *yes,
-            Some(_) => return Err(rejected("allow_http must be a boolean".to_string())),
+            Some(v) => {
+                return Err(rejected(format!(
+                    "allow_http must be a boolean, got {}",
+                    shape(v)
+                )))
+            }
         }
+        // Wave157: request shape (incl. body-for-GET) refused
+        // before egress approval, not after it.
+        validate(&req).map_err(|e| rejected(e.to_string()))?;
         // Same policy seam as ref-http-fetch: the host's egress
         // allowlist decides before any socket/fetch happens.
         host.approve_egress(url)?;

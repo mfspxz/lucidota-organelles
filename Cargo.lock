@@ -1160,6 +1160,7 @@ version = "1.0.0"
 dependencies = [
  "ref-guards",
  "rustix",
+ "serde",
  "serde_json",
 ]
 
@@ -1694,6 +1695,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek 2.2.0",
  "luci2ota-core",
+ "luci2ota-layer3",
  "organelle-host",
  "organelle-manifest",
  "proptest",
