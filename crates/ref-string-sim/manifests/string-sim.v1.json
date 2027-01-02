@@ -27,10 +27,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "similarity"
     }
   ],
-  "description": "Reference string similarity organelle: Jaro-Winkler + normalized Levenshtein (inventory A20/A21)",
+  "description": "Reference string similarity organelle: Jaro-Winkler + normalized Levenshtein (inventory A20/A21); basename drive-relative aware; error echoes no invisible/control; missing/null/mistyped fields distinct",
   "name": "string-sim",
   "receipt_policy": {
     "algorithm": "sha256",

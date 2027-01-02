@@ -14,36 +14,55 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Canonical invisible/bidi lookalike set (wave120): error echo and
-/// identities must not carry these raw.
+/// Wave155: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 fn invisible(c: char) -> bool {
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
-
-/// Bounded caller-string echo for errors (wave87: unbounded echo).
-fn bounded(s: &str) -> String {
+fn echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
-    if s.chars().nth(64).is_some() {
-        out.push_str("...");
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
     }
     out
+}
+/// Wave155: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {}", bounded(k))));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -115,8 +134,11 @@ pub fn cluster_pairs(
 ) -> (Vec<Vec<usize>>, usize) {
     let mut uf = UnionFind::new(n);
     let mut used = 0;
+    // Wave155: duplicate/reversed direct pairs double-counted
+    // pairs_used (handle_op rejects duplicates outright).
+    let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
     for &(a, b, s) in pairs {
-        if a < n && b < n && s >= threshold {
+        if a < n && b < n && s >= threshold && seen.insert((a.min(b), a.max(b))) {
             uf.union(a, b);
             used += 1;
         }
@@ -177,7 +199,10 @@ pub fn connected_components(n: usize, edges: &[(usize, usize)]) -> ComponentsRes
     }
 }
 fn parse_n(input: &Value) -> Result<usize, OrganelleError> {
-    let n_u64 = input["n"].as_u64().ok_or_else(|| err("n required"))?;
+    let n_v = field(input, "n")?;
+    let n_u64 = n_v
+        .as_u64()
+        .ok_or_else(|| err(format!("n must be an integer, got {}", shape(n_v))))?;
     // Wave120: bound in u64 before casting (32-bit truncation).
     if n_u64 > 1_000_000 {
         return Err(err("n out of range"));
@@ -227,7 +252,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     if !matches!(op, "cluster" | "components") {
         return Err(OrganelleError::not_found(format!(
             "unknown op {}",
-            bounded(op)
+            echo(op)
         )));
     }
     check_fields(
@@ -240,24 +265,50 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let n = parse_n(input)?;
     match op {
         "cluster" => {
-            let threshold = input["threshold"]
+            let threshold_v = field(input, "threshold")?;
+            let threshold = threshold_v
                 .as_f64()
                 .filter(|t| t.is_finite())
-                .ok_or_else(|| err("threshold (finite number) required"))?;
-            let raw_pairs = input["pairs"]
+                .ok_or_else(|| {
+                    err(format!(
+                        "threshold must be a finite number, got {}",
+                        shape(threshold_v)
+                    ))
+                })?;
+            let pairs_v = field(input, "pairs")?;
+            let raw_pairs = pairs_v
                 .as_array()
-                .ok_or_else(|| err("pairs required"))?;
+                .ok_or_else(|| err(format!("pairs must be an array, got {}", shape(pairs_v))))?;
             if raw_pairs.len() > 100_000 {
                 return Err(err("too many pairs (max 100000)"));
             }
             let mut pairs = Vec::new();
             let mut seen: std::collections::HashSet<(usize, usize)> =
                 std::collections::HashSet::new();
-            for p in raw_pairs {
+            for (i, p) in raw_pairs.iter().enumerate() {
                 let a = p
                     .as_array()
-                    .filter(|a| a.len() == 3)
-                    .ok_or_else(|| err("pair must be [a,b,score]"))?;
+                    .ok_or_else(|| err(format!("pairs[{i}] must be an array, got {}", shape(p))))?;
+                if a.len() != 3 {
+                    return Err(err(format!(
+                        "pairs[{i}] must have length 3, got length {}",
+                        a.len()
+                    )));
+                }
+                for (j, v) in a[..2].iter().enumerate() {
+                    if v.as_u64().is_none() {
+                        return Err(err(format!(
+                            "pairs[{i}][{j}] must be an integer, got {}",
+                            shape(v)
+                        )));
+                    }
+                }
+                if a[2].as_f64().is_none() {
+                    return Err(err(format!(
+                        "pairs[{i}][2] must be a number, got {}",
+                        shape(&a[2])
+                    )));
+                }
                 match (a[0].as_u64(), a[1].as_u64(), a[2].as_f64()) {
                     (Some(x), Some(y), Some(s))
                         if x < n as u64 && y < n as u64 && s.is_finite() =>
@@ -282,20 +333,34 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"clusters": clusters, "pairs_used": used}))
         }
         "components" => {
-            let raw_edges = input["edges"]
+            let edges_v = field(input, "edges")?;
+            let raw_edges = edges_v
                 .as_array()
-                .ok_or_else(|| err("edges required"))?;
+                .ok_or_else(|| err(format!("edges must be an array, got {}", shape(edges_v))))?;
             if raw_edges.len() > 100_000 {
                 return Err(err("too many edges (max 100000)"));
             }
             let mut edges = Vec::new();
             let mut seen: std::collections::HashSet<(usize, usize)> =
                 std::collections::HashSet::new();
-            for e in raw_edges {
+            for (i, e) in raw_edges.iter().enumerate() {
                 let a = e
                     .as_array()
-                    .filter(|a| a.len() == 2)
-                    .ok_or_else(|| err("edge must be [a,b]"))?;
+                    .ok_or_else(|| err(format!("edges[{i}] must be an array, got {}", shape(e))))?;
+                if a.len() != 2 {
+                    return Err(err(format!(
+                        "edges[{i}] must have length 2, got length {}",
+                        a.len()
+                    )));
+                }
+                for (j, v) in a.iter().enumerate() {
+                    if v.as_u64().is_none() {
+                        return Err(err(format!(
+                            "edges[{i}][{j}] must be an integer, got {}",
+                            shape(v)
+                        )));
+                    }
+                }
                 match (a[0].as_u64(), a[1].as_u64()) {
                     (Some(x), Some(y)) if x < n as u64 && y < n as u64 => {
                         let (x, y) = (x as usize, y as usize);
@@ -317,7 +382,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         _ => Err(OrganelleError::not_found(format!(
             "unknown op {}",
-            bounded(op)
+            echo(op)
         ))),
     }
 }
@@ -326,14 +391,14 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "union-find".to_string(), codon: "uf".to_string(),
-        version: "1.0.0".to_string(), description: "Reference union-find organelle: threshold clustering + connected components (inventory A22/A06)".to_string(),
+        version: "1.0.0".to_string(), description: "Reference union-find organelle: threshold clustering + connected components (inventory A22/A06); duplicate direct pairs counted once in pairs_used; error echoes no invisible/control; missing/null/mistyped fields distinct".to_string(),
         contracts: vec![
-            Contract { op: "cluster".to_string(), description: "cluster n items from scored pairs above threshold".to_string(),
+            Contract { op: "cluster".to_string(), description: "cluster n items from scored pairs at or above threshold; duplicate direct pairs counted once".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n", "pairs", "threshold"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"pairs":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":3,"maxItems":3}},"threshold":{"type":"number"}}}),
-                mutation_class: None, required_capability: None },
+                mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
             Contract { op: "components".to_string(), description: "weakly connected components from edges".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n", "edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0,"maximum":999999}}}}}),
-                mutation_class: None, required_capability: None }
+                mutation_class: Some(MutationClass::ReadOnly), required_capability: None }
         ],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,

@@ -15,36 +15,55 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Canonical invisible/bidi lookalike set (wave120): error echo and
-/// identities must not carry these raw.
+/// Wave155: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 fn invisible(c: char) -> bool {
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
-
-/// Bounded caller-string echo for errors (wave86: unbounded echo).
-fn bounded(s: &str) -> String {
+fn echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().count() > 64 {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
+}
+/// Wave155: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {}", bounded(k))));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -124,39 +143,58 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "k_core" => {
             check_fields(input, &["n", "edges"])?;
-            let n_u64 = input["n"].as_u64().ok_or_else(|| err("n required"))?;
+            let n_v = field(input, "n")?;
+            let n_u64 = n_v
+                .as_u64()
+                .ok_or_else(|| err(format!("n must be an integer, got {}", shape(n_v))))?;
             // Wave120: bound in u64 before casting (32-bit truncation).
             if n_u64 > 1_000_000 {
                 return Err(err("n out of range"));
             }
             let n = n_u64 as usize;
-            let raw_edges = input["edges"]
+            let edges_v = field(input, "edges")?;
+            let raw_edges = edges_v
                 .as_array()
-                .ok_or_else(|| err("edges required"))?;
+                .ok_or_else(|| err(format!("edges must be an array, got {}", shape(edges_v))))?;
             if raw_edges.len() > 1_000_000 {
                 return Err(err("edges out of range"));
             }
             let mut edges = Vec::new();
             let mut seen: std::collections::HashSet<(usize, usize)> =
                 std::collections::HashSet::new();
-            for e in raw_edges {
+            for (i, e) in raw_edges.iter().enumerate() {
+                // Wave155: mistyped endpoints were "edge out of range",
+                // masking shape errors as range errors.
                 let a = e
                     .as_array()
-                    .filter(|a| a.len() == 2)
-                    .ok_or_else(|| err("edge must be [a,b]"))?;
-                match (a[0].as_u64(), a[1].as_u64()) {
-                    (Some(x), Some(y)) if x < n as u64 && y < n as u64 => {
-                        let (x, y) = (x as usize, y as usize);
-                        if x == y {
-                            return Err(err("self-loop edge rejected"));
-                        }
-                        if !seen.insert((x.min(y), x.max(y))) {
-                            return Err(err("duplicate edge rejected"));
-                        }
-                        edges.push((x, y))
-                    }
-                    _ => return Err(err("edge out of range")),
+                    .ok_or_else(|| err(format!("edges[{i}] must be an array, got {}", shape(e))))?;
+                if a.len() != 2 {
+                    return Err(err(format!(
+                        "edges[{i}] must have length 2, got length {}",
+                        a.len()
+                    )));
                 }
+                let mut xy = [0u64; 2];
+                for (j, v) in a.iter().enumerate() {
+                    xy[j] = v.as_u64().ok_or_else(|| {
+                        err(format!(
+                            "edges[{i}][{j}] must be an integer, got {}",
+                            shape(v)
+                        ))
+                    })?;
+                }
+                let (x, y) = (xy[0], xy[1]);
+                if x >= n as u64 || y >= n as u64 {
+                    return Err(err("edge out of range"));
+                }
+                let (x, y) = (x as usize, y as usize);
+                if x == y {
+                    return Err(err("self-loop edge rejected"));
+                }
+                if !seen.insert((x.min(y), x.max(y))) {
+                    return Err(err("duplicate edge rejected"));
+                }
+                edges.push((x, y))
             }
             let r = k_core(n, &edges);
             Ok(serde_json::json!({"core": r.core, "max_core": r.max_core,
@@ -164,7 +202,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         _ => Err(OrganelleError::not_found(format!(
             "unknown op {}",
-            bounded(op)
+            echo(op)
         ))),
     }
 }
@@ -175,12 +213,12 @@ pub fn manifest() -> OrganelleManifest {
         name: "kcore".to_string(),
         codon: "kc".to_string(),
         version: "1.0.0".to_string(),
-        description: "Reference k-core decomposition organelle (inventory A05)".to_string(),
+        description: "Reference k-core decomposition organelle (inventory A05); edge row/endpoint shape distinct from range; error echoes no invisible/control; missing/null/mistyped fields distinct".to_string(),
         contracts: vec![Contract {
             op: "k_core".to_string(),
             description: "Batagelj-Zaversnik core numbers, undirected".to_string(),
             input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0,"maximum":999999}}}}}),
-            mutation_class: None,
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }],
         authority: Authority {

@@ -38,6 +38,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "pagerank"
     },
     {
@@ -82,10 +83,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "ppr"
     }
   ],
-  "description": "Reference PageRank + Personalized PageRank organelle (inventory A01/A02)",
+  "description": "Reference PageRank + Personalized PageRank organelle (inventory A01/A02); teleport length mismatch falls back to uniform; error echoes no invisible/control; missing/null/mistyped fields distinct",
   "name": "pagerank",
   "receipt_policy": {
     "algorithm": "sha256",

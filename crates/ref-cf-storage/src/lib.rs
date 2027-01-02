@@ -143,14 +143,19 @@ impl From<TransportError> for CfError {
     }
 }
 
-/// Canonical invisible/bidi lookalike set (wave120).
+/// Wave155: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 fn invisible(c: char) -> bool {
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// Bounded, sanitized echo of caller/server strings in errors (wave120:
@@ -162,9 +167,23 @@ fn bounded_echo(s: &str, max_chars: usize) -> String {
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().count() > max_chars {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
+}
+
+/// Wave155: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+#[cfg(feature = "organelle")]
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 fn join_errors(errors: &[CfApiError]) -> String {
@@ -609,9 +628,15 @@ impl CfRestClient {
     /// refuse before any request. The token goes in a header, so
     /// control/invisible/whitespace in it is header injection.
     fn validate_identity(&self) -> Result<(), CfError> {
-        if self.account_id.is_empty() || self.account_id.chars().any(invisible) {
+        if self.account_id.is_empty()
+            || self
+                .account_id
+                .chars()
+                .any(|c| invisible(c) || c.is_whitespace())
+        {
             return Err(CfError::InvalidRequest(
-                "account_id must be non-empty without control/invisible characters".to_string(),
+                "account_id must be non-empty without whitespace/control/invisible characters"
+                    .to_string(),
             ));
         }
         if self.token.is_empty()
@@ -667,6 +692,20 @@ impl CfRestClient {
             req = req.body(b);
         }
         let resp = self.transport.send(&req)?;
+        // Wave155: a body cut at max_bytes was presented as the
+        // complete KV/R2 value; the truncated flag was discarded.
+        if resp.truncated {
+            return Err(CfError::Api {
+                status: resp.status,
+                errors: vec![CfApiError {
+                    code: 0,
+                    message: format!(
+                        "response body truncated at {} bytes; refusing to present as complete",
+                        resp.body.len()
+                    ),
+                }],
+            });
+        }
         Ok((resp.status, resp.headers, resp.body))
     }
 
@@ -1700,14 +1739,14 @@ fn manifest() -> OrganelleManifest {
         codon: "cs".to_string(),
         version: "1.0.0".to_string(),
         description:
-            "Cloudflare storage backends (KV / D1 / R2 / Queues) behind the estate store contracts, via the REST API"
+            "Cloudflare storage backends (KV / D1 / R2 / Queues) behind the estate store contracts, via the REST API; truncated responses refused; binding/account identities no whitespace/invisible/control; missing/null/mistyped fields distinct"
                 .to_string(),
         contracts: vec![
             Contract {
                 op: "kv_get".to_string(),
                 description: "read a KV value by key (binding = namespace id); value returned as text".to_string(),
                 input_schema: binding_key.clone(),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: Some("cf.kv.read".to_string()),
             },
             Contract {
@@ -1748,14 +1787,14 @@ fn manifest() -> OrganelleManifest {
                         "cursor": {"type": "string", "minLength": 1, "maxLength": 4096}
                     }
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: Some("cf.kv.read".to_string()),
             },
             Contract {
                 op: "d1_query".to_string(),
                 description: "run a read-only D1 statement (binding = database id); mutation/DDL/multi-statement SQL is refused before any network call".to_string(),
                 input_schema: binding_sql.clone(),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: Some("cf.d1.read".to_string()),
             },
             Contract {
@@ -1769,7 +1808,7 @@ fn manifest() -> OrganelleManifest {
                 op: "r2_get".to_string(),
                 description: "read an R2 object (binding = bucket name); body returned as text".to_string(),
                 input_schema: binding_key.clone(),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: Some("cf.r2.read".to_string()),
             },
             Contract {
@@ -1923,7 +1962,7 @@ impl Organelle for CfStorage {
         };
         let obj = input
             .as_object()
-            .ok_or_else(|| rejected("input must be an object"))?;
+            .ok_or_else(|| rejected(format!("input must be an object, got {}", shape(&input))))?;
         for k in obj.keys() {
             if !allowed.contains(&k.as_str()) {
                 return Err(rejected(format!("unknown field {}", bounded_echo(k, 64))));
@@ -1931,10 +1970,12 @@ impl Organelle for CfStorage {
         }
         let req_str =
             |field: &str, allow_empty: bool, max_chars: usize| -> Result<&str, OrganelleError> {
-                let v = obj
+                let raw = obj
                     .get(field)
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| rejected(format!("{field} (string) required")))?;
+                    .ok_or_else(|| rejected(format!("{field}: missing required field")))?;
+                let v = raw.as_str().ok_or_else(|| {
+                    rejected(format!("{field} must be a string, got {}", shape(raw)))
+                })?;
                 if (!allow_empty && v.is_empty()) || v.chars().count() > max_chars {
                     return Err(rejected(format!("{field} out of range")));
                 }
@@ -1947,9 +1988,9 @@ impl Organelle for CfStorage {
             match obj.get(field) {
                 None => Ok(None),
                 Some(v) => {
-                    let v = v
-                        .as_str()
-                        .ok_or_else(|| rejected(format!("{field} must be a string")))?;
+                    let v = v.as_str().ok_or_else(|| {
+                        rejected(format!("{field} must be a string, got {}", shape(v)))
+                    })?;
                     if (!allow_empty && v.is_empty()) || v.chars().count() > max_chars {
                         return Err(rejected(format!("{field} out of range")));
                     }
@@ -1958,6 +1999,13 @@ impl Organelle for CfStorage {
             }
         };
         let binding = req_str("binding", false, 4096)?;
+        // Wave155: binding is an identity; extended invisibles /
+        // padding were percent-encoded and sent.
+        if binding.trim() != binding || binding.chars().any(|c| invisible(c) || c.is_whitespace()) {
+            return Err(rejected(
+                "binding must be non-blank, unpadded, no whitespace/invisible/control",
+            ));
+        }
         let fail = |e: CfError| OrganelleError::failed(e.to_string());
         match op {
             "kv_get" => {
@@ -1977,11 +2025,12 @@ impl Organelle for CfStorage {
                 let value = req_str("value_text", true, usize::MAX)?;
                 let expiration_ttl = match obj.get("expiration_ttl") {
                     None => None,
-                    Some(v) => Some(
-                        v.as_u64()
-                            .filter(|ttl| *ttl >= 60)
-                            .ok_or_else(|| rejected("expiration_ttl must be an integer >= 60"))?,
-                    ),
+                    Some(v) => Some(v.as_u64().filter(|ttl| *ttl >= 60).ok_or_else(|| {
+                        rejected(format!(
+                            "expiration_ttl must be an integer >= 60, got {}",
+                            shape(v)
+                        ))
+                    })?),
                 };
                 let opts = KvPutOptions {
                     expiration_ttl,
@@ -2000,12 +2049,14 @@ impl Organelle for CfStorage {
             "kv_list" => {
                 let limit = match obj.get("limit") {
                     None => None,
-                    Some(v) => Some(
-                        v.as_u64()
-                            .filter(|n| (1..=1000).contains(n))
-                            .ok_or_else(|| rejected("limit must be an integer in 1..=1000"))?
-                            as u32,
-                    ),
+                    Some(v) => Some(v.as_u64().filter(|n| (1..=1000).contains(n)).ok_or_else(
+                        || {
+                            rejected(format!(
+                                "limit must be an integer in 1..=1000, got {}",
+                                shape(v)
+                            ))
+                        },
+                    )? as u32),
                 };
                 let opts = KvListOptions {
                     prefix: opt_str("prefix", true, 4096)?.map(|s| s.to_string()),
@@ -2027,10 +2078,9 @@ impl Organelle for CfStorage {
                 let sql = req_str("sql", false, usize::MAX)?;
                 let params: Vec<Value> = match obj.get("params") {
                     None => Vec::new(),
-                    Some(v) => v
-                        .as_array()
-                        .cloned()
-                        .ok_or_else(|| rejected("params must be an array"))?,
+                    Some(v) => v.as_array().cloned().ok_or_else(|| {
+                        rejected(format!("params must be an array, got {}", shape(v)))
+                    })?,
                 };
                 if op == "d1_query" {
                     let r = self
@@ -2086,7 +2136,9 @@ impl Organelle for CfStorage {
             }
             "queue_send" => {
                 // Explicit null is a real body; missing is not.
-                let body = obj.get("body").ok_or_else(|| rejected("body required"))?;
+                let body = obj
+                    .get("body")
+                    .ok_or_else(|| rejected("body: missing required field"))?;
                 self.client()?.queue_send(binding, body).map_err(fail)?;
                 Ok(serde_json::json!({"ok": true}))
             }

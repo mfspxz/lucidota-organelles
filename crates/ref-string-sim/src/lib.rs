@@ -13,36 +13,55 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Canonical invisible/bidi lookalike set (wave120): error echo and
-/// identities must not carry these raw.
+/// Wave155: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 fn invisible(c: char) -> bool {
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
-
-/// Bounded caller-string echo for errors (wave86: unbounded echo).
-fn bounded(s: &str) -> String {
+fn echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().count() > 64 {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
+}
+/// Wave155: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {}", bounded(k))));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -58,22 +77,33 @@ pub fn normalized_levenshtein(a: &str, b: &str) -> f64 {
 }
 pub fn basename(path: &str) -> &str {
     // Wave120: Windows separators too; a trailing separator still
-    // yields "" (pinned wave25).
+    // yields "" (pinned wave25). Wave155: a Windows drive-relative
+    // prefix (C:foo.rs) is not part of the basename.
+    let bytes = path.as_bytes();
+    let path = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &path[2..]
+    } else {
+        path
+    };
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "similarity" => {
             check_fields(input, &["a", "b"])?;
-            let a = input["a"]
+            let a_v = field(input, "a")?;
+            let a = a_v
                 .as_str()
-                .ok_or_else(|| err("a (string) required"))?;
-            let b = input["b"]
+                .ok_or_else(|| err(format!("a must be a string, got {}", shape(a_v))))?;
+            let b_v = field(input, "b")?;
+            let b = b_v
                 .as_str()
-                .ok_or_else(|| err("b (string) required"))?;
+                .ok_or_else(|| err(format!("b must be a string, got {}", shape(b_v))))?;
             // Levenshtein/Jaro are quadratic; cap length (chars) against hang class.
-            if a.chars().count() > 4096 || b.chars().count() > 4096 {
-                return Err(err("string out of range"));
+            for (key, v) in [("a", a), ("b", b)] {
+                if v.chars().count() > 4096 {
+                    return Err(err(format!("{key} out of range: max 4096 chars")));
+                }
             }
             Ok(
                 serde_json::json!({"jaro_winkler": jaro_winkler(a, b), "jaro": jaro(a, b),
@@ -82,7 +112,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         _ => Err(OrganelleError::not_found(format!(
             "unknown op {}",
-            bounded(op)
+            echo(op)
         ))),
     }
 }
@@ -91,11 +121,11 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "string-sim".to_string(), codon: "ss".to_string(),
-        version: "1.0.0".to_string(), description: "Reference string similarity organelle: Jaro-Winkler + normalized Levenshtein (inventory A20/A21)".to_string(),
+        version: "1.0.0".to_string(), description: "Reference string similarity organelle: Jaro-Winkler + normalized Levenshtein (inventory A20/A21); basename drive-relative aware; error echoes no invisible/control; missing/null/mistyped fields distinct".to_string(),
         contracts: vec![
             Contract { op: "similarity".to_string(), description: "jaro_winkler, jaro, normalized_levenshtein in [0,1]".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","maxLength":4096},"b":{"type":"string","maxLength":4096}}}),
-                mutation_class: None, required_capability: None }
+                mutation_class: Some(MutationClass::ReadOnly), required_capability: None }
         ],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,

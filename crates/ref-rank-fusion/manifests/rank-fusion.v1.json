@@ -36,6 +36,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "rrf"
     },
     {
@@ -67,10 +68,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "dedup"
     }
   ],
-  "description": "Reference rank fusion organelle: RRF + dedup-aware ranking (inventory A16/A17)",
+  "description": "Reference rank fusion organelle: RRF + dedup-aware ranking (inventory A16/A17); group labels are a distinct namespace from ungrouped ids; k <= 2^53; identities no invisible/control; missing/null/mistyped fields distinct",
   "name": "rank-fusion",
   "receipt_policy": {
     "algorithm": "sha256",

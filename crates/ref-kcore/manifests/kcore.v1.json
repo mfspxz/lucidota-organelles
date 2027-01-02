@@ -38,10 +38,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "k_core"
     }
   ],
-  "description": "Reference k-core decomposition organelle (inventory A05)",
+  "description": "Reference k-core decomposition organelle (inventory A05); edge row/endpoint shape distinct from range; error echoes no invisible/control; missing/null/mistyped fields distinct",
   "name": "kcore",
   "receipt_policy": {
     "algorithm": "sha256",

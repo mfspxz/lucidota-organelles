@@ -8,7 +8,7 @@
   "codon": "uf",
   "contracts": [
     {
-      "description": "cluster n items from scored pairs above threshold",
+      "description": "cluster n items from scored pairs at or above threshold; duplicate direct pairs counted once",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -37,6 +37,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "cluster"
     },
     {
@@ -70,10 +71,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "components"
     }
   ],
-  "description": "Reference union-find organelle: threshold clustering + connected components (inventory A22/A06)",
+  "description": "Reference union-find organelle: threshold clustering + connected components (inventory A22/A06); duplicate direct pairs counted once in pairs_used; error echoes no invisible/control; missing/null/mistyped fields distinct",
   "name": "union-find",
   "receipt_policy": {
     "algorithm": "sha256",

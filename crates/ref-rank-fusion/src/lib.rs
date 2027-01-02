@@ -13,36 +13,55 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Canonical invisible/bidi lookalike set (wave120): error echo and
-/// identities must not carry these raw.
+/// Wave155: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
 fn invisible(c: char) -> bool {
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
-
-/// Bounded caller-string echo for errors (wave86: unbounded echo).
-fn bounded(s: &str) -> String {
+fn echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
         .map(|c| if invisible(c) { '?' } else { c })
         .collect();
     if s.chars().count() > 64 {
-        out.push_str("...");
+        out.push('\u{2026}');
     }
     out
+}
+/// Wave155: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {}", bounded(k))));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -102,20 +121,22 @@ where
     }
     out
 }
-fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+fn str_list(v: &Value, label: &str) -> Result<Vec<String>, OrganelleError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| err("expected array of strings"))?;
+        .ok_or_else(|| err(format!("{label} must be an array, got {}", shape(v))))?;
     if arr.len() > 100_000 {
         return Err(err("list too long (max 100000)"));
     }
     // Borrowed total-char scan before cloning any string.
     let mut total = 0usize;
-    for x in arr {
-        let s = x
-            .as_str()
-            .filter(|s| valid_id(s))
-            .ok_or_else(|| err("expected non-empty unpadded string (max 4096 chars)"))?;
+    for (i, x) in arr.iter().enumerate() {
+        let s = x.as_str().filter(|s| valid_id(s)).ok_or_else(|| {
+            err(format!(
+                "{label}[{i}] must be a non-empty unpadded string, no invisible/control (max 4096 chars), got {}",
+                shape(x)
+            ))
+        })?;
         total += s.chars().count();
         if total > TOTAL_ID_CHARS {
             return Err(err("identity chars over total budget (max 1000000)"));
@@ -145,15 +166,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             return Err(err("k integer magnitude beyond 2^53"));
                         }
                     }
-                    v.as_f64().ok_or_else(|| err("k must be a number"))?
+                    v.as_f64()
+                        .ok_or_else(|| err(format!("k must be a number, got {}", shape(v))))?
                 }
             };
             if !k.is_finite() || k < 0.0 || (k == 0.0 && k.is_sign_negative()) {
                 return Err(err("k must be finite >= 0"));
             }
-            let raw_lists = input["lists"]
+            // Wave155: float k beyond the schema maximum 2^53 was
+            // accepted (only integer k was magnitude-checked).
+            if k > 9007199254740992.0 {
+                return Err(err("k must be <= 9007199254740992 (2^53)"));
+            }
+            let lists_v = field(input, "lists")?;
+            let raw_lists = lists_v
                 .as_array()
-                .ok_or_else(|| err("lists required"))?;
+                .ok_or_else(|| err(format!("lists must be an array, got {}", shape(lists_v))))?;
             if raw_lists.len() > 10_000 {
                 return Err(err("too many lists (max 10000)"));
             }
@@ -166,8 +194,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             {
                 return Err(err("too many entries (max 1000000)"));
             }
-            let lists: Vec<Vec<String>> =
-                raw_lists.iter().map(str_list).collect::<Result<_, _>>()?;
+            let lists: Vec<Vec<String>> = raw_lists
+                .iter()
+                .enumerate()
+                .map(|(i, l)| str_list(l, &format!("lists[{i}]")))
+                .collect::<Result<_, _>>()?;
             if lists
                 .iter()
                 .flat_map(|l| l.iter())
@@ -188,14 +219,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "dedup" => {
             check_fields(input, &["ranking", "groups"])?;
-            let ranking = str_list(&input["ranking"])?;
-            let groups = input["groups"]
+            let ranking = str_list(field(input, "ranking")?, "ranking")?;
+            let groups_v = field(input, "groups")?;
+            let groups = groups_v
                 .as_object()
-                .ok_or_else(|| err("groups (id->group) required"))?;
+                .ok_or_else(|| err(format!("groups must be an object, got {}", shape(groups_v))))?;
             if groups.len() > 100_000
-                || groups
-                    .iter()
-                    .any(|(id, g)| !valid_id(id) || g.as_str().is_none_or(|s| !valid_id(s)))
                 || groups
                     .iter()
                     .map(|(id, g)| id.chars().count() + g.as_str().map_or(0, |s| s.chars().count()))
@@ -203,21 +232,47 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     > TOTAL_ID_CHARS
             {
                 return Err(err(
-                    "groups must map unpadded id->unpadded group string (max 100000, total chars max 1000000)",
+                    "groups must map unpadded id->unpadded group string, no invisible/control (max 100000, total chars max 1000000)",
                 ));
             }
-            let out = dedup_ranking(&ranking, |id| {
-                groups
-                    .get(id)
-                    .and_then(|g| g.as_str())
-                    .unwrap_or(id)
-                    .to_string()
-            });
+            for (id, g) in groups {
+                if !valid_id(id) {
+                    return Err(err(
+                        "groups keys must be non-empty unpadded strings, no invisible/control",
+                    ));
+                }
+                match g.as_str() {
+                    Some(s) if valid_id(s) => {}
+                    Some(_) => return Err(err(
+                        "groups values must be non-empty unpadded strings, no invisible/control",
+                    )),
+                    None => {
+                        return Err(err(format!(
+                            "groups value must be a string, got {}",
+                            shape(g)
+                        )))
+                    }
+                }
+            }
+            // Wave155: a group label collided with an ungrouped id of
+            // the same name (a->group "b" evicted ungrouped b); group
+            // labels and ungrouped ids are distinct namespaces.
+            let mut seen: HashSet<(bool, &str)> = HashSet::new();
+            let mut out: Vec<String> = Vec::new();
+            for id in &ranking {
+                let key = match groups.get(id).and_then(|g| g.as_str()) {
+                    Some(g) => (true, g),
+                    None => (false, id.as_str()),
+                };
+                if seen.insert(key) {
+                    out.push(id.clone());
+                }
+            }
             Ok(serde_json::json!({"ranking": out}))
         }
         _ => Err(OrganelleError::not_found(format!(
             "unknown op {}",
-            bounded(op)
+            echo(op)
         ))),
     }
 }
@@ -229,21 +284,21 @@ pub fn manifest() -> OrganelleManifest {
         codon: "rf".to_string(),
         version: "1.0.0".to_string(),
         description:
-            "Reference rank fusion organelle: RRF + dedup-aware ranking (inventory A16/A17)"
+            "Reference rank fusion organelle: RRF + dedup-aware ranking (inventory A16/A17); group labels are a distinct namespace from ungrouped ids; k <= 2^53; identities no invisible/control; missing/null/mistyped fields distinct"
                 .to_string(),
         contracts: vec![
             Contract {
                 op: "rrf".to_string(),
                 description: "reciprocal rank fusion k=60 default".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["lists"],"properties":{"lists":{"type":"array","maxItems":10000,"items":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"k":{"type":"number","minimum":0,"maximum":9007199254740992u64}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "dedup".to_string(),
                 description: "collapse ranking to one per group, best rank kept".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ranking","groups"],"properties":{"ranking":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"groups":{"type":"object","additionalProperties":{"type":"string","minLength":1,"maxLength":4096}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
